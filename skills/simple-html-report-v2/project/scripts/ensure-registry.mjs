@@ -11,7 +11,7 @@ const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const NPMRC = path.join(PROJECT_ROOT, '.npmrc');
 const OFFICIAL = 'https://registry.npmjs.org';
 const MIRROR = 'https://registry.npmmirror.com';
-const PROBED_MARK = '# dashi-registry-probed';
+const PROBED_MARK = '# simple-registry-probed';
 
 async function reachable(base, timeoutMs = 3000) {
   try {

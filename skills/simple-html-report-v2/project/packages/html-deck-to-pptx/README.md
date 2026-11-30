@@ -37,7 +37,7 @@ const report = await exportEditablePptxFromUrl(browser, 'http://localhost:4178/'
 - ✅ **引擎已物理迁入本包 `src/`**:`editable.mjs` + `screenshot.mjs` 从开发仓 `git mv` 进来,`index.mjs`
   用本地路径;开发仓 5 个 importer(serve-preview-https、validate-* 等)改为引用本包路径。
   验证:经包入口端到端导出 2 页 → 41 可编辑文本对象;`npm test` 绿。
-- ⏳ **正式分发收尾**:6140 行验证器迁入本包作自带 CI 门、`data-dashi-*` / `data-editable-pptx-*` 注解协议
+- ⏳ **正式分发收尾**:6140 行验证器迁入本包作自带 CI 门、`data-simple-*` / `data-editable-pptx-*` 注解协议
   完全参数化成 config(目前仅 `activeSlideSelector`)、独立仓发布。
 
 > 商业层(托管 API / 高保真插件)不在本开源包内(open-core,见 JAD-185)。

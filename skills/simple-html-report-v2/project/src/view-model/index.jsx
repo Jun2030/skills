@@ -19,7 +19,7 @@ import {
   pickSchemaV2LogicalSlideFields,
 } from './schema-v2-canonical.mjs';
 
-const SLIDE_MODEL_TYPE = 'dashi.slide-model';
+const SLIDE_MODEL_TYPE = 'simple.slide-model';
 const VARIANT_STATE_ID_SEPARATOR = '::';
 
 export function createSlideModel(layout, props = {}) {

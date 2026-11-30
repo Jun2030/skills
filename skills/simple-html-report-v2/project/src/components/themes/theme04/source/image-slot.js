@@ -52,7 +52,7 @@
   if (typeof HTMLElement === 'undefined' || typeof customElements === 'undefined') return;
 
   const STATE_FILE = '.image-slots.state.json';
-  const STORAGE_PREFIX = 'dashi-ppt-image-slots';
+  const STORAGE_PREFIX = 'simple-ppt-image-slots';
   // 2× a ~600px slot in a 1920-wide deck — retina-sharp without making the
   // sidecar enormous. A 1200px WebP at q=0.85 is ~150-300KB.
   const MAX_DIM = 1200;
@@ -630,11 +630,11 @@
     // only — crop/reframe stays local, it isn't part of the images[] shape)
     // into a bubbling, composed DOM event so client-runtime.jsx can fold it
     // into props.images at this slot's DOM-order index (see
-    // bindRenderedImageSlots' 'dashi-image-slot-change' listener + JAD-MEDIA01
+    // bindRenderedImageSlots' 'simple-image-slot-change' listener + JAD-MEDIA01
     // defaultProps declarations across theme04's slides).
     _notifyHost(value) {
       if (!this.id) return;
-      this.dispatchEvent(new CustomEvent('dashi-image-slot-change', {
+      this.dispatchEvent(new CustomEvent('simple-image-slot-change', {
         bubbles: true,
         composed: true,
         detail: { id: this.id, value: value ? { src: value.u, kind: value.kind || 'image' } : null },

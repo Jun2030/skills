@@ -20,3 +20,4 @@ __pycache__/
 .workbuddy/
 .artifacts/
 artifacts/
+outputs/

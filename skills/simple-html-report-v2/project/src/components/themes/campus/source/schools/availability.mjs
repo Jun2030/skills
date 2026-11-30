@@ -5,7 +5,7 @@
 //   - 页眉校徽是学校素材时先探测这张图(new Image),加载失败 → 这所学校标为「缺素材」;
 //   - 学校封面 / 目录舞台(kit.jsx 的 SchoolStage)里任何一张图 / 视频加载失败 → 同样标为「缺素材」。
 // 标为缺素材后,campus 页面外壳(kit/base.jsx 的 withCampusBase)把 brand.school 当作未选、去掉指向学校素材的 LOGO,
-// 封面 / 目录退回通用版,不出现破图;同时派发 window 事件 `dashi:campus-school-assets-missing`(预览面板显示一句提示)。
+// 封面 / 目录退回通用版,不出现破图;同时派发 window 事件 `simple:campus-school-assets-missing`(预览面板显示一句提示)。
 import { SCHOOL_ASSET_PREFIX_RE } from './registry.mjs';
 
 const status = new Map(); // key → 'missing' | 'ok'
@@ -36,7 +36,7 @@ export function markSchoolAssetsMissing(key, detail = '') {
   status.set(key, 'missing');
   try {
     console.warn(`[campus] 本地直接打开时没有带「${key}」的学校素材${detail ? `(${detail})` : ''},封面 / 目录先显示通用版;通过预览服务打开可看到学校定制版。`);
-    window.dispatchEvent(new CustomEvent('dashi:campus-school-assets-missing', { detail: { school: key, file: detail } }));
+    window.dispatchEvent(new CustomEvent('simple:campus-school-assets-missing', { detail: { school: key, file: detail } }));
   } catch {}
   for (const listener of [...listeners]) {
     try { listener(key); } catch {}

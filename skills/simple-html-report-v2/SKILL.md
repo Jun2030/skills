@@ -5,7 +5,7 @@ description: 面向项目、业务、方案、复盘、区域分析和管理场�
 
 # Simple HTML Report V2
 
-本技能克隆自 `dashi-ppt-campus` 的结构化 deck 生成器，并将高校/答辩定位改造成南昌主题的通用汇报工具。它生成可编辑的 HTML deck，可通过本地预览服务继续编辑并导出 PPTX/PDF。
+本技能基于结构化 deck 生成器改造成南昌主题的通用汇报工具。它生成可编辑的 HTML deck，可通过本地预览服务继续编辑并导出 PPTX/PDF。
 
 ## 先理解它的边界
 

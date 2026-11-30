@@ -1,23 +1,7 @@
 {
-  "note": "学校原生封面 / 目录模板(<学校 key>.pptx)的下载地址:模板在高校版仓库的 campus-native 分支,6 MB 一块 + index.json。导出时本机没有所选学校的模板,先并发探测这些地址(probeTimeoutMs 内有响应才算连得上),按快慢选用;前面是国内通常可达的 jsDelivr 系镜像与 GitHub 代理,GitHub 本身放最后兜底。每块和整文件都按 integrity 的 SHA-256 校验(由 scripts/campus-schools/build-native-index.mjs 从本机模板生成),坏块换地址重下。",
+  "note": "学校原生封面 / 目录模板的来源索引随本技能本地化保存；导出时优先使用本地 manifest 与缓存，未配置远程模板源。",
   "probeTimeoutMs": 6000,
-  "baseUrls": [
-    "https://cdn.jsdmirror.com/gh/chuspeeism/dashi-ppt-campus@campus-native/",
-    "https://cdn.jsdmirror.com/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://jsd.onmicrosoft.cn/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://fastly.jsdelivr.net/gh/chuspeeism/dashi-ppt-campus@campus-native/",
-    "https://fastly.jsdelivr.net/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://testingcf.jsdelivr.net/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://quantil.jsdelivr.net/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://cdn.jsdelivr.net/gh/chuspeeism/dashi-ppt-campus@campus-native/",
-    "https://cdn.jsdelivr.net/gh/jadon7/dashi-ppt-campus@campus-native/",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/chuspeeism/dashi-ppt-campus/campus-native/",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/jadon7/dashi-ppt-campus/campus-native/",
-    "https://raw.githubusercontent.com/chuspeeism/dashi-ppt-campus/campus-native/",
-    "https://raw.githubusercontent.com/jadon7/dashi-ppt-campus/campus-native/",
-    "https://github.com/chuspeeism/dashi-ppt-campus/raw/campus-native/",
-    "https://github.com/jadon7/dashi-ppt-campus/raw/campus-native/"
-  ],
+  "baseUrls": [],
   "integrity": {
     "henu.pptx": {
       "bytes": 61888950,
@@ -719,7 +703,7 @@
       "https://registry.npmmirror.com",
       "https://registry.npmjs.org"
     ],
-    "name": "dashi-ppt-campus-native-{key}",
+    "name": "simple-html-report-v2-native-{key}",
     "version": "1.0.0"
   }
 }

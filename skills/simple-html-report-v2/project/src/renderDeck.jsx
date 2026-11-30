@@ -65,19 +65,19 @@ export function renderDeck(deck, { outFile, includeThemeSwitcher = deck.preview?
   copyRuntimeAssets(path.dirname(outFile), { usedThemeKeys: collectUsedThemeKeys(viewModel), schools: selectedSchoolKeys(deck.brand?.school) });
 }
 
-// 技能名:导出引导弹窗里的提示词要指名本技能的预览服务。高校版(dashi-ppt-campus)和原版(dashi-ppt)可能装在同一个
-// 技能目录里,写死名字会指错技能,所以按分发配置(package.json 的 dashiDistribution.skillName,开发仓库与安装版的
-// project/package.json 都有)写进模板的 <meta name="dashi-skill-name">;读不到时保留模板里的默认值。
+// 技能名:导出引导弹窗里的提示词要指名本技能的预览服务。按分发配置(package.json 的 simpleDistribution.skillName,
+// 开发仓库与安装版的
+// project/package.json 都有)写进模板的 <meta name="simple-skill-name">;读不到时保留模板里的默认值。
 function injectSkillName(html) {
   let skillName = '';
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    skillName = String(pkg?.dashiDistribution?.skillName || '').trim();
+    skillName = String(pkg?.simpleDistribution?.skillName || '').trim();
   } catch {
     skillName = '';
   }
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(skillName)) return html;
-  return html.replace(/<meta name="dashi-skill-name" content="[^"]*">/, `<meta name="dashi-skill-name" content="${skillName}">`);
+  return html.replace(/<meta name="simple-skill-name" content="[^"]*">/, `<meta name="simple-skill-name" content="${skillName}">`);
 }
 
 // 全稿级外观开关:deck 用到的主题里声明了 deckStyles 的(目前只有 campus),按主题 key 收集给预览工作台。
@@ -212,11 +212,11 @@ function copyRuntimeAsset(assetPath, outDir) {
 // JAD-201/203:打包这份 deck 实际用到主题的浏览器运行时。两条等价路径(见 runtime-build.mjs):
 //   - dev / 有主题源(showcase 全主题、本地迭代):源 esbuild(行为同 JAD-201)。
 //   - 安装版 / 无可读主题源:单主题拷贝预构建自包含 bundle;多主题用预构建模块链接。
-// `DASHI_PPT_THEME_RUNTIME`:auto(默认,有源走源、无源走预构建)| prebuilt(强制预构建,测试用)
+// `SIMPLE_PPT_THEME_RUNTIME`:auto(默认,有源走源、无源走预构建)| prebuilt(强制预构建,测试用)
 //   | source(强制源)。安装版无主题源时自动走预构建,产出与源路径等价(单一 React,水合一致)。
 function buildImportedThemeRuntime(outFile, usedThemeKeys = []) {
   const normalized = normalizeThemeKeys(usedThemeKeys || []);
-  const mode = process.env.DASHI_PPT_THEME_RUNTIME || 'auto';
+  const mode = process.env.SIMPLE_PPT_THEME_RUNTIME || 'auto';
   const sourcePresent = hasThemeSource(normalized);
   const wantPrebuilt = mode === 'prebuilt' || (mode === 'auto' && !sourcePresent);
 
@@ -282,7 +282,7 @@ function resolveThemeRegistryEntry(usedThemeKeys) {
   // prefix to POSIX separators while keeping filesystem paths native elsewhere.
   const importPrefix = `${path.join(ROOT, 'src/components/themes').replaceAll('\\', '/')}/`;
   const source = buildThemeRegistrySource(normalized, { importPrefix });
-  const cacheDir = path.join(resolveNodeModulesDir(ROOT), '.cache/dashi-theme-registry');
+  const cacheDir = path.join(resolveNodeModulesDir(ROOT), '.cache/simple-theme-registry');
   fs.mkdirSync(cacheDir, { recursive: true });
   const registryPath = path.join(
     cacheDir,

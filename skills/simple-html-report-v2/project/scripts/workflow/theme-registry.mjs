@@ -409,7 +409,7 @@ function readManifest() {
   const file = path.join(ROOT, 'layout-manifest.json');
   if (!existsSync(file)) {
     console.warn(
-      '[dashi-ppt] layout-manifest.json not found; falling back to live contracts derived from theme metadata. '
+      '[simple-ppt] layout-manifest.json not found; falling back to live contracts derived from theme metadata. '
       + 'Run `npm run manifest:update` to regenerate the cached manifest.',
     );
     return { layouts: {} };
@@ -418,7 +418,7 @@ function readManifest() {
     return JSON.parse(readFileSync(file, 'utf8'));
   } catch (error) {
     console.warn(
-      `[dashi-ppt] layout-manifest.json is present but could not be parsed (${error.message}); `
+      `[simple-ppt] layout-manifest.json is present but could not be parsed (${error.message}); `
       + 'falling back to live contracts derived from theme metadata. '
       + 'Run `npm run manifest:update` to regenerate the cached manifest.',
     );

@@ -43,8 +43,8 @@ function Resolve-CallerPath {
 $callerDirectory = (Get-Location).Path
 $scriptDirectory = Split-Path -Parent $PSCommandPath
 $defaultProjectRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDirectory '..\project'))
-$projectRoot = if ($env:DASHI_PPT_PROJECT_ROOT) {
-    [System.IO.Path]::GetFullPath($env:DASHI_PPT_PROJECT_ROOT)
+$projectRoot = if ($env:SIMPLE_PPT_PROJECT_ROOT) {
+    [System.IO.Path]::GetFullPath($env:SIMPLE_PPT_PROJECT_ROOT)
 } else {
     $defaultProjectRoot
 }
@@ -57,7 +57,7 @@ if (-not (Test-Path -LiteralPath $goalPath -PathType Leaf)) {
 }
 
 if (-not (Test-Path -LiteralPath $projectRoot -PathType Container)) {
-    throw "Dashi PPT project not found: $projectRoot"
+    throw "Simple PPT project not found: $projectRoot"
 }
 
 $node = (Get-Command node.exe -ErrorAction Stop).Source
@@ -65,8 +65,8 @@ $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 
 Push-Location $projectRoot
 try {
-    # 运行依赖默认装在技能目录之外(~/.dashi-ppt/deps/<依赖指纹>/),project\node_modules 只是 junction;
-    # DASHI_PPT_DEPS_MODE=external 连 junction 也不放,=local 就地安装(旧做法)。已就绪时秒过;
+    # 运行依赖默认装在技能目录之外(~/.simple-ppt/deps/<依赖指纹>/),project\node_modules 只是 junction;
+    # SIMPLE_PPT_DEPS_MODE=external 连 junction 也不放,=local 就地安装(旧做法)。已就绪时秒过;
     # 也负责 .npmrc 重建、npm 源探测和无头浏览器安装。详见 project\scripts\prepare-deps.mjs。
     Invoke-Native $node 'scripts\prepare-deps.mjs'
 
@@ -80,7 +80,7 @@ try {
     Invoke-Native $npm 'run' 'validate:goal-copy' '--' $goalPath $outputPath
 
     # 缺省端口落在 SKILL.md 约定的 5200-5999 段(4178/4300/4400 为用户保留端口)。
-    $previewPort = if ($env:DASHI_PPT_PREVIEW_PORT) { $env:DASHI_PPT_PREVIEW_PORT } else { '5200' }
+    $previewPort = if ($env:SIMPLE_PPT_PREVIEW_PORT) { $env:SIMPLE_PPT_PREVIEW_PORT } else { '5200' }
     Invoke-Native $npm 'run' 'preview:start' '--' $outputDirectory $previewPort
 } finally {
     Pop-Location

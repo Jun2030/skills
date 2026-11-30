@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 
 export function getLocalHostname() {
-  if (process.env.DASHI_PPT_PREVIEW_NAME) return process.env.DASHI_PPT_PREVIEW_NAME;
+  if (process.env.SIMPLE_PPT_PREVIEW_NAME) return process.env.SIMPLE_PPT_PREVIEW_NAME;
   try {
     return execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8' }).trim() || os.hostname().split('.')[0];
   } catch {

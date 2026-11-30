@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-export function workflowTelemetryPath(goalPath, explicit = process.env.DASHI_PPT_TELEMETRY_FILE) {
+export function workflowTelemetryPath(goalPath, explicit = process.env.SIMPLE_PPT_TELEMETRY_FILE) {
   return path.resolve(explicit || path.join(path.dirname(path.resolve(goalPath)), 'workflow-telemetry.json'));
 }
 
@@ -11,7 +11,7 @@ export function createWorkflowRunId(now = Date.now()) {
   return `${new Date(timestamp).toISOString().replace(/[-:.TZ]/g, '')}-${randomUUID().slice(0, 8)}`;
 }
 
-export function workflowRunIdForGoal(goalPath, explicit = process.env.DASHI_PPT_WORKFLOW_RUN_ID) {
+export function workflowRunIdForGoal(goalPath, explicit = process.env.SIMPLE_PPT_WORKFLOW_RUN_ID) {
   if (explicit) return String(explicit);
   try {
     const goal = JSON.parse(readFileSync(path.resolve(goalPath), 'utf8'));
@@ -22,7 +22,7 @@ export function workflowRunIdForGoal(goalPath, explicit = process.env.DASHI_PPT_
   return createWorkflowRunId();
 }
 
-export function workflowRunIdForScaffold(goalPath, explicit = process.env.DASHI_PPT_WORKFLOW_RUN_ID, telemetryFile = workflowTelemetryPath(goalPath)) {
+export function workflowRunIdForScaffold(goalPath, explicit = process.env.SIMPLE_PPT_WORKFLOW_RUN_ID, telemetryFile = workflowTelemetryPath(goalPath)) {
   if (explicit) return String(explicit);
   const resolvedGoalPath = path.resolve(goalPath);
   const previous = readWorkflowTelemetry(telemetryFile, true);

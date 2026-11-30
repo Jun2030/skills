@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<!-- 技能名:导出引导里的提示词要指名这个技能的预览服务;渲染时按分发配置(package.json 的 dashiDistribution.skillName)替换 -->
-<meta name="dashi-skill-name" content="simple-html-report-v2">
-<link rel="icon" type="image/png" href="assets/skill/dashi-ppt-favicon.png">
+<!-- 技能名:导出引导里的提示词要指名这个技能的预览服务;渲染时按分发配置(package.json 的 simpleDistribution.skillName)替换 -->
+<meta name="simple-skill-name" content="simple-html-report-v2">
+<link rel="icon" type="image/png" href="assets/skill/simple-ppt-favicon.png">
 <title>[必填] 替换为 PPT 标题 · Deck Title</title>
 <!-- Self-hosted fonts (no external CDN): Anton, Archivo, Caveat, IBM Plex Mono, IBM Plex Sans, Inter, JetBrains Mono, Newsreader, Space Grotesk, Space Mono. -->
 <!-- Noto Sans SC / Noto Serif SC / Zhi Mang Xing are NOT self-hosted (unicode-range-sharded CJK webfonts exceed size budget); system CJK fonts are used as fallback via the --sans / --sans-zh stacks below. -->
@@ -2023,7 +2023,7 @@
   try{
     var query=new URLSearchParams(location.search);
     var flag=query.get('intro');
-    plan.key='dashi-ppt-intro-seen:'+location.pathname+'|'+document.title;
+    plan.key='simple-ppt-intro-seen:'+location.pathname+'|'+document.title;
     if(flag==='0') return;
     plan.forced=flag==='1';
     if(!plan.forced){
@@ -2153,7 +2153,7 @@
     </div>
   </div>
   <div class="preview-author" aria-label="作者信息">
-    <div class="preview-author-name">@大师的AI小灶</div>
+    <div class="preview-author-name">@Simple PPT</div>
     <div class="preview-author-links" aria-label="作者社媒链接">
       <button type="button" id="preview-intro-replay" class="preview-intro-replay" title="重播开场" aria-label="重播开场">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4h4"/><path d="M10.2 9.2v5.6l4.6-2.8Z" fill="currentColor" stroke="none"/></svg>
@@ -2184,7 +2184,7 @@
 (function(){
   // 界面语言解析优先级:用户手动选择(localStorage)> 系统语言(zh* → 中文,
   // 其它 → 英文)> goal.language(渲染时指定,系统语言不可得时的回退)> 中文。
-  const LANG_KEY = 'dashi-deck-lang';
+  const LANG_KEY = 'simple-deck-lang';
   let language = 'zh';
   let deckLanguage = 'zh';
   let metaDict = {};
@@ -2375,11 +2375,11 @@
     '关闭': 'Close',
     '导出需要预览服务': 'Export requires the preview service',
     '当前非 HTTP 模式,无法导出': 'Not served over HTTP — export unavailable',
-    '直接打开本地 HTML 文件时没有导出服务。把下面的提示词发给 AI,让它用 Dashi PPT 的预览服务打开后再导出:': 'Opening the local HTML file directly has no export service. Send the prompt below to your AI so it opens the deck with the Dashi PPT preview service, then export:',
+    '直接打开本地 HTML 文件时没有导出服务。把下面的提示词发给 AI,让它用 Simple PPT 的预览服务打开后再导出:': 'Opening the local HTML file directly has no export service. Send the prompt below to your AI so it opens the deck with the Simple PPT preview service, then export:',
     '发送给 AI,启动预览服务:': 'Send to your AI to start the preview service:',
     '帮我用 {skill} 的预览服务启动这个 PPT 的预览 {dir}': 'Please start the preview of this deck with the {skill} preview service: {dir}',
     '当前服务不支持导出': 'This server does not support export',
-    '这个地址后面没有可用的导出服务(可能是一个纯静态文件服务器,或预览服务已退出)。把下面的提示词发给 AI,让它用 Dashi PPT 自带的预览服务重新启动:': 'No export service is available at this address (it may be a plain static file server, or the preview service has exited). Send the prompt below to your AI so it restarts the deck with the Dashi PPT preview service:',
+    '这个地址后面没有可用的导出服务(可能是一个纯静态文件服务器,或预览服务已退出)。把下面的提示词发给 AI,让它用 Simple PPT 自带的预览服务重新启动:': 'No export service is available at this address (it may be a plain static file server, or the preview service has exited). Send the prompt below to your AI so it restarts the deck with the Simple PPT preview service:',
     '发送给 AI,重启预览服务:': 'Send to your AI to restart the preview service:',
     '帮我用 {skill} 的预览服务重新启动这个 PPT 的预览': 'Please restart the preview of this deck with the {skill} preview service',
     '也可以直接跟 AI 说:': 'Or simply tell your AI:',
@@ -2513,7 +2513,7 @@
   const textEl = document.getElementById('embedded-text-state');
   if(!vmEl) return;
 
-  const STORE = 'dashi-ppt-view-model';
+  const STORE = 'simple-ppt-view-model';
   const SERVER_SAVE_URL = '/api/save-deck-state';
   const SERVER_SAVE_DEBOUNCE_MS = 2000;
   const RESTORED_EMPHASIS_INDEX_KEYS = new Set(['activeIndex', 'currentIndex', 'emphasisIndex', 'featureIndex', 'focusCol', 'focusIndex', 'highlightCol', 'highlightIndex', 'highlightRowIndex']);
@@ -3063,7 +3063,7 @@
   // IndexedDB(容量以百 MB 计),localStorage 只留签名指针;readSaved 同步启动后由
   // restoreDraftFromIdb 异步补齐。预览服务在时 state 仍会烧回 index.html 本体,
   // 本地草稿只是无服务(静态服务器/file://)场景的兜底。
-  const DRAFT_DB = 'dashi-deck-drafts';
+  const DRAFT_DB = 'simple-deck-drafts';
   function idbDraft(mode, value){
     return new Promise(resolve => {
       try {
@@ -3675,7 +3675,7 @@ let deckMode=document.body.dataset.mode === 'present' ? 'present' : 'edit';
 var overviewGrid=null;
 let adjacentPreloadTimer=null;
 const deckDiagnosticFlags={disableThumbGeneration:false,disableAdjacentPreload:false};
-const CURRENT_SLIDE_STORE='dashi-ppt-current-slide';
+const CURRENT_SLIDE_STORE='simple-ppt-current-slide';
 const DECK_ASPECT_W=16;
 const DECK_ASPECT_H=9;
 document.body.dataset.mode=deckMode;
@@ -3829,17 +3829,17 @@ function syncDeckPageNumbers(scope=document){
     seen.add(slide);
     const state = getDeckPageNumberForSlide(slide);
     if(!state) return;
-    slide.dataset.dashiPageCurrent = String(state.current);
-    slide.dataset.dashiPageTotal = String(state.total);
+    slide.dataset.simplePageCurrent = String(state.current);
+    slide.dataset.simplePageTotal = String(state.total);
     const signature = `${state.current}/${state.total}`;
-    if(slide.dataset.dashiPageNumberSignature && slide.dataset.dashiPageNumberSignature !== signature){
+    if(slide.dataset.simplePageNumberSignature && slide.dataset.simplePageNumberSignature !== signature){
       bumpOverviewThumbRevision(slide);
     }
-    slide.dataset.dashiPageNumberSignature = signature;
-    slide.querySelectorAll('[data-dashi-page-number]').forEach(slot => {
+    slide.dataset.simplePageNumberSignature = signature;
+    slide.querySelectorAll('[data-simple-page-number]').forEach(slot => {
       syncDeckPageNumberSlot(slot, state);
     });
-    slide.querySelectorAll('[data-dashi-page-progress]').forEach(el => {
+    slide.querySelectorAll('[data-simple-page-progress]').forEach(el => {
       const pct = state.total > 0 ? Math.max(0, Math.min(100, Math.round((state.current / state.total) * 100))) : 0;
       el.style.width = pct + '%';
     });
@@ -3848,19 +3848,19 @@ function syncDeckPageNumbers(scope=document){
 window.__syncDeckPageNumbers = syncDeckPageNumbers;
 
 function syncDeckPageNumberSlot(slot, state){
-  const pad = Number(slot.dataset.dashiPagePad || 2);
-  const totalPad = Number(slot.dataset.dashiPageTotalPad || 2);
-  const separator = slot.dataset.dashiPageSeparator || ' / ';
+  const pad = Number(slot.dataset.simplePagePad || 2);
+  const totalPad = Number(slot.dataset.simplePageTotalPad || 2);
+  const separator = slot.dataset.simplePageSeparator || ' / ';
   const currentText = formatDeckPageNumber(state.current, pad);
   const totalText = formatDeckPageNumber(state.total, totalPad);
-  const currentEl = slot.querySelector('[data-dashi-page-current]');
-  const totalEl = slot.querySelector('[data-dashi-page-total]');
-  const separatorEl = slot.querySelector('[data-dashi-page-separator]');
+  const currentEl = slot.querySelector('[data-simple-page-current]');
+  const totalEl = slot.querySelector('[data-simple-page-total]');
+  const separatorEl = slot.querySelector('[data-simple-page-separator]');
   if(currentEl) currentEl.textContent = currentText;
   if(totalEl) totalEl.textContent = totalText;
   if(separatorEl) separatorEl.textContent = separator;
   if(!currentEl && !totalEl){
-    slot.textContent = slot.dataset.dashiPageNumber === 'current'
+    slot.textContent = slot.dataset.simplePageNumber === 'current'
       ? currentText
       : `${currentText}${separator}${totalText}`;
   }
@@ -3895,7 +3895,7 @@ function writeStoredSlideIndex(index){
 
 function previewStoreKey(){
   const signature = window.__deckViewModel?.model?.state?.__deckSignature || location.pathname || 'deck';
-  return `dashi-ppt-preview:${signature}`;
+  return `simple-ppt-preview:${signature}`;
 }
 window.__previewStoreKey = previewStoreKey;
 
@@ -4129,10 +4129,10 @@ function uniquifySvgCloneIds(root, label='clone', stableIdentity=''){
     return idNodes.map((node, nodeIndex) => {
       const currentId = node.id || '';
       const originalId = stable
-        ? (node.dataset.dashiSvgOriginalId || currentId)
+        ? (node.dataset.simpleSvgOriginalId || currentId)
         : currentId;
-      if(stable && originalId && !node.dataset.dashiSvgOriginalId){
-        node.dataset.dashiSvgOriginalId = originalId;
+      if(stable && originalId && !node.dataset.simpleSvgOriginalId){
+        node.dataset.simpleSvgOriginalId = originalId;
       }
       return {svg, svgIndex, node, nodeIndex, currentId, originalId};
     }).filter(entry => entry.originalId);
@@ -4290,12 +4290,12 @@ function namespaceDuplicatedRuntimeSlideDom(slide){
     delete node.dataset.editing;
     delete node.dataset.editBefore;
   });
-  slide.querySelectorAll('image-slot,.dslot,.acl-slot,.kx-imgslot,[data-slot-id],[data-dashi-slot-id]').forEach((node, index) => {
+  slide.querySelectorAll('image-slot,.dslot,.acl-slot,.kx-imgslot,[data-slot-id],[data-simple-slot-id]').forEach((node, index) => {
     if(node.dataset.slotId && !node.dataset.slotId.startsWith(`${copyId}:`)){
       node.dataset.slotId = `${copyId}:${node.dataset.slotId}`;
     }
-    if(node.dataset.dashiSlotId && !node.dataset.dashiSlotId.startsWith(`${copyId}:`)){
-      node.dataset.dashiSlotId = `${copyId}:${node.dataset.dashiSlotId}`;
+    if(node.dataset.simpleSlotId && !node.dataset.simpleSlotId.startsWith(`${copyId}:`)){
+      node.dataset.simpleSlotId = `${copyId}:${node.dataset.simpleSlotId}`;
     }
     if(node.dataset.mediaKey && !node.dataset.mediaKey.startsWith(`${copyId}:`)){
       node.dataset.mediaKey = `${copyId}:${node.dataset.mediaKey}`;
@@ -4943,7 +4943,7 @@ function getActiveSlide(){
 
 function isDeckFileSlotTarget(target){
   if(!(target instanceof Element)) return false;
-  if(target.closest('[data-dashi-host-image-slot],image-slot,[role="button"],.gxn-slot,.pulse-imgframe,.acl-slot,.kx-imgslot,.dslot')) return true;
+  if(target.closest('[data-simple-host-image-slot],image-slot,[role="button"],.gxn-slot,.pulse-imgframe,.acl-slot,.kx-imgslot,.dslot')) return true;
   return target.matches?.('input[type="file"]') || !!target.closest('input[type="file"]');
 }
 window.__isDeckFileSlotTarget = isDeckFileSlotTarget;
@@ -5358,9 +5358,9 @@ function collectLogicalVariantSyncTextNames(source, sourceModel, state, onRender
 function collectRenderedMediaStateKeys(root){
   const keys = new Set();
   root?.querySelectorAll?.(
-    'image-slot,.dslot,.acl-slot,.kx-imgslot,[data-slot-id],[data-dashi-slot-id],[data-media-key]',
+    'image-slot,.dslot,.acl-slot,.kx-imgslot,[data-slot-id],[data-simple-slot-id],[data-media-key]',
   ).forEach(node => {
-    [node.dataset?.mediaKey, node.dataset?.slotId, node.dataset?.dashiSlotId].forEach(value => {
+    [node.dataset?.mediaKey, node.dataset?.slotId, node.dataset?.simpleSlotId].forEach(value => {
       const key = String(value || '');
       if(key) keys.add(key);
     });
@@ -7065,7 +7065,7 @@ refreshRailCatalog();
 (function(){
   const stack = [];
   let applying = false;
-  window.__dashiUndo = {
+  window.__simpleUndo = {
     get applying(){ return applying; },
     push(action){
       if(applying || !action || typeof action.undo !== 'function') return;
@@ -7085,7 +7085,7 @@ refreshRailCatalog();
     const key = String(event.key || '').toLowerCase();
     if(key !== 'z' || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
     if(isDeckTypingTarget(event.target)) return;
-    if(window.__dashiUndo.undo()){
+    if(window.__simpleUndo.undo()){
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -7108,7 +7108,7 @@ refreshRailCatalog();
   }
 
   const DEFAULT_PREVIEW_COUNT_BUTTON_LIMIT = 8;
-  const STORE = 'dashi-ppt-preview';
+  const STORE = 'simple-ppt-preview';
   const viewModel = window.__deckViewModel;
   let deckSlides = readPreviewDeckSlides();
   const propsField = document.getElementById('preview-props-field');
@@ -7548,7 +7548,7 @@ refreshRailCatalog();
   function setDeckStyleValue(key, value){
     const previous = {...(viewModel?.peek?.('deckStyle') || {})};
     if(previous[key] === value) return;
-    window.__dashiUndo?.push?.({label:'deck-style', undo:() => applyDeckStyle(previous)});
+    window.__simpleUndo?.push?.({label:'deck-style', undo:() => applyDeckStyle(previous)});
     applyDeckStyle({...previous, [key]:value});
   }
 
@@ -7581,7 +7581,7 @@ refreshRailCatalog();
   // 本地草稿、导出快照、缩略图刷新、撤销),浏览器运行时经 resolveDeckBrand 叠到 goal 的 brand 上,页面不知道值从哪来。
   // 编辑中的输入框不重建:分组 DOM 只在主题 / 声明变化时重建,其余时候按当前状态同步各控件。
   const DECK_SETTING_TYPES = new Set(['text', 'image', 'toggle', 'color', 'select']);
-  const DECK_GROUP_COLLAPSE_STORE = 'dashi-ppt-deck-groups-collapsed';
+  const DECK_GROUP_COLLAPSE_STORE = 'simple-ppt-deck-groups-collapsed';
   const DECK_LOGO_TYPES = {'image/png':'png', 'image/jpeg':'jpg', 'image/svg+xml':'svg', 'image/webp':'webp'};
   const DECK_LOGO_MAX_EDGE = 1200;
   let deckSettingFields = [];
@@ -7664,7 +7664,7 @@ refreshRailCatalog();
     const same = Object.keys(next).length === Object.keys(previous).length
       && Object.entries(next).every(([key, value]) => previous[key] === value);
     if(same) return false;
-    if(!opts.skipUndo) window.__dashiUndo?.push?.({label:'deck-setting', undo:() => applyDeckStyle(previous)});
+    if(!opts.skipUndo) window.__simpleUndo?.push?.({label:'deck-setting', undo:() => applyDeckStyle(previous)});
     applyDeckStyle(next);
     return true;
   }
@@ -7986,7 +7986,7 @@ refreshRailCatalog();
       note.appendChild(why);
       row.appendChild(note);
       const missing = new Set();
-      window.addEventListener('dashi:campus-school-assets-missing', event => {
+      window.addEventListener('simple:campus-school-assets-missing', event => {
         const key = event?.detail?.school;
         if(!key) return;
         missing.add(key);
@@ -9173,8 +9173,8 @@ refreshRailCatalog();
   document.getElementById('preview-reset')?.addEventListener('click', () => {
     localStorage.removeItem(STORE);
     Object.keys(localStorage).filter(key => key.startsWith(`${STORE}:`)).forEach(key => localStorage.removeItem(key));
-    localStorage.removeItem('dashi-ppt-view-model');
-    Object.keys(localStorage).filter(key => key.startsWith('dashi-ppt-current-slide:')).forEach(key => localStorage.removeItem(key));
+    localStorage.removeItem('simple-ppt-view-model');
+    Object.keys(localStorage).filter(key => key.startsWith('simple-ppt-current-slide:')).forEach(key => localStorage.removeItem(key));
     location.reload();
   });
 
@@ -9245,7 +9245,7 @@ refreshRailCatalog();
     const { PDFDocument } = window.PDFLib;
     const pdf = await PDFDocument.create();
     pdf.setTitle(title || 'Deck PDF Export');
-    pdf.setAuthor('Dashi PPT');
+    pdf.setAuthor('Simple PPT');
     pdf.setSubject('Browser-captured PDF export');
     const PDF_W = 16 * 72, PDF_H = 9 * 72;
     for(const dataUrl of pages){
@@ -10059,7 +10059,7 @@ refreshRailCatalog();
       const excluded = logicalIds.filter(logicalId => !retainedLogicalIds.has(logicalId));
       if(retained.length && excluded.length){
         throw new Error(
-          `[dashi-ppt] HTML export state closure ambiguous owner "${owner}" in ${channel} state channel: matching owner types [${types.join(', ')}]; retained logical slides [${retained.join(', ')}] conflict with excluded logical slides [${excluded.join(', ')}].`,
+          `[simple-ppt] HTML export state closure ambiguous owner "${owner}" in ${channel} state channel: matching owner types [${types.join(', ')}]; retained logical slides [${retained.join(', ')}] conflict with excluded logical slides [${excluded.join(', ')}].`,
         );
       }
       return {
@@ -10966,22 +10966,22 @@ refreshRailCatalog();
   // (常见于 Agent 随手起的通用静态服务器如 `python3 -m http.server`,POST 一律 501,
   // 或预览服务进程已退出)。两种场景都引导用户把提示词发给 AI 走正确的预览/导出流程。
   function deckSkillNameForPrompt(){
-    const name = document.querySelector('meta[name="dashi-skill-name"]')?.getAttribute('content')?.trim();
+    const name = document.querySelector('meta[name="simple-skill-name"]')?.getAttribute('content')?.trim();
     return name && /^[a-z0-9][a-z0-9-]{0,63}$/.test(name) ? name : 'simple-html-report-v2';
   }
   const EXPORT_GUIDE_COPY = {
     file: {
       title: window.__deckI18n.ui('当前非 HTTP 模式,无法导出'),
-      desc: window.__deckI18n.ui('直接打开本地 HTML 文件时没有导出服务。把下面的提示词发给 AI,让它用 Dashi PPT 的预览服务打开后再导出:'),
+      desc: window.__deckI18n.ui('直接打开本地 HTML 文件时没有导出服务。把下面的提示词发给 AI,让它用 Simple PPT 的预览服务打开后再导出:'),
       startLabel: window.__deckI18n.ui('发送给 AI,启动预览服务:'),
-      // 提示词必须指名本技能(高校版 simple-html-report-v2,与原版 dashi-ppt 可能装在同一处)的预览服务:
+      // 提示词必须指名本技能 simple-html-report-v2 的预览服务:
       // 只说"启动 http 服务"会诱导 AI 用 python -m http.server 等静态服务器,那正是 no-service 场景的事故根源。
-      // 技能名取自 <meta name="dashi-skill-name">(渲染时按分发配置写入)。
+      // 技能名取自 <meta name="simple-skill-name">(渲染时按分发配置写入)。
       startPrompt: () => window.__deckI18n.ui('帮我用 {skill} 的预览服务启动这个 PPT 的预览 {dir}', {skill: deckSkillNameForPrompt(), dir: deckLocalDirForPrompt()}),
     },
     'no-service': {
       title: window.__deckI18n.ui('当前服务不支持导出'),
-      desc: window.__deckI18n.ui('这个地址后面没有可用的导出服务(可能是一个纯静态文件服务器,或预览服务已退出)。把下面的提示词发给 AI,让它用 Dashi PPT 自带的预览服务重新启动:'),
+      desc: window.__deckI18n.ui('这个地址后面没有可用的导出服务(可能是一个纯静态文件服务器,或预览服务已退出)。把下面的提示词发给 AI,让它用 Simple PPT 自带的预览服务重新启动:'),
       startLabel: window.__deckI18n.ui('发送给 AI,重启预览服务:'),
       startPrompt: () => window.__deckI18n.ui('帮我用 {skill} 的预览服务重新启动这个 PPT 的预览', {skill: deckSkillNameForPrompt()}),
     },
@@ -11225,10 +11225,10 @@ refreshRailCatalog();
 	    delete el.dataset.editing;
 	    delete el.dataset.editBefore;
 	    saveTextElement(el, {dirty:changed, userEdit:changed});
-	    if(changed && !window.__dashiUndo?.applying){
+	    if(changed && !window.__simpleUndo?.applying){
 	      const key = el.dataset.editableId;
 	      const syncName = el.dataset.syncText || '';
-	      window.__dashiUndo?.push?.({
+	      window.__simpleUndo?.push?.({
 	        label: 'text',
 	        undo: () => restoreTextElement(key, syncName, before),
 	      });
@@ -11332,7 +11332,7 @@ refreshRailCatalog();
   function isTextCandidate(el){
     if(!(el instanceof HTMLElement)) return false;
     if(el.hasAttribute('data-editable-skip')) return false;
-    if(el.closest('[data-dashi-page-number]')) return false;
+    if(el.closest('[data-simple-page-number]')) return false;
     if(el.parentElement?.closest('[data-editable-id]')) return false;
     if(window.__isDeckFileSlotTarget?.(el) || el.closest('#nav,#deck-page-pager,#preview-panel,#preview-panel-collapse')) return false;
     if(['SCRIPT','STYLE','CANVAS','SVG','PATH','BUTTON','INPUT','SELECT','TEXTAREA','VIDEO','IMG'].includes(el.tagName)) return false;
@@ -11833,7 +11833,7 @@ refreshRailCatalog();
 (function(){
   const btn=document.getElementById('preview-theme-toggle');
   if(!btn) return;
-  const KEY='dashi-pp-chrome-theme';
+  const KEY='simple-pp-chrome-theme';
   const SUN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
   const MOON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
   const systemDark=()=>matchMedia('(prefers-color-scheme:dark)').matches;
@@ -11866,7 +11866,7 @@ refreshRailCatalog();
 (function(){
   const plan = window.__ppIntroPlan || {};
   const rootEl = document.documentElement;
-  const SEEN_KEY = plan.key || ('dashi-ppt-intro-seen:' + location.pathname + '|' + document.title);
+  const SEEN_KEY = plan.key || ('simple-ppt-intro-seen:' + location.pathname + '|' + document.title);
   const ui = (text, params) => window.__deckI18n?.ui ? window.__deckI18n.ui(text, params) : text;
   let session = null;
   window.__ppIntroState = 'idle';
@@ -12612,7 +12612,7 @@ refreshRailCatalog();
     rootEl.classList.remove('pp-intro-running');
     session = null;
     window.__ppIntroState = reason === 'skip' ? 'skipped' : reason;
-    try { dispatchEvent(new CustomEvent('dashi-intro-end', { detail: { reason } })); } catch {}
+    try { dispatchEvent(new CustomEvent('simple-intro-end', { detail: { reason } })); } catch {}
     s.resolve?.(reason);
   }
 

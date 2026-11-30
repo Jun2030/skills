@@ -24,8 +24,8 @@ import { flattenDeckSettingFields, resolveDeckBrand } from '../../deck-brand.mjs
 import { DECK_COVER_LAYOUTS, pickDeckCover, sameDeckCover } from '../../deck-cover.mjs';
 import { guardAccent } from '../../deck-accent.mjs';
 // JAD-201:主题注册表(runtimePages + 图片槽 Provider 包裹)从可注入模块取。
-// renderDeck 打包时把 `@dashi/theme-registry` 别名指向「全主题」或「按 deck 实际用到的主题裁剪版」。
-import { runtimePages, themeOverrides, wrapThemeImageProviders } from '@dashi/theme-registry';
+// renderDeck 打包时把 `@simple/theme-registry` 别名指向「全主题」或「按 deck 实际用到的主题裁剪版」。
+import { runtimePages, themeOverrides, wrapThemeImageProviders } from '@simple/theme-registry';
 
 const mountedRoots = new WeakMap();
 const rootMediaApis = new WeakMap();
@@ -43,9 +43,9 @@ const CONTRACT_VALUE_OMIT = Symbol('contract-value-omit');
 const RUNTIME_MOTION_SUPPRESSION_ATTR = 'data-runtime-motion-suppressed';
 
 function ensureRuntimeMotionSuppressionStyle() {
-  if (typeof document === 'undefined' || document.querySelector('style[data-dashi-runtime-motion-suppression]')) return;
+  if (typeof document === 'undefined' || document.querySelector('style[data-simple-runtime-motion-suppression]')) return;
   const style = document.createElement('style');
-  style.dataset.dashiRuntimeMotionSuppression = 'true';
+  style.dataset.simpleRuntimeMotionSuppression = 'true';
   style.textContent = `[${RUNTIME_MOTION_SUPPRESSION_ATTR}],[${RUNTIME_MOTION_SUPPRESSION_ATTR}] *,[${RUNTIME_MOTION_SUPPRESSION_ATTR}] *::before,[${RUNTIME_MOTION_SUPPRESSION_ATTR}] *::after{animation:none!important;transition:none!important}`;
   document.head.appendChild(style);
 }
@@ -263,10 +263,10 @@ function isRuntimeSlideActive(slide) {
   return !!slide?.hasAttribute?.('data-deck-active') || !!slide?.classList?.contains?.('active');
 }
 
-// 卸掉视频的 src 释放解码器时,把原地址记在 data-dashi-released-src 上:相邻页只卸视频、
+// 卸掉视频的 src 释放解码器时,把原地址记在 data-simple-released-src 上:相邻页只卸视频、
 // 不卸 React 树(cv-near),翻回来重新渲染时 React 认为 src 没变、不会再写回属性,
 // 视频就停在第 0 帧(学校封面的背景视频)。restoreReleasedVideos 在页面重新激活时写回。
-const RELEASED_SRC_ATTR = 'data-dashi-released-src';
+const RELEASED_SRC_ATTR = 'data-simple-released-src';
 
 function releaseVideoElement(video) {
   video.pause?.();
@@ -327,8 +327,8 @@ function renderMedia(value, props = {}) {
     const poster = videoPosterSrc(item.src);
     if (!active) {
       return poster
-        ? <img src={poster} alt="" loading="lazy" decoding="async" data-dashi-video-poster="true" {...mediaProps} />
-        : <div aria-hidden="true" data-dashi-video-poster="true" {...mediaProps} />;
+        ? <img src={poster} alt="" loading="lazy" decoding="async" data-simple-video-poster="true" {...mediaProps} />
+        : <div aria-hidden="true" data-simple-video-poster="true" {...mediaProps} />;
     }
     return (
       <video
@@ -376,7 +376,7 @@ function createMediaApi(slide, baseProps, entry, defaults) {
     // the slot — the media a user just dropped renders once, then the
     // background/media control reverts and the video disappears.
     const nextProps = sanitizeExternalStateValues(entry, defaults, stripRuntimeProps({ ...sourceProps, [key]: nextList, ...extraProps }));
-    window.__dashiUndo?.push?.({
+    window.__simpleUndo?.push?.({
       label: 'media',
       undo: () => updateList(key, index, previousValue, previousExtraProps),
     });
@@ -456,13 +456,13 @@ function HostImageSlot({ mediaApi, index, options = {} }) {
 
   return (
     <div
-      data-dashi-host-image-slot="true"
-      data-dashi-media-kind={item?.kind || ''}
-      data-dashi-video-native={preserveVideoSize ? 'true' : undefined}
-      data-dashi-video-ratio={preserveVideoRatio ? 'true' : undefined}
-      data-dashi-contain-media={containMedia ? 'true' : undefined}
-      data-dashi-adaptive-media={adaptiveMedia ? 'true' : undefined}
-      data-dashi-fallback-ratio={adaptiveMedia && fallbackRatio ? String(fallbackRatio) : undefined}
+      data-simple-host-image-slot="true"
+      data-simple-media-kind={item?.kind || ''}
+      data-simple-video-native={preserveVideoSize ? 'true' : undefined}
+      data-simple-video-ratio={preserveVideoRatio ? 'true' : undefined}
+      data-simple-contain-media={containMedia ? 'true' : undefined}
+      data-simple-adaptive-media={adaptiveMedia ? 'true' : undefined}
+      data-simple-fallback-ratio={adaptiveMedia && fallbackRatio ? String(fallbackRatio) : undefined}
       style={{
         position: 'relative',
         width: preserveVideoSize ? nativeWidth : '100%',
@@ -786,26 +786,26 @@ function bindRenderedImageSlots(root, mediaApi) {
     const slot = event.target.closest?.('.gxn-slot');
     if (!slot || !root.contains(slot)) return;
     event.preventDefault();
-    slot.classList.add('is-dashi-drag-over');
+    slot.classList.add('is-simple-drag-over');
   });
 
   root.addEventListener('dragleave', event => {
     const slot = event.target.closest?.('.gxn-slot');
-    if (slot && root.contains(slot)) slot.classList.remove('is-dashi-drag-over');
+    if (slot && root.contains(slot)) slot.classList.remove('is-simple-drag-over');
   });
 
   root.addEventListener('drop', event => {
     const slot = event.target.closest?.('.gxn-slot');
     if (!slot || !root.contains(slot)) return;
     event.preventDefault();
-    slot.classList.remove('is-dashi-drag-over');
+    slot.classList.remove('is-simple-drag-over');
     const file = event.dataTransfer?.files?.[0];
     rootMediaApis.get(root)?.acceptFile('images', getGxnSlotIndex(root, slot), file);
   });
 
   // theme04's <image-slot> custom element manages its own upload/persistence
   // (shadow DOM + sidecar/localStorage) entirely outside this bridge, and
-  // notifies content changes via a bubbling 'dashi-image-slot-change' event
+  // notifies content changes via a bubbling 'simple-image-slot-change' event
   // (see source/image-slot.js `_notifyHost`). Fold that into props.images at
   // the slot's DOM-order index — same indexing applyImageSlotSources() uses
   // to read the initial src back out — so uploads land in the deck's own
@@ -815,18 +815,18 @@ function bindRenderedImageSlots(root, mediaApi) {
   // A page can gate its "real" <image-slot> behind another control (e.g.
   // backgroundMode:'unicorn'|'media') and mount an EditOnlySlot fallback with
   // the same id as an upload entry point before the editor finds that
-  // control. The fallback element can declare a `data-dashi-media-extra-props`
+  // control. The fallback element can declare a `data-simple-media-extra-props`
   // JSON attribute (companion props to write atomically with the upload, only
   // applied when a value actually lands — clearing an image shouldn't also
   // flip an unrelated gate) so the write doesn't land invisibly behind a gate
   // that's still at its default.
-  root.addEventListener('dashi-image-slot-change', event => {
+  root.addEventListener('simple-image-slot-change', event => {
     const slot = event.target;
     if (!slot || slot.tagName !== 'IMAGE-SLOT' || !root.contains(slot)) return;
     const index = [...root.querySelectorAll('image-slot')].indexOf(slot);
     if (index < 0) return;
     const value = event.detail?.value ?? null;
-    const extraProps = value ? readJson(slot.getAttribute('data-dashi-media-extra-props'), null) : null;
+    const extraProps = value ? readJson(slot.getAttribute('data-simple-media-extra-props'), null) : null;
     rootMediaApis.get(root)?.set('images', index, value, extraProps || undefined);
   });
 }
@@ -932,7 +932,7 @@ function normalizeExternalValues(entry, defaults, values) {
   carryCountKeysForChangedArrays(contract, contractValues, authoredValues);
   const { values: normalizedValues, error } = safeNormalizeContractValues(entry, contract, contractValues, baselineValues);
   if (error) {
-    console.warn(`[dashi-ppt] dropped invalid prop(s) for "${entry.key}" instead of crashing the render`, error);
+    console.warn(`[simple-ppt] dropped invalid prop(s) for "${entry.key}" instead of crashing the render`, error);
   }
   return { ...normalizedValues, ...passthroughValues };
 }
@@ -1280,11 +1280,11 @@ function renderRuntimeThemeSlide(slide, values = {}, options = {}) {
     if (isRuntimeSlideActive(slide)) restoreReleasedVideos(root);
     root.dataset.importedThemeRuntime = 'true';
     const pageSpec = inferDeckPagePropSpec(entry);
-    if (pageSpec) root.dataset.dashiDynamicPageProps = pageSpec.kind;
+    if (pageSpec) root.dataset.simpleDynamicPageProps = pageSpec.kind;
     window.__syncDeckPageNumbers?.(slide);
     return true;
   } catch (error) {
-    console.error(`[dashi-ppt] runtime render failed for "${root.dataset.pageKey || entry.key}"`, error);
+    console.error(`[simple-ppt] runtime render failed for "${root.dataset.pageKey || entry.key}"`, error);
     return false;
   }
 }
@@ -1334,7 +1334,7 @@ function renderRuntimeBespokeSlide(slide) {
     window.__syncDeckPageNumbers?.(slide);
     return true;
   } catch (error) {
-    console.error(`[dashi-ppt] runtime render failed for bespoke variant "${getSlideStateId(slide) || ''}"`, error);
+    console.error(`[simple-ppt] runtime render failed for bespoke variant "${getSlideStateId(slide) || ''}"`, error);
     return false;
   }
 }
@@ -1479,7 +1479,7 @@ function prepareRuntimeVariant(slide, variant) {
       composition: resolveRuntimeBespokeComposition(slide, variant),
     };
   } catch (error) {
-    console.error(`[dashi-ppt] invalid bespoke runtime variant "${variant?.stateId || variant?.id || ''}"`, error);
+    console.error(`[simple-ppt] invalid bespoke runtime variant "${variant?.stateId || variant?.id || ''}"`, error);
     return null;
   }
 }

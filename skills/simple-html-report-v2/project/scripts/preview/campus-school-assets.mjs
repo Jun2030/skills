@@ -13,9 +13,9 @@ import { isPathInside } from './static-serve.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
-/** 仓库里的学校素材目录(可用 DASHI_CAMPUS_SCHOOL_ASSETS_DIR 指到别处,测试用)。 */
+/** 仓库里的学校素材目录(可用 SIMPLE_PPT_CAMPUS_SCHOOL_ASSETS_DIR 指到别处,测试用)。 */
 export function schoolAssetSourceDir() {
-  return path.resolve(process.env.DASHI_CAMPUS_SCHOOL_ASSETS_DIR || path.join(ROOT, 'src/components/themes/campus/source/assets/schools'));
+  return path.resolve(process.env.SIMPLE_PPT_CAMPUS_SCHOOL_ASSETS_DIR || path.join(ROOT, 'src/components/themes/campus/source/assets/schools'));
 }
 
 /** 请求路径 → 仓库素材文件的绝对路径;不是学校素材、或文件不存在时返回 null。 */

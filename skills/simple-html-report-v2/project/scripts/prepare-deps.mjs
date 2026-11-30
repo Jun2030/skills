@@ -2,11 +2,11 @@
 // 准备安装版 skill 的运行依赖(render_goal_deck.sh / .ps1 每次生成前调用;依赖已就绪时秒过)。
 //
 // 依赖默认不装进技能目录:宿主(如豆包工作)校验技能目录的体积 / 文件数,就地 npm install 后
-// project/node_modules 约 2500 个文件、70 MB,用过一次技能就可能被判超限、移走。放法见 dashi-paths.mjs:
+// project/node_modules 约 2500 个文件、70 MB,用过一次技能就可能被判超限、移走。放法见 simple-ppt-paths.mjs:
 //
-//   link(缺省)  装到 ~/.dashi-ppt/deps/<依赖指纹>/,project/node_modules 是指向它的符号链接 / junction;
+//   link(缺省)  装到 ~/.simple-ppt/deps/<依赖指纹>/,project/node_modules 是指向它的符号链接 / junction;
 //                链接建不出来时自动改用 external(不需要链接也能运行)。
-//   external     装到同一位置,技能目录里不放链接;npm 命令经 scripts/dashi-run.mjs 解析外部依赖。
+//   external     装到同一位置,技能目录里不放链接;npm 命令经 scripts/simple-ppt-run.mjs 解析外部依赖。
 //   local        旧做法,就地装进 project/node_modules。外部目录不可写 / 外部安装失败时也自动退回这里。
 //
 // 升级:技能目录里已有就地安装的 project/node_modules(真目录)时,不动它、继续用(依赖清单变了就照旧
@@ -25,7 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEPS_READY_MARK, depsHome, externalDepsRoot, isDepsReady, isDirectory, resolveDepsMode,
-} from './dashi-paths.mjs';
+} from './simple-ppt-paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, '..');
@@ -35,8 +35,8 @@ const STAGING_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const args = new Set(process.argv.slice(2));
 const quiet = args.has('--quiet');
 
-const info = message => { if (!quiet) console.log(`[dashi-ppt] ${message}`); };
-const warn = message => console.error(`[dashi-ppt] ${message}`);
+const info = message => { if (!quiet) console.log(`[simple-ppt] ${message}`); };
+const warn = message => console.error(`[simple-ppt] ${message}`);
 
 try {
   process.exit(main());
@@ -48,7 +48,7 @@ try {
 function main() {
   restoreNpmrc();
   const { mode, invalid } = resolveDepsMode();
-  if (invalid) warn(`DASHI_PPT_DEPS_MODE / config.json 的 depsMode 值「${invalid}」无效(可选 link / external / local),按 link 处理。`);
+  if (invalid) warn(`SIMPLE_PPT_DEPS_MODE / config.json 的 depsMode 值「${invalid}」无效(可选 link / external / local),按 link 处理。`);
 
   const local = lstatOrNull(LOCAL_NODE_MODULES);
   if (mode === 'local') {
@@ -69,7 +69,7 @@ function main() {
     const installed = installExternal(depsRoot);
     if (!installed) {
       warn(`依赖装不到技能目录之外(${displayPath(depsHome())}),改为就地安装到 project/node_modules。`
-        + '这样技能目录会多出约 2500 个文件;可设置环境变量 DASHI_PPT_DEPS_DIR 指向一个可写目录后重试。');
+        + '这样技能目录会多出约 2500 个文件;可设置环境变量 SIMPLE_PPT_DEPS_DIR 指向一个可写目录后重试。');
       if (lstatOrNull(LOCAL_NODE_MODULES)?.isSymbolicLink()) removeLink(LOCAL_NODE_MODULES);
       return finish(ensureLocalInstall());
     }
@@ -90,7 +90,7 @@ function main() {
 
   if (!ensureLink(externalModules)) {
     warn('无法在 project/ 下创建指向外部依赖的链接,改用不依赖链接的方式运行(效果相同);'
-      + '也可设置 DASHI_PPT_DEPS_MODE=external 跳过建链接。');
+      + '也可设置 SIMPLE_PPT_DEPS_MODE=external 跳过建链接。');
   } else {
     info(`依赖就绪:project/node_modules → ${displayPath(externalModules)}`);
   }
@@ -103,7 +103,7 @@ function main() {
 function finish(nodeModules) {
   if (!nodeModules) return 1;
   const cli = path.join(nodeModules, 'playwright-core', 'cli.js');
-  if (existsSync(cli) && process.env.DASHI_PPT_SKIP_BROWSER_INSTALL !== '1') {
+  if (existsSync(cli) && process.env.SIMPLE_PPT_SKIP_BROWSER_INSTALL !== '1') {
     const env = { ...process.env };
     // 镜像模式下浏览器二进制同样走 npmmirror(官方认可的 playwright 镜像),否则国内下载必败。
     if (!env.PLAYWRIGHT_DOWNLOAD_HOST && readText(path.join(PROJECT_ROOT, '.npmrc')).includes(MIRROR_REGISTRY)) {
@@ -232,7 +232,7 @@ function probeRegistry() {
 function runNpmInstall(cwd) {
   const result = spawnSync('npm', ['install', '--no-audit', '--no-fund'], {
     cwd,
-    // 输出走 stderr:调用方(dashi-run.mjs)的 stdout 可能是要给程序解析的 JSON
+    // 输出走 stderr:调用方(simple-ppt-run.mjs)的 stdout 可能是要给程序解析的 JSON
     stdio: ['ignore', 2, 2],
     shell: process.platform === 'win32',
   });

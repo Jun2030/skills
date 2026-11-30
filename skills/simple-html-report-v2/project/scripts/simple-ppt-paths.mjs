@@ -4,15 +4,15 @@
 // 大量文件——npm 依赖(约 2500 个文件、70 MB)、学校原生模板下载缓存(每所 45–90 MB)、本机 HTTPS 证书——
 // 默认都放在技能目录之外的用户级目录:
 //
-//   ~/.dashi-ppt/                      DASHI_PPT_HOME 可改
-//     deps/<依赖指纹>/node_modules     DASHI_PPT_DEPS_DIR 可改 deps 这一层
-//     campus-native/<学校>.pptx        DASHI_CAMPUS_NATIVE_CACHE_DIR 可改(实现在导出引擎 native-fetch.mjs)
-//     https-preview/                   DASHI_PPT_CERT_DIR 可改
+//   ~/.simple-ppt/                      SIMPLE_PPT_HOME 可改
+//     deps/<依赖指纹>/node_modules     SIMPLE_PPT_DEPS_DIR 可改 deps 这一层
+//     campus-native/<学校>.pptx        SIMPLE_PPT_CAMPUS_NATIVE_CACHE_DIR 可改(实现在导出引擎 native-fetch.mjs)
+//     https-preview/                   SIMPLE_PPT_CERT_DIR 可改
 //     config.json                      { "depsMode": "link" | "external" | "local" }
 //
-// 依赖的三种放法(环境变量 DASHI_PPT_DEPS_MODE 优先,其次 config.json 的 depsMode,缺省 link):
+// 依赖的三种放法(环境变量 SIMPLE_PPT_DEPS_MODE 优先,其次 config.json 的 depsMode,缺省 link):
 //   link      依赖装在 deps/<指纹>/,project/node_modules 只是指向它的符号链接(Windows 用 junction)。
-//   external  同样装在 deps/<指纹>/,但技能目录里不放任何链接;project 的 npm 命令经 scripts/dashi-run.mjs
+//   external  同样装在 deps/<指纹>/,但技能目录里不放任何链接;project 的 npm 命令经 scripts/simple-ppt-run.mjs
 //             启动,用模块解析钩子 + NODE_PATH 找到外部依赖。宿主统计文件数时如果会跟随符号链接,用这个。
 //   local     旧做法:就地装进 project/node_modules(外部目录不可写时也会自动退回这里)。
 import { createHash } from 'node:crypto';
@@ -20,7 +20,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEPS_READY_MARK = '.dashi-deps-ready.json';
+export const DEPS_READY_MARK = '.simple-deps-ready.json';
 const MODE_ALIASES = new Map([
   ['link', 'link'],
   ['symlink', 'link'],
@@ -33,14 +33,14 @@ const MODE_ALIASES = new Map([
   ['in-place', 'local'],
 ]);
 
-export function dashiHome(env = process.env) {
-  const explicit = String(env.DASHI_PPT_HOME || '').trim();
-  return path.resolve(explicit || path.join(os.homedir(), '.dashi-ppt'));
+export function simpleHome(env = process.env) {
+  const explicit = String(env.SIMPLE_PPT_HOME || '').trim();
+  return path.resolve(explicit || path.join(os.homedir(), '.simple-ppt'));
 }
 
-export function readDashiConfig(env = process.env) {
+export function readSimpleConfig(env = process.env) {
   try {
-    const config = JSON.parse(readFileSync(path.join(dashiHome(env), 'config.json'), 'utf8'));
+    const config = JSON.parse(readFileSync(path.join(simpleHome(env), 'config.json'), 'utf8'));
     return config && typeof config === 'object' ? config : {};
   } catch {
     return {};
@@ -49,16 +49,16 @@ export function readDashiConfig(env = process.env) {
 
 /** 依赖放法:link | external | local;写错的值当作缺省 link,并在 invalid 里带回原值供提示。 */
 export function resolveDepsMode(env = process.env) {
-  const fromEnv = String(env.DASHI_PPT_DEPS_MODE || '').trim().toLowerCase();
-  const fromConfig = String(readDashiConfig(env).depsMode || '').trim().toLowerCase();
+  const fromEnv = String(env.SIMPLE_PPT_DEPS_MODE || '').trim().toLowerCase();
+  const fromConfig = String(readSimpleConfig(env).depsMode || '').trim().toLowerCase();
   const raw = fromEnv || fromConfig;
   const mode = MODE_ALIASES.get(raw);
   return { mode: mode || 'link', source: raw ? (fromEnv ? 'env' : 'config') : 'default', invalid: raw && !mode ? raw : '' };
 }
 
 export function depsHome(env = process.env) {
-  const explicit = String(env.DASHI_PPT_DEPS_DIR || '').trim();
-  return path.resolve(explicit || path.join(dashiHome(env), 'deps'));
+  const explicit = String(env.SIMPLE_PPT_DEPS_DIR || '').trim();
+  return path.resolve(explicit || path.join(simpleHome(env), 'deps'));
 }
 
 /**

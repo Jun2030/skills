@@ -116,15 +116,15 @@ export function DeckPageNumber({
       {...rest}
       className={className}
       style={style}
-      data-dashi-page-number="fraction"
-      data-dashi-page-pad={pad}
-      data-dashi-page-total-pad={totalPad}
-      data-dashi-page-separator={separator}
+      data-simple-page-number="fraction"
+      data-simple-page-pad={pad}
+      data-simple-page-total-pad={totalPad}
+      data-simple-page-separator={separator}
       data-editable-skip="true"
     >
-      <b data-dashi-page-current="" style={{ ...(accentStyle || {}), ...(currentStyle || {}) }}>{page}</b>
-      <span data-dashi-page-separator="true">{separator}</span>
-      <span data-dashi-page-total="" style={totalStyle}>{total}</span>
+      <b data-simple-page-current="" style={{ ...(accentStyle || {}), ...(currentStyle || {}) }}>{page}</b>
+      <span data-simple-page-separator="true">{separator}</span>
+      <span data-simple-page-total="" style={totalStyle}>{total}</span>
     </Tag>
   );
 }
@@ -142,11 +142,11 @@ export function DeckPageCurrent({
       {...rest}
       className={className}
       style={style}
-      data-dashi-page-number="current"
-      data-dashi-page-pad={pad}
+      data-simple-page-number="current"
+      data-simple-page-pad={pad}
       data-editable-skip="true"
     >
-      <span data-dashi-page-current="">{value}</span>
+      <span data-simple-page-current="">{value}</span>
     </Tag>
   );
 }

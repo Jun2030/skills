@@ -172,7 +172,7 @@ function MediaSlot({ id, placeholder = 'IMAGE', fit = 'cover', radius = 18, onAs
 
   return (
     <div ref={rootRef} className={`media-slot ${over ? 'is-over' : ''} ${media?.src ? 'is-filled' : ''} ${className}`}
-         data-dashi-slot-id={id || undefined}
+         data-simple-slot-id={id || undefined}
          style={{ borderRadius: radius }}
          onPointerDown={stopSlotNavigation}
          onMouseDown={stopSlotNavigation}
@@ -244,9 +244,9 @@ function videoPosterSrc(src) {
 function MediaSlotVideoPoster({ src, fit }) {
   const poster = videoPosterSrc(src);
   return poster ? (
-    <img className="media-slot-img" src={poster} alt="" loading="lazy" decoding="async" data-dashi-video-poster="true" style={{ objectFit: fit }} />
+    <img className="media-slot-img" src={poster} alt="" loading="lazy" decoding="async" data-simple-video-poster="true" style={{ objectFit: fit }} />
   ) : (
-    <div className="media-slot-img" aria-hidden="true" data-dashi-video-poster="true" />
+    <div className="media-slot-img" aria-hidden="true" data-simple-video-poster="true" />
   );
 }
 

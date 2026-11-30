@@ -1,6 +1,6 @@
 // JAD-203:交付件浏览器运行时(imported-theme-runtime.js)的构建配置与构建器。
 //
-// 单一事实来源:client-runtime.jsx 经 `@dashi/theme-registry` 别名引入注册表。两条等价路径:
+// 单一事实来源:client-runtime.jsx 经 `@simple/theme-registry` 别名引入注册表。两条等价路径:
 //   - 源路径(dev):别名指向「全主题签入注册表」或「按 deck 裁剪的源注册表」(引 themeNN/runtime.jsx + 源 context)。
 //   - 模块路径(安装版):别名指向「引预构建 minified 模块(themeNN.module.mjs)的注册表」,
 //     安装版无可读主题 *.jsx 源也能链接出与源路径等价的运行时(单一 React,水合行为一致)。
@@ -74,7 +74,7 @@ function clientRuntimeBuildOptions({ root, outFile, registryPath }) {
     platform: 'browser',
     jsx: 'automatic',
     alias: {
-      '@dashi/theme-registry': registryPath,
+      '@simple/theme-registry': registryPath,
       // 强制 react 各子路径解析到 ROOT 的单一副本(去重根因,见 reactAliasMap)。
       ...reactAliasMap(root),
     },
@@ -114,7 +114,7 @@ export function buildClientRuntimeFromModules({ root, outFile, themeKeys, module
 export function buildThemeModule({ root, themeKey, outDir }) {
   const themesDir = path.join(root, 'src/components/themes');
   const entrySource = buildThemeModuleEntrySource(themeKey, { importPrefix: `${themesDir}${path.sep}` });
-  const cacheDir = path.join(resolveNodeModulesDir(root), '.cache/dashi-theme-runtime-build');
+  const cacheDir = path.join(resolveNodeModulesDir(root), '.cache/simple-theme-runtime-build');
   fs.mkdirSync(cacheDir, { recursive: true });
   const entryPath = path.join(cacheDir, `module-entry-${themeKey}-${process.pid}-${Date.now()}-${rand()}.jsx`);
   fs.writeFileSync(entryPath, entrySource);
@@ -147,7 +147,7 @@ export function buildThemeModule({ root, themeKey, outDir }) {
 }
 
 function writeTempRegistry(root, source, cacheDirOverride) {
-  const cacheDir = cacheDirOverride || path.join(resolveNodeModulesDir(root), '.cache/dashi-theme-registry');
+  const cacheDir = cacheDirOverride || path.join(resolveNodeModulesDir(root), '.cache/simple-theme-registry');
   fs.mkdirSync(cacheDir, { recursive: true });
   const registryPath = path.join(cacheDir, `registry-${process.pid}-${Date.now()}-${rand()}.jsx`);
   fs.writeFileSync(registryPath, source);

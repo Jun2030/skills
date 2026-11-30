@@ -57,23 +57,23 @@ const LEXICAL_SERVE_ROOT = path.resolve(SERVE_ROOT);
 const LEXICAL_EXPORT_DIR = path.resolve(EXPORT_DIR);
 
 // 空闲自退:长期无人访问的预览服务不应无限期占用端口/进程。有进行中导出任务时不退。
-// DASHI_PPT_PREVIEW_IDLE_MS 是仅测试用的毫秒级后门,优先于 DASHI_PPT_PREVIEW_IDLE_HOURS。
-// DASHI_PPT_PREVIEW_IDLE_CHECK_MS 同样仅测试用,覆盖检查间隔以加速回归测试。
+// SIMPLE_PPT_PREVIEW_IDLE_MS 是仅测试用的毫秒级后门,优先于 SIMPLE_PPT_PREVIEW_IDLE_HOURS。
+// SIMPLE_PPT_PREVIEW_IDLE_CHECK_MS 同样仅测试用,覆盖检查间隔以加速回归测试。
 const IDLE_LIMIT_MS = resolveIdleLimitMs();
 const IDLE_CHECK_INTERVAL_MS = resolveIdleCheckIntervalMs(IDLE_LIMIT_MS);
 let lastActivityAt = Date.now();
 
 function resolveIdleLimitMs() {
-  const msOverride = Number(process.env.DASHI_PPT_PREVIEW_IDLE_MS);
+  const msOverride = Number(process.env.SIMPLE_PPT_PREVIEW_IDLE_MS);
   if (Number.isFinite(msOverride) && msOverride >= 0) return msOverride;
-  const hoursRaw = process.env.DASHI_PPT_PREVIEW_IDLE_HOURS;
+  const hoursRaw = process.env.SIMPLE_PPT_PREVIEW_IDLE_HOURS;
   const hours = hoursRaw === undefined ? 4 : Number(hoursRaw);
   if (!Number.isFinite(hours) || hours <= 0) return 0;
   return hours * 60 * 60 * 1000;
 }
 
 function resolveIdleCheckIntervalMs(idleLimitMs) {
-  const override = Number(process.env.DASHI_PPT_PREVIEW_IDLE_CHECK_MS);
+  const override = Number(process.env.SIMPLE_PPT_PREVIEW_IDLE_CHECK_MS);
   if (Number.isFinite(override) && override > 0) return override;
   if (idleLimitMs > 0) return Math.max(1000, Math.min(5 * 60 * 1000, Math.floor(idleLimitMs / 4)));
   return 5 * 60 * 1000;

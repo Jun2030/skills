@@ -8,8 +8,8 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILL_ROOT = path.resolve(SCRIPT_DIR, '..');
 const INSTALLED_PACKAGE = path.join(SKILL_ROOT, 'project/package.json');
 const SOURCE_PACKAGE = path.join(SKILL_ROOT, 'package.json');
-// 包名 / 仓库来自 package.json 的 dashiDistribution(开发仓库根 package.json 为唯一来源,sync 时写进
-// project/package.json):高校版查的是自己的 npm 包,不会去查原版 dashi-ppt-skill、提示「更新」成原版。
+// 包名 / 仓库来自 package.json 的 simpleDistribution(开发仓库根 package.json 为唯一来源,sync 时写进
+// project/package.json):高校版查的是自己的 npm 包,不会去查原版 simple-html-report-v2、提示「更新」成原版。
 // 端点按国内可达性排序:npmmirror(国内可达)→ npm 官方 → GitHub raw(兜底,兼容 npm 包尚未发布的过渡期)。
 // 任一端点拿到版本即停,全部失败保持静默。
 const MIRROR_REGISTRY = 'https://registry.npmmirror.com';
@@ -26,7 +26,7 @@ async function main() {
   const remoteVersion = await readRemoteVersion(remoteVersionEndpoints(distribution));
   if (!remoteVersion) return;
   if (compareVersions(remoteVersion, localVersion) <= 0) return;
-  const name = distribution.displayName || 'Dashi PPT';
+  const name = distribution.displayName || 'Simple PPT';
   const repo = distribution.githubRepos[0];
   process.stdout.write(
     `发现 ${name} 新版本 ${remoteVersion}（当前 ${localVersion}）。更新方式：npx ${distribution.npmPackage}@latest`
@@ -36,7 +36,7 @@ async function main() {
 }
 
 export function readDistribution(pkg) {
-  const raw = pkg?.dashiDistribution;
+  const raw = pkg?.simpleDistribution;
   const npmPackage = String(raw?.npmPackage || '').trim();
   if (!npmPackage) return null;
   const githubRepos = (Array.isArray(raw.githubRepos) ? raw.githubRepos : []).map(String).filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo));
