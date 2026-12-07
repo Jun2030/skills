@@ -205,19 +205,29 @@ const htmlPrepareEnd = htmlPrepareStart >= 0 ? html.indexOf('function materializ
 const htmlPrepareSource = htmlPrepareStart >= 0 && htmlPrepareEnd > htmlPrepareStart
   ? html.slice(htmlPrepareStart, htmlPrepareEnd)
   : '';
-const removedInteractiveExportNodes = [
+const reportShellSelectors = [
   '#deck-topbar',
   '#deck-page-pager',
   '#slide-rail',
   '#preview-panel',
   '#preview-panel-collapse',
-  '#image-picker-input',
-  '#media-picker-input',
-].filter((selector) => htmlPrepareSource.includes(`querySelector('${selector}')?.remove()`));
-if (removedInteractiveExportNodes.length) {
-  errors.push(`HTML export must keep the editable shell and media inputs: ${removedInteractiveExportNodes.join(', ')}.`);
+  '#deck-save-status',
+];
+const missingReportShellSelectors = reportShellSelectors.filter((selector) => !htmlPrepareSource.includes(`'${selector}'`));
+if (missingReportShellSelectors.length) {
+  errors.push(`HTML export must strip the presenter console from the final report: ${missingReportShellSelectors.join(', ')}.`);
 }
-
+if (!/dataset\.mode\s*=\s*['"]present['"]/.test(htmlPrepareSource)) {
+  errors.push('HTML export must open the final report in presentation mode without the editor console.');
+}
+if (!/function enableIntroForHtmlExport\(/.test(html)
+  || !/enableIntroForHtmlExport\(clone\)/.test(html)
+  || !/dataset\.mode !== 'edit' && document\.body\?\.dataset\.mode !== 'present'/.test(html)) {
+  errors.push('HTML export must keep the cover intro animation in the final report.');
+}
+if (/'#pp-intro'|'#pp-intro-backdrop'|'\.ppi-sweep'|'\.ppi-ring'/.test(htmlPrepareSource)) {
+  errors.push('HTML export must not strip the intro animation DOM nodes.');
+}
 if (/classList\.remove\([^)]*preview-panel-open|classList\.remove\([^)]*editor-panels-collapsed/.test(htmlPrepareSource)) {
   errors.push('HTML export must preserve the current editor panel state instead of forcing a partial shell.');
 }
@@ -231,54 +241,21 @@ const previewPanelEnd = previewPanelStart >= 0 ? html.indexOf('</aside>', previe
 const previewPanelSource = previewPanelStart >= 0 && previewPanelEnd > previewPanelStart
   ? html.slice(previewPanelStart, previewPanelEnd)
   : '';
-const previewActionsIndex = previewPanelSource.indexOf('class="preview-actions"');
-const previewAuthorIndex = previewPanelSource.indexOf('class="preview-author"');
-const previewAuthorSource = previewAuthorIndex >= 0
-  ? previewPanelSource.slice(previewAuthorIndex, previewActionsIndex > previewAuthorIndex ? previewActionsIndex : undefined)
-  : '';
 if (!previewPanelSource) {
   errors.push('Preview console is missing the preview-panel container.');
-} else if (previewAuthorIndex < 0 || !previewAuthorSource.includes('@Simple PPT')) {
-  errors.push('Preview console footer must show @Simple PPT author info above the action buttons.');
-} else {
-  if (previewActionsIndex >= 0 && previewAuthorIndex > previewActionsIndex) {
-    errors.push('Preview console author info must be placed above the footer action buttons.');
-  }
+} else if (previewPanelSource.includes('class="preview-author"')
+  || /data-platform=/.test(previewPanelSource)
+  || /data-social-icon=/.test(previewPanelSource)) {
+  errors.push('Preview console must not include the author footer or social links.');
+}
 
-  const requiredSocialLinks = [
-    ['github', 'GitHub', 'assets/social-icons/github.svg'],
-    ['douyin', '抖音', 'assets/social-icons/douyin.svg'],
-    ['xiaohongshu', '小红书', 'assets/social-icons/redbook.svg'],
-    ['bilibili', 'Bilibili', 'assets/social-icons/bilibili.svg'],
-  ];
-  const missingSocialLinks = requiredSocialLinks
-    .filter(([platform, , icon]) => !new RegExp(`<a\\b(?=[^>]*data-platform="${platform}")(?=[^>]*href="[^"]+")[^>]*>[\\s\\S]*?<img\\b(?=[^>]*data-social-icon="${platform}")(?=[^>]*src="${icon}")`).test(previewAuthorSource))
-    .map(([, label]) => label);
-  if (missingSocialLinks.length) {
-    errors.push(`Preview console author info must include local SVG asset icon links for: ${missingSocialLinks.join(', ')}.`);
-  }
-
-  const socialAnchors = [...previewAuthorSource.matchAll(/<a\b([^>]*)data-platform="([^"]+)"([^>]*)>([\s\S]*?)<\/a>/g)];
-  for (const [, beforeAttrs, platform, afterAttrs, body] of socialAnchors) {
-    const text = body.replace(/<svg\b[\s\S]*?<\/svg>/g, '').replace(/<img\b[^>]*>/g, '').replace(/<[^>]+>/g, '').trim();
-    if (text) {
-      errors.push(`Preview console ${platform} social link must be icon-only, without visible text.`);
-    }
-    const attrs = `${beforeAttrs} ${afterAttrs}`;
-    if (!/\b(?:aria-label|title)=/.test(attrs)) {
-      errors.push(`Preview console ${platform} social link must keep an accessible label.`);
-    }
-  }
-
-  // 无查询参数的裸 profile URL:xsec_token 是小红书分享链路的高熵反爬参数,直接访问
-  // profile 不需要它;带上会被安全扫描(Snyk W008)判为泄露凭证。
-  const expectedXiaohongshuHref = 'https://www.xiaohongshu.com/user/profile/62e0c2bb000000001501408c';
-  const xiaohongshuAnchor = socialAnchors.find(([, , platform]) => platform === 'xiaohongshu');
-  const xiaohongshuAttrs = xiaohongshuAnchor ? `${xiaohongshuAnchor[1]} ${xiaohongshuAnchor[3]}` : '';
-  const xiaohongshuHref = xiaohongshuAttrs.match(/\bhref="([^"]+)"/)?.[1] || '';
-  if (xiaohongshuHref && xiaohongshuHref !== expectedXiaohongshuHref) {
-    errors.push('Preview console 小红书 href must match the exact profile URL.');
-  }
+const topbarStart = html.indexOf('<header id="deck-topbar"');
+const topbarEnd = topbarStart >= 0 ? html.indexOf('</header>', topbarStart) : -1;
+const replayIndex = html.indexOf('id="preview-intro-replay"');
+const resetIndex = html.indexOf('id="preview-reset"');
+if (replayIndex < 0 || resetIndex < 0 || replayIndex > resetIndex
+  || (topbarStart >= 0 && (replayIndex < topbarStart || replayIndex > topbarEnd))) {
+  errors.push('The replay-intro button must sit in the top toolbar before the reset button.');
 }
 
 if (!/function isPointInsideDeckStage\(/.test(html)) {

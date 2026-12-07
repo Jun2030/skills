@@ -1890,14 +1890,6 @@
   .preview-prop-icon-choice img{max-width:46px;max-height:46px;width:auto;height:auto;object-fit:contain;display:block}
   .preview-prop-icon-empty{width:34px;height:34px;border-radius:8px;border:1px dashed var(--pp-muted);display:grid;place-items:center;color:var(--pp-muted);font:600 11px/1 var(--sans)}
   /* footer actions */
-  .preview-author{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px 12px;border-top:1px solid var(--pp-divider)}
-  .preview-author-name{min-width:0;color:var(--pp-fg2);font:650 12px/1 var(--sans-zh);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .preview-author-links{display:flex;align-items:center;gap:6px;flex:none}
-  .preview-author-links a{width:28px;height:28px;display:grid;place-items:center;border:1px solid transparent;border-radius:6px;color:var(--pp-icon);text-decoration:none;transition:background .15s,color .15s,border-color .15s}
-  .preview-author-links a:hover{background:var(--pp-chip);border-color:var(--pp-border);color:var(--pp-fg)}
-  .preview-author-links svg{width:16px;height:16px;display:block}
-  .preview-author-links img{width:18px;height:18px;display:block;object-fit:contain}
-  .preview-author-links img[data-social-icon="github"]{filter:var(--pp-ui-icon-filter)}
   .preview-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:stretch;gap:8px;padding:8px 14px 12px}
   #preview-present-btn.pp-present{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;height:36px;border:0;border-radius:6px;cursor:pointer;background:var(--pp-blue);color:#fff;font:600 13px/1 var(--sans-zh)}
   #preview-present-btn.pp-present:hover{background:var(--pp-blue-h)}
@@ -2008,9 +2000,9 @@
   .ppi-sweep{position:fixed;z-index:36;overflow:hidden;pointer-events:none}
   .ppi-sweep>i{position:absolute;top:-10%;bottom:-10%;left:0;width:46%;background:linear-gradient(100deg,transparent 0%,rgba(255,255,255,.0) 28%,rgba(255,255,255,.26) 50%,rgba(255,255,255,0) 72%,transparent 100%);will-change:transform}
   .ppi-ring{position:fixed;z-index:90;pointer-events:none;border-radius:10px;box-shadow:0 0 0 2px var(--pp-blue,#0e9f6e);will-change:transform,opacity}
-  .preview-author-links .preview-intro-replay{width:28px;height:28px;display:grid;place-items:center;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--pp-icon);cursor:pointer;opacity:.7;transition:background .15s,color .15s,border-color .15s,opacity .15s}
-  .preview-author-links .preview-intro-replay:hover{opacity:1;background:var(--pp-chip);border-color:var(--pp-border);color:var(--pp-fg)}
-  .preview-author-links .preview-intro-replay svg{width:16px;height:16px;display:block}
+  #deck-topbar #preview-intro-replay{width:34px;height:34px;display:grid;place-items:center;padding:0;border:1px solid var(--pp-border);border-radius:6px;background:var(--pp-bg);color:var(--pp-icon);cursor:pointer;transition:background .15s,color .15s,border-color .15s}
+  #deck-topbar #preview-intro-replay:hover{background:var(--pp-chip);border-color:var(--pp-border);color:var(--pp-fg)}
+  #deck-topbar #preview-intro-replay svg{width:17px;height:17px;display:block}
 </style>
 <script>
 /* 首次打开的开场:在首屏绘制之前决定播不播,要播就先把控制台界面藏起来(body 末尾的「Deck Intro」脚本接管)。
@@ -2075,6 +2067,9 @@
         <button id="preview-export-pptx" type="button" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h20"/><path d="M4 4v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V4"/><path d="m9 20 3-3 3 3"/></svg><span>PPTX</span><kbd>可编辑</kbd></button>
       </div>
     </div>
+    <button type="button" id="preview-intro-replay" title="重新开场" aria-label="重新开场">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4h4"/><path d="M10.2 9.2v5.6l4.6-2.8Z" fill="currentColor" stroke="none"/></svg>
+    </button>
     <button id="preview-reset" type="button" title="重置全部">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4.5v4h-4"/></svg>
       <span>重置</span>
@@ -2152,26 +2147,6 @@
       <div class="preview-props" id="preview-props"></div>
     </div>
   </div>
-  <div class="preview-author" aria-label="作者信息">
-    <div class="preview-author-name">@Simple PPT</div>
-    <div class="preview-author-links" aria-label="作者社媒链接">
-      <button type="button" id="preview-intro-replay" class="preview-intro-replay" title="重播开场" aria-label="重播开场">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4h4"/><path d="M10.2 9.2v5.6l4.6-2.8Z" fill="currentColor" stroke="none"/></svg>
-      </button>
-      <a href="https://github.com/chuspeeism" target="_blank" rel="noopener noreferrer" data-platform="github" aria-label="GitHub" title="GitHub">
-        <img src="assets/social-icons/github.svg" data-social-icon="github" alt="" aria-hidden="true">
-      </a>
-      <a href="https://www.douyin.com/user/MS4wLjABAAAAohe8JB4RvITJitJ69b7cV4NTaYTMYrVI43C-3SUnPPc" target="_blank" rel="noopener noreferrer" data-platform="douyin" aria-label="抖音" title="抖音">
-        <img src="assets/social-icons/douyin.svg" data-social-icon="douyin" alt="" aria-hidden="true">
-      </a>
-      <a href="https://www.xiaohongshu.com/user/profile/62e0c2bb000000001501408c" target="_blank" rel="noopener noreferrer" data-platform="xiaohongshu" aria-label="小红书" title="小红书">
-        <img src="assets/social-icons/redbook.svg" data-social-icon="xiaohongshu" alt="" aria-hidden="true">
-      </a>
-      <a href="https://space.bilibili.com/3537118131391269/" target="_blank" rel="noopener noreferrer" data-platform="bilibili" aria-label="Bilibili" title="Bilibili">
-        <img src="assets/social-icons/bilibili.svg" data-social-icon="bilibili" alt="" aria-hidden="true">
-      </a>
-    </div>
-  </div>
 </aside>
 <script id="preview-options" type="application/json">{"themePacks":{},"current":{}}</script>
 <script id="deck-view-model" type="application/json">{}</script>
@@ -2217,7 +2192,7 @@
     '更改仅保存在本浏览器,分发前请导出': 'Changes are saved only in this browser. Export before sharing.',
     '演示控制台工具栏': 'Presenter console toolbar',
     '演示控制台': 'Presenter console',
-    '重播开场': 'Replay intro',
+    '重新开场': 'Replay intro',
     '跳过开场': 'Skip intro',
     '{count} 页': '{count} slides',
     '0/0页': '0/0',
@@ -9908,7 +9883,11 @@ refreshRailCatalog();
     await embedUnicornAssetsForExport(clone);
     clone.querySelector('.deck-export-overlay')?.remove();
     clone.querySelector('.page-transition-stage')?.remove();
-    clone.querySelector('body')?.classList.remove('exporting-deck');
+    const exportBody = clone.querySelector('body');
+    exportBody?.classList.remove('exporting-deck');
+    if(exportBody) exportBody.dataset.mode = 'present';
+    enableIntroForHtmlExport(clone);
+    appendStaticReportShellForHtmlExport(clone);
     clone.querySelectorAll('iframe[data-effect-src]').forEach(iframe => {
       if(!iframe.getAttribute('src') && iframe.dataset.effectSrc) iframe.setAttribute('src', iframe.dataset.effectSrc);
     });
@@ -9927,6 +9906,41 @@ refreshRailCatalog();
         clonedPreviewOptions.textContent = JSON.stringify(options).replace(/</g, '\\u003c');
       } catch {}
     }
+  }
+
+  // 导出件以 present 模式运行(控制台样式依赖该模式),但开场动画的 shouldSkipNow 只允许
+  // edit 模式。这里把跳过条件放宽为 edit/present 均可,使导出报告保留封面开场动画。
+  function enableIntroForHtmlExport(clone){
+    clone.querySelectorAll('script').forEach(function(script){
+      var source = script.textContent || '';
+      if(source.indexOf("if(document.body?.dataset.mode !== 'edit') return true;") >= 0){
+        script.textContent = source.replace(
+          "if(document.body?.dataset.mode !== 'edit') return true;",
+          "if(document.body?.dataset.mode !== 'edit' && document.body?.dataset.mode !== 'present') return true;",
+        );
+      }
+    });
+  }
+
+  function appendStaticReportShellForHtmlExport(clone){
+    const style = document.createElement('style');
+    style.id = 'pp-static-report-style';
+    style.textContent = [
+      '.rail-context-menu,#export-http-modal{display:none!important}',
+      '#pp-static-report-nav{position:fixed;left:50%;bottom:22px;z-index:90;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:5px;border:1px solid rgba(255,255,255,.16);border-radius:999px;background:rgba(12,14,18,.62);backdrop-filter:blur(10px);color:#fff;font:500 12px/1 system-ui,sans-serif;opacity:.82;transition:opacity .2s}',
+      '#pp-static-report-nav:hover{opacity:1}',
+      '#pp-static-report-nav button{width:30px;height:30px;border:0;border-radius:50%;background:transparent;color:#fff;cursor:pointer;font:600 17px/1 system-ui,sans-serif}',
+      '#pp-static-report-nav button:hover{background:rgba(255,255,255,.16)}',
+      '#pp-static-report-nav button:disabled{opacity:.3;cursor:default}',
+      '#pp-static-report-nav span{min-width:56px;text-align:center;font-variant-numeric:tabular-nums}',
+      '@media print{#pp-static-report-nav{display:none!important}}',
+    ].join('\n');
+    clone.querySelector('head')?.appendChild(style);
+
+    const script = document.createElement('script');
+    script.id = 'pp-static-report-script';
+    script.textContent = "(function(){\n  var selectors=['#deck-topbar','#slide-rail','#preview-panel','#preview-panel-collapse','#deck-page-pager','#deck-save-status','#hint','.rail-context-menu','#export-http-modal'];\n  selectors.forEach(function(sel){ var el=document.querySelector(sel); if(el) el.remove(); });\n  var nav=document.createElement('div');\n  nav.id='pp-static-report-nav';\n  nav.innerHTML='<button type=\"button\" data-prev aria-label=\"上一页\">‹</button><span data-count>1 / 1</span><button type=\"button\" data-next aria-label=\"下一页\">›</button>';\n  document.body.appendChild(nav);\n  var prev=nav.querySelector('[data-prev]');\n  var next=nav.querySelector('[data-next]');\n  var count=nav.querySelector('[data-count]');\n  function total(){ return (window.__getVisibleSlides?.() || document.querySelectorAll('#deck > .slide:not([hidden])')).length; }\n  function sync(){ var i=window.__currentSlideIndex||0; var n=total(); count.textContent=(i+1)+' / '+n; prev.disabled=i<=0; next.disabled=i>=n-1; }\n  prev.addEventListener('click',function(){ go((window.__currentSlideIndex||0)-1); sync(); });\n  next.addEventListener('click',function(){ go((window.__currentSlideIndex||0)+1); sync(); });\n  addEventListener('swiss-slide-change',sync);\n  addEventListener('resize',sync);\n  addEventListener('keydown',function(e){ if(e.key==='Escape'){ e.stopImmediatePropagation(); } },true);\n  sync();\n  window.__layoutDeck?.();\n})();";
+    clone.querySelector('body')?.appendChild(script);
   }
 
   function materializeHtmlExportViewModel(clone, visibleSlides){
@@ -12485,7 +12499,7 @@ refreshRailCatalog();
     const panelShown = panel && document.body.classList.contains('preview-panel-open') && !document.body.classList.contains('pp-narrow');
     if(panelShown){
       easedPair(panel, { opacity: 0, tx: 56 }, { opacity: 1, tx: 0 }, T.panel, T.panelDur);
-      const rows = [...panel.querySelectorAll('.preview-fields > *:not(.is-hidden), .preview-author')]
+      const rows = [...panel.querySelectorAll('.preview-fields > *:not(.is-hidden)')]
         .filter(el => { const r = el.getBoundingClientRect(); return r.height > 0 && r.top < vh; }).slice(0, 11);
       rows.forEach((el, n) => easedPair(el, { opacity: 0, ty: 12 }, { opacity: 1, ty: 0 }, T.panelItems + n * T.panelItemStagger, 460));
     }
