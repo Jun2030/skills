@@ -1,0 +1,100 @@
+{
+  "level": "light",
+  "confirmed": false,
+  "slides": [
+    {
+      "n": 1,
+      "layout": "cover_hero",
+      "icons": [
+        "flame"
+      ],
+      "purpose": "",
+      "focus": "大标题和主视觉",
+      "relation": "",
+      "src_hash": "9b598f59e3e7"
+    },
+    {
+      "n": 2,
+      "layout": "stats_row",
+      "icons": [
+        "download",
+        "trending-up",
+        "workflow"
+      ],
+      "purpose": "",
+      "focus": "数字",
+      "relation": "",
+      "takeaway_icon": "hourglass",
+      "src_hash": "7feb0850d138"
+    },
+    {
+      "n": 3,
+      "layout": "grid_cards",
+      "icons": [
+        "check-circle",
+        "clipboard-list",
+        "bar-chart"
+      ],
+      "purpose": "",
+      "focus": "要点卡片",
+      "relation": "",
+      "takeaway_icon": "footprints",
+      "src_hash": "bc76664d0f65"
+    },
+    {
+      "n": 4,
+      "layout": "chart",
+      "icons": [
+        "check-circle"
+      ],
+      "purpose": "",
+      "focus": "图表里的高亮数据",
+      "relation": "",
+      "src_hash": "4508c2e7a29f"
+    },
+    {
+      "n": 5,
+      "layout": "closing",
+      "icons": [
+        "calendar"
+      ],
+      "purpose": "",
+      "focus": "行动号召按钮",
+      "relation": "",
+      "src_hash": "98e468947a04"
+    }
+  ],
+  "assets": [
+    {
+      "id": "bg_content",
+      "kind": "background",
+      "variant": "content"
+    },
+    {
+      "id": "bg_cover",
+      "kind": "background",
+      "variant": "cover"
+    },
+    {
+      "id": "bg_closing",
+      "kind": "background",
+      "variant": "closing"
+    },
+    {
+      "id": "decor_leaf_l",
+      "kind": "decor",
+      "shape": "leaf"
+    },
+    {
+      "id": "decor_leaf_r",
+      "kind": "decor",
+      "shape": "leaf",
+      "flip": true
+    },
+    {
+      "id": "decor_brush",
+      "kind": "decor",
+      "shape": "brush"
+    }
+  ]
+}

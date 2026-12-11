@@ -1,0 +1,12 @@
+{
+  "slides": 5,
+  "layouts": {
+    "cover_hero": 1,
+    "stats_row": 1,
+    "grid_cards": 1,
+    "chart": 1,
+    "closing": 1
+  },
+  "anim": "click",
+  "single": true
+}

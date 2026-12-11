@@ -1,0 +1,45 @@
+/* theme: 几何色块 */
+.deck {
+  --slide-w: 1280px; --slide-h: 720px;
+  --px-per-in: 96;
+  --c-primary: #1F7A5A;
+  --c-primary_dark: #165C43;
+  --c-accent: #F2B632;
+  --c-bg_top: #FBF6E9;
+  --c-bg_bottom: #F7F0DD;
+  --c-surface: #FFFFFF;
+  --c-tint: #E7F2EC;
+  --c-text: #2A2A28;
+  --c-muted: #6A6456;
+  --c-on_primary: #FFFFFF;
+  --c-line: #E3DAC4;
+  --c-strong: #165C43;
+  --c-highlight: #1F7A5A;
+  --c-subtle: #6A6456;
+  --c-secondary: #4A473F;
+  --c-label: #1F7A5A;
+  --c-bg-top: #FBF6E9;
+  --c-bg-bottom: #F7F0DD;
+  --font-heading: "Microsoft YaHei", sans-serif;
+  --font-body: "Microsoft YaHei", sans-serif;
+  --font-display: "Arial Black";
+  --font-latin: Arial;
+  --radius-card: 3px;
+  --card-alpha: 1.00;
+  --card-shadow: none;
+  --card-border-width: 0;
+  --decor-header: 1;
+  --decor-leaf: 0;
+  --decor-brush: 0;
+  --decor-title-mark: 1;
+  --decor-emphasis: color;
+  --decor-bullet: number;
+  --chrome: standard;
+  --closing-dark: 0;
+}
+
+/* derived surfaces */
+.el[data-fill-primary] { background: var(--c-primary); }
+.el[data-fill-tint] { background: var(--c-tint); }
+.el[data-fill-surface] { background: var(--c-surface); }
+.el[data-line] { border: 1px solid var(--c-line); }

@@ -1,0 +1,45 @@
+/* theme: 蓝线发布 */
+.deck {
+  --slide-w: 1280px; --slide-h: 720px;
+  --px-per-in: 96;
+  --c-primary: #1E9E97;
+  --c-primary_dark: #11706C;
+  --c-accent: #4FE3CF;
+  --c-bg_top: #06101C;
+  --c-bg_bottom: #0A2232;
+  --c-surface: #0F2636;
+  --c-tint: #133245;
+  --c-text: #EAF6F6;
+  --c-muted: #93AFB8;
+  --c-on_primary: #FFFFFF;
+  --c-line: #1E4152;
+  --c-strong: #9AD3D0;
+  --c-highlight: #78C5C1;
+  --c-subtle: #93AFB8;
+  --c-secondary: #BED2D7;
+  --c-label: #78C5C1;
+  --c-bg-top: #06101C;
+  --c-bg-bottom: #0A2232;
+  --font-heading: "Microsoft YaHei", sans-serif;
+  --font-body: "Microsoft YaHei", sans-serif;
+  --font-display: "Arial Black";
+  --font-latin: Arial;
+  --radius-card: 10px;
+  --card-alpha: 0.80;
+  --card-shadow: none;
+  --card-border-width: 1px;
+  --decor-header: 1;
+  --decor-leaf: 0;
+  --decor-brush: 0;
+  --decor-title-mark: 1;
+  --decor-emphasis: color;
+  --decor-bullet: number;
+  --chrome: standard;
+  --closing-dark: 0;
+}
+
+/* derived surfaces */
+.el[data-fill-primary] { background: var(--c-primary); }
+.el[data-fill-tint] { background: var(--c-tint); }
+.el[data-fill-surface] { background: var(--c-surface); }
+.el[data-line] { border: 1px solid var(--c-line); }

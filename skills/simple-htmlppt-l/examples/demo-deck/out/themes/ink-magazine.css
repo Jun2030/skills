@@ -1,0 +1,45 @@
+/* theme: 墨水杂志 */
+.deck {
+  --slide-w: 1280px; --slide-h: 720px;
+  --px-per-in: 96;
+  --c-primary: #1F3A5F;
+  --c-primary_dark: #142840;
+  --c-accent: #B5452F;
+  --c-bg_top: #F4F1E8;
+  --c-bg_bottom: #F1EDE3;
+  --c-surface: #F9F7F1;
+  --c-tint: #E7ECF2;
+  --c-text: #1A1916;
+  --c-muted: #5C5A52;
+  --c-on_primary: #F9F7F1;
+  --c-line: #DDD8CA;
+  --c-strong: #142840;
+  --c-highlight: #1F3A5F;
+  --c-subtle: #5C5A52;
+  --c-secondary: #3B3A34;
+  --c-label: #1F3A5F;
+  --c-bg-top: #F4F1E8;
+  --c-bg-bottom: #F1EDE3;
+  --font-heading: "Source Han Serif SC", sans-serif;
+  --font-body: "Microsoft YaHei", sans-serif;
+  --font-display: Georgia;
+  --font-latin: Arial;
+  --radius-card: 4px;
+  --card-alpha: 1.00;
+  --card-shadow: none;
+  --card-border-width: 1px;
+  --decor-header: 0;
+  --decor-leaf: 0;
+  --decor-brush: 0;
+  --decor-title-mark: 0;
+  --decor-emphasis: color;
+  --decor-bullet: dash;
+  --chrome: editorial;
+  --closing-dark: 1;
+}
+
+/* derived surfaces */
+.el[data-fill-primary] { background: var(--c-primary); }
+.el[data-fill-tint] { background: var(--c-tint); }
+.el[data-fill-surface] { background: var(--c-surface); }
+.el[data-line] { border: 1px solid var(--c-line); }
