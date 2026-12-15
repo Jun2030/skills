@@ -1,0 +1,7 @@
+interface:
+  display_name: "Cumora Requirement Review"
+  short_description: "按 v4 规范执行需求代码/文档/测试/覆盖率审查，默认不启用 OCR，产物归档到 sekeuitest/test"
+  default_prompt: "使用 $cumora-requirement-review 按 v4 规范对需求 4187 执行完整审查：默认不启用 OCR，生成面向人的报告，先做 publish dry-run。"
+
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,72 @@
+{
+  "temp_root": "D:\\SkRepos\\.review-worktrees",
+  "sekeuitest": {
+    "path": "D:\\SkRepos\\sekeuitest",
+    "branch": "test",
+    "report_root": "docs/审查报告",
+    "cumora_folder": "审查报告"
+  },
+  "repos": [
+    {
+      "name": "recircle-business-mobile",
+      "path": "D:\\SkRepos\\recircle-business-mobile",
+      "kind": "mobile",
+      "branch": "test",
+      "ut": true
+    },
+    {
+      "name": "recircle-platform-front",
+      "path": "D:\\SkRepos\\recircle-platform-front",
+      "kind": "front",
+      "branch": "test",
+      "ut": true
+    },
+    {
+      "name": "recircle-platform",
+      "path": "D:\\SkRepos\\recircle-platform",
+      "kind": "backend",
+      "branch": "test",
+      "ut": true
+    },
+    {
+      "name": "recircle-workflow",
+      "path": "D:\\SkRepos\\recircle-workflow",
+      "kind": "workflow",
+      "branch": "test",
+      "ut": false
+    }
+  ],
+  "coverage_baseline": {
+    "recircle-platform": 80,
+    "recircle-platform-front": 80,
+    "recircle-business-mobile": 80
+  },
+  "quality_toolkit_root": "",
+  "gitlab": {
+    "web_url": "",
+    "scheme": ""
+  },
+  "code_review": {
+    "ocr_enabled": false
+  },
+  "tc": {
+    "env": "v1_test",
+    "base_url": "",
+    "mobile_base_url": "",
+    "company_name": "",
+    "test_data_version": "",
+    "write_allowed": false,
+    "account_refs": [],
+    "deployments": []
+  },
+  "publish": {
+    "branch": "test",
+    "require_yes": true
+  },
+  "agents": [
+    { "role": "Nova", "model": "", "prompt_version": "v4" },
+    { "role": "Atlas", "model": "", "prompt_version": "v4" },
+    { "role": "Bram", "model": "", "prompt_version": "v4" },
+    { "role": "Iris", "model": "", "prompt_version": "v4" }
+  ]
+}

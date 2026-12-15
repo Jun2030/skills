@@ -1,0 +1,368 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "report-model.schema.json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "scope",
+    "decision",
+    "top_risks",
+    "ac_matrix",
+    "findings",
+    "diff",
+    "coverage",
+    "environment",
+    "limitations",
+    "links"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "object"
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "conclusion",
+        "rule_id",
+        "rationale",
+        "blocking",
+        "conditions",
+        "human_decisions",
+        "max_unknowns"
+      ],
+      "properties": {
+        "conclusion": {
+          "enum": [
+            "通过",
+            "有条件通过",
+            "不通过",
+            "无法判定"
+          ]
+        },
+        "rule_id": {
+          "enum": [
+            "R1_BLOCKING",
+            "R2_UNDETERMINED",
+            "R3_CONDITIONAL",
+            "R4_PASS"
+          ]
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blocking": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/condition"
+          }
+        },
+        "human_decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/human_decision"
+          }
+        },
+        "max_unknowns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "conclusion": {
+                "const": "不通过"
+              }
+            },
+            "required": [
+              "conclusion"
+            ]
+          },
+          "then": {
+            "properties": {
+              "rule_id": {
+                "const": "R1_BLOCKING"
+              },
+              "blocking": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "conclusion": {
+                "const": "无法判定"
+              }
+            },
+            "required": [
+              "conclusion"
+            ]
+          },
+          "then": {
+            "properties": {
+              "rule_id": {
+                "const": "R2_UNDETERMINED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "conclusion": {
+                "const": "有条件通过"
+              }
+            },
+            "required": [
+              "conclusion"
+            ]
+          },
+          "then": {
+            "properties": {
+              "rule_id": {
+                "const": "R3_CONDITIONAL"
+              },
+              "conditions": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "conclusion": {
+                "const": "通过"
+              }
+            },
+            "required": [
+              "conclusion"
+            ]
+          },
+          "then": {
+            "properties": {
+              "rule_id": {
+                "const": "R4_PASS"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "top_risks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ac_matrix": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "diff": {
+      "type": "object"
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "environment": {
+      "type": "object"
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    }
+  },
+  "$defs": {
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_id",
+        "finding_ids",
+        "ac_ids",
+        "owner",
+        "due_at",
+        "exit_criteria",
+        "state"
+      ],
+      "properties": {
+        "condition_id": {
+          "type": "string",
+          "pattern": "^C-[0-9]{3}$"
+        },
+        "finding_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^F-[0-9a-f]{12}$"
+          }
+        },
+        "ac_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^AC-[0-9]+-[0-9]{3}$"
+          }
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "due_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exit_criteria": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "open",
+            "met",
+            "waived"
+          ]
+        },
+        "waived_by": {
+          "type": "string"
+        },
+        "waiver_rationale": {
+          "type": "string"
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "finding_ids": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "properties": {
+            "ac_ids": {
+              "minItems": 1
+            }
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "waived"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "required": [
+              "waived_by",
+              "waiver_rationale"
+            ]
+          }
+        }
+      ]
+    },
+    "human_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "decision_id",
+        "question",
+        "options",
+        "recommendation",
+        "decider_role",
+        "due_at",
+        "impact",
+        "status"
+      ],
+      "properties": {
+        "decision_id": {
+          "type": "string",
+          "pattern": "^D-[0-9]{3}$"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "recommendation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decider_role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "due_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "impact": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "decided"
+          ]
+        }
+      }
+    }
+  }
+}

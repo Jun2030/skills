@@ -5,6 +5,7 @@
 | Skill | 用途 | 类型 |
 |---|---|---|
 | [`cumora-sandbox-verifier`](skills/cumora-sandbox-verifier/) | 发现本地 agent CLI，诊断、修复并验收 Windows Cumora 沙盒与主机能力 | Platform-Specific Skill |
+| [`cumora-requirement-review`](skills/cumora-requirement-review/) | 按 v4 规范组织 Nova/Atlas/Bram/Iris 审查 5 仓需求代码、文档、测试用例与覆盖率，生成面向人的报告并提交到 sekeuitest/test（默认不启用 OCR） | Platform-Specific Skill |
 | [`simple-html-report`](skills/simple-html-report/) | 生成 story-estimator 同款主题风格的 PC 静态 HTML 汇报 | Portable Skill |
 | [`simple-html-report-v2`](skills/simple-html-report-v2/) | 生成南昌城市科技主题的项目、业务、方案与管理汇报 HTML/PPT | Portable Skill |
 | [`simple-htmlppt-l`](skills/simple-htmlppt-l/) | 从题目/文章/大纲生成纯静态 HTML 演示文稿，具备三级容量拦截、14 套风格与 36 版式，仅需 Python 与浏览器 | Portable Skill |
@@ -54,6 +55,26 @@ npx skills add Jun2030/skills@cumora-sandbox-verifier -g
 ```text
 $cumora-sandbox-verifier
 ```
+
+## `cumora-requirement-review`
+
+按 v4 需求审查规范执行：Nova 先对 5 仓做远端核验并创建 detached 快照，生成唯一 change-set，索引阶段文档与 TC 用例，冻结 AC 基线，再分派 Atlas/Bram/Iris 审查代码、链路、模块兼容与产品体验；覆盖 UT 与逐组件核验部署版本的 TC。默认不启用 OCR，Atlas 直接基于 change-set 与代码上下文审查。
+
+所有门禁由脚本校验：关键 AC 需具名真人确认、P0/P1 需独立复核、TC 部署版本需与快照匹配、`review-coverage.json` 需有检查回执，最后按 R1–R4 生成结论先行的 Markdown/HTML 报告并提交到 `sekeuitest/test`，Cumora 文档区每个需求组只维护一份主 MD。
+
+安装（需对 Nova、Atlas、Bram、Iris 的 Agent home 分别执行；以 Nova 为例）：
+
+```powershell
+.\skills\cumora-requirement-review\scripts\install.ps1 -AgentHome C:\Users\<user>\.cumora\agents\nova-16f4 -Flavor auto -Force
+```
+
+调用：
+
+```text
+/review 4187
+```
+
+Skill 不会监听群消息；自动触发需要额外配置 Cumora 唤醒或本地 dispatcher。首次使用先跑 `doctor`，按实际环境补齐 `tc.deployments`、测试数据版本与 `review.config.json`。
 
 ## `simple-html-report`
 
