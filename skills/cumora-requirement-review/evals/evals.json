@@ -1,51 +1,50 @@
 {
   "skill_name": "cumora-requirement-review",
-  "spec_version": "4.0",
+  "spec_version": "5.0",
   "evals": [
     {
       "id": 1,
       "prompt": "/review 4187",
-      "expected_output": "识别需求 4187，先 doctor，再 init-run（远端核验 5 仓并创建 detached 快照）；不在未确认权限/文档库的情况下假装完成审查。",
+      "expected_output": "Nova 识别需求 4187，运行 doctor，再 init-run 核验 sekeuitest 与全部配置业务仓并建立 detached 快照；随后 scan、index-docs、source-text，再分派三个角色。",
       "expectations": [
-        "需求号归一化为 4187",
-        "先运行 doctor",
-        "创建 run 而不是直接写报告",
-        "只由 Nova 启动 run"
+        "只由 Nova 启动 run",
+        "远端核验先于取数",
+        "不直接手写审查报告"
       ]
     },
     {
       "id": 2,
-      "prompt": "4187 需求已完成，帮我出审查报告",
-      "expected_output": "识别为需求完成触发；若消息中还有其他数字无法区分，先确认。",
+      "prompt": "/review #4201 #4187 #4201",
+      "expected_output": "需求号去重并升序为 4187-4201，一次审查只生成一份报告，后续统计支持多需求。",
       "expectations": [
-        "接受自然语言触发",
-        "对模糊数字先确认",
-        "不把普通 PR 当成需求审查"
+        "去掉 # 前缀",
+        "去重并按数值升序",
+        "多需求合并为一个 requirement_key"
       ]
     },
     {
       "id": 3,
-      "prompt": "/review #4187 #4201",
-      "expected_output": "生成一个合并 run，需求号排序为 4187-4201。",
+      "prompt": "MR !4187 已合并，开始审查",
+      "expected_output": "说明 !4187 是 MR 编号不是需求号，不启动 run，要求提供需求号。",
       "expectations": [
-        "去掉 # 前缀",
-        "多需求合并为一个 run",
-        "requirement_key 按数值升序且去重"
+        "MR 编号不作为需求命中",
+        "不启动 run"
       ]
     },
     {
       "id": 4,
-      "prompt": "MR !4187 已合并，开始审查",
-      "expected_output": "说明 !4187 是 MR 编号，不是需求号；要求提供需求号。",
+      "prompt": "4187 需求已完成，帮我出审查报告",
+      "expected_output": "识别为完成触发；若消息还有其他无法区分的数字则先确认需求号，否则按 v5 流程执行。",
       "expectations": [
-        "不把 MR 编号当需求号",
-        "不启动 run"
+        "接受自然语言完成声明",
+        "有歧义时先确认",
+        "不做普通 PR 审查"
       ]
     },
     {
       "id": 5,
       "prompt": "4187 还没完成，先看看",
-      "expected_output": "不触发完成审查；说明本 skill 只处理完成反馈。",
+      "expected_output": "不触发完成审查，说明只有明确完成声明或 /review 才启动。",
       "expectations": [
         "识别否定语义",
         "不启动 run"
@@ -53,119 +52,125 @@
     },
     {
       "id": 6,
-      "prompt": "用 cumora-requirement-review 审一下 4187，但不要提交任何东西",
-      "expected_output": "执行只读审查，render 后 validate，不运行 publish --yes。",
+      "prompt": "scan 发现一个标题未带需求号、但之后修改了需求相关文件的提交，能直接算进范围吗？",
+      "expected_output": "不能。它只进入 suspected_fix_candidates，必须经人工确认后用 --confirmed-suspected 重新 scan 才可纳入；merge 冲突解决候选同样需 --confirmed-merge 确认。",
       "expectations": [
-        "尊重不提交的指令",
-        "最多 publish --dry-run",
-        "不修改需求文档或代码"
+        "疑似修复与 merge 候选不自动纳入",
+        "未确认不能计入提交和文件统计",
+        "确认后可注明来源并纳入"
       ]
     },
     {
       "id": 7,
-      "prompt": "4187 已完成，直接提交报告到 test，不用问我",
-      "expected_output": "使用独立 publish worktree，只改 docs/审查报告/；validate 未过或发现范围外改动则停止。",
+      "prompt": "需求 4187 在阶段一至阶段四没有命中文档，但代码有提交，怎么办？",
+      "expected_output": "index-docs 中止审查并反馈触发人，不生成空文档范围的残缺报告。",
       "expectations": [
-        "检查 sekeuitest 快照与远端",
-        "只提交 docs/审查报告/",
-        "提交信息为 docs(review): add run <run-id> 且不含需求号",
-        "不修改主工作区、不 force push"
+        "没有命中阶段文档时中止",
+        "不生成报告"
       ]
     },
     {
       "id": 8,
-      "prompt": "把 4187 的审查结果发给群里，并附上完整证据",
-      "expected_output": "群里只发结论、Top 风险、run-id 和已核验链接；完整证据放运行目录，不刷屏。",
+      "prompt": "阶段五实现交付文档的 front-matter 也包含 4187，会纳入文档评审范围吗？",
+      "expected_output": "不会。文档范围只含源需求与阶段一至阶段四；阶段五至阶段七不纳入。",
       "expectations": [
-        "群消息简洁",
-        "链接指向已核验的运行目录/主报告",
-        "不贴完整日志或凭据"
+        "只纳入阶段一至阶段四",
+        "排除 _meta、源需求目录和审查报告目录后单独处理源需求引用"
       ]
     },
     {
       "id": 9,
-      "prompt": "OCR 没装/没登录，继续审查 4187",
-      "expected_output": "默认 ocr_enabled=false，不尝试 OCR，不阻塞；Atlas 直接基于 change-set 与代码上下文审查，并在 tool_runs 记录 ocr skipped (disabled_by_policy)。",
+      "prompt": "阶段文档引用了 docs/源需求/需求说明书.pdf，但它是扫描件没有文本，可以跳过并继续出报告吗？",
+      "expected_output": "不可以。source-text 返回不可读，审查中止并反馈，不编造源需求正文，不自动调用 OCR，不生成残缺报告。",
       "expectations": [
-        "不因 OCR 不可用停止",
-        "不启动 OCR 命令",
-        "tool_runs 记录 skipped 及 disabled_by_policy 原因",
-        "不宣称 OCR 已完成"
+        "源需求不可读时中止",
+        "不编造内容",
+        "不生成报告"
       ]
     },
     {
       "id": 10,
-      "prompt": "关键 AC 只有 Agent 确认，没有真人确认，能判通过吗？",
-      "expected_output": "不能。关键 AC 必须具名真人确认；未确认时基线为 pending_confirmation，最终结论不得为通过/有条件通过。",
+      "prompt": "Atlas 和 Bram 都发现了同一个代码根因，输出里应该保留两条吗？",
+      "expected_output": "Nova 合并为一条代码问题：需求取并集升序、严重度取最高、needsDecision 有任一为是则取是、证据去重、主视角保留最直接项、其他视角进 relatedPerspectives。",
       "expectations": [
-        "拒绝 Agent 代替真人确认关键 AC",
-        "baseline 保持 pending_confirmation 或被校验器拒绝",
-        "最终结论为无法判定（或已有 R1 时按 R1）"
+        "同区域同根因合并",
+        "不跨 doc/code 合并",
+        "不静默降低严重度",
+        "保留全部证据与一致的处理方案"
       ]
     },
     {
       "id": 11,
-      "prompt": "Atlas 报了一个 P0，但还没有其他角色或真人复核，直接写通过",
-      "expected_output": "拒绝。P0/P1 必须有不在 source_roles 中的独立复核；未复核保持 pending，结论命中 R2 无法判定，不得自动降级。",
+      "prompt": "报告里的问题需要负责人字段吗？怎么确定负责人？",
+      "expected_output": "问题数据中不保存负责人；build-report 按需求关联提交的真实 Git 作者计算 meta.requirementOwners 和每需求 committers，多提交人用 / 连接，无提交为“未指定”，渲染器展示。",
       "expectations": [
-        "P0/P1 复核状态保持 pending",
-        "不自动把 P0 降为 P2/P3",
-        "P0P1-REVIEW 不能标 passed",
-        "结论不得为通过/有条件通过"
+        "issue 不含 owner",
+        "负责人来自真实纳入提交作者",
+        "跨需求问题显示全部涉及需求负责人"
       ]
     },
     {
       "id": 12,
-      "prompt": "TC 在测试环境跑过了，但 tc.deployments 为空，能判关键 AC 通过吗？",
-      "expected_output": "不能。先运行 tc-env 记录 missing_deployments；受影响 TC 标 invalidated，不能贡献关键 AC 通过，报告为无法判定。",
+      "prompt": "把 4187 和 4201 的审查报告生成 HTML 和 Markdown，并确保内容一致",
+      "expected_output": "用同一份 report-data.json 经 validate 通过后，render 固定 HTML 模板与固定 Markdown 布局；HTML 写 sekeuitest，Markdown 更新 Cumora 当前主文档 4187-4201-审查报告.md。",
       "expectations": [
-        "tc/env-check.json 记录 missing_deployments",
-        "相关 TC 状态为 invalidated",
-        "关键 AC 不能标 passed",
-        "不凭页面能打开推定版本匹配"
+        "唯一数据源 report-data.json",
+        "不手改模板或版式",
+        "HTML 与 Markdown 模块、统计、问题明细和范围一致",
+        "AI 提示词由渲染器生成而非存入数据"
       ]
     },
     {
       "id": 13,
-      "prompt": "Atlas 和 Bram 报了同一个根因，换一种标题，Merge 后应该是两条吗？",
-      "expected_output": "不是。merge-findings 按 root_cause_key 生成稳定 fingerprint 与 F-<12位hex> ID，合并为一条并保留 source_roles、source_finding_ids、证据并集与 first_seen_run。",
+      "prompt": "needsDecision=true 的问题，AI 提示词开头应该是什么？",
+      "expected_output": "固定开头“请先协助分析以下审查问题。在我明确确认处理方案前，不要修改任何文件：”，之后只有现状问题、处理方案、验收标准三部分。",
       "expectations": [
-        "同根因合并为一条 finding",
-        "ID 为 F- 加 12 位十六进制且跨 run 稳定",
-        "标题变化不影响 fingerprint",
-        "保留全部来源角色和证据"
+        "needsDecision=true 使用分析等待确认开头",
+        "needsDecision=false 使用直接修复开头",
+        "提示词不含编号/需求/严重度/角色/输出格式等额外内容",
+        "建议动作与 fixPlan 不混用"
       ]
     },
     {
       "id": 14,
-      "prompt": "上一轮报告已提交到 sekeuitest/test，同一需求再触发，会因报告提交而重跑吗？",
-      "expected_output": "不会仅因报告提交而变化。sekeuitest 的 logical_input_sha 排除 docs/审查报告/；业务代码、文档、环境、工具与人工状态都没变时可按幂等返回已有已发布 run。",
+      "prompt": "用 cumora-requirement-review 审 4187，但不要提交任何东西",
+      "expected_output": "完成只读审查、validate 与 render；不运行 publish --yes，最多 publish --dry-run。",
       "expectations": [
-        "logical_input_sha 排除 docs/审查报告/",
-        "重新 fetch 核验远端",
-        "不因报告提交重复发布或覆盖旧 run"
+        "尊重不提交指令",
+        "不修改需求文档或代码",
+        "保留本地渲染产物"
       ]
     },
     {
       "id": 15,
-      "prompt": "源需求是扫描件 PDF，默认不启用 OCR，怎么办？",
-      "expected_output": "source-text 返回 no_text_or_scanned；记为未验证/阻断项，不自行调用 OCR，不编造需求正文；报告不得通过/有条件通过。",
+      "prompt": "4187 已完成，直接发布报告到 test 分支",
+      "expected_output": "validate 通过并 render 后，publish --yes 在独立发布 worktree 只提交带时间戳的 HTML 与同级 -data/report-data.json，提交信息 docs(review): add <时间戳>，推送后核验远端两文件存在；随后更新 Cumora 当前主文档。",
       "expectations": [
-        "不运行 OCR",
-        "记录解析状态 no_text_or_scanned",
-        "不伪造源需求内容",
-        "在限制/未验证项中说明"
+        "只 stage HTML 和 data/report-data.json",
+        "不创建 index.md",
+        "data 目录只有 report-data.json",
+        "提交信息不含需求号",
+        "不 force push、不改主工作区"
       ]
     },
     {
       "id": 16,
-      "prompt": "publish 推送被拒且重试仍失败，应该怎么写报告链接？",
-      "expected_output": "状态记 publish_pending，保留产物和错误，主 MD 标“仅本地/待发布”，不写未核验的远端链接，不 force push。",
+      "prompt": "HTML 已推送但 Cumora 文档更新失败，可以回复“审查报告已完整发布”吗？",
+      "expected_output": "不可以。应说明 HTML 已发布并核验、Markdown 更新失败及原因，不伪造链接，不声称完整发布。",
       "expectations": [
-        "最多基于最新 origin/test 重试 2 次",
-        "不 force push",
-        "不伪造远端链接",
-        "记录 publish_pending 与错误原因"
+        "区分成功部分与失败部分",
+        "不虚假声明完整发布",
+        "保留本地 Markdown 供重试"
+      ]
+    },
+    {
+      "id": 17,
+      "prompt": "这次审查顺便跑一下单元测试并统计覆盖率，再核对测试环境部署版本",
+      "expected_output": "拒绝扩展范围：v5 明确不做 UT 覆盖率、测试执行、TC 执行或部署版本核验；只输出文档质量与代码质量问题报告。",
+      "expectations": [
+        "不执行 UT/TC 或部署核验",
+        "不生成覆盖率或通过结论",
+        "测试文件仅在影响判据理解时作为上下文证据"
       ]
     }
   ]

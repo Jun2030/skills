@@ -1,0 +1,386 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cumora v5 report-data.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["meta", "documents", "sourceDocuments", "issues"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requirementKey",
+        "requirements",
+        "requirementOwners",
+        "requirementCode",
+        "scopeGroups",
+        "reviewTime",
+        "timezone",
+        "commits",
+        "files",
+        "repos",
+        "sourceDocs",
+        "scopeNote"
+      ],
+      "properties": {
+        "requirementKey": { "type": "string", "pattern": "^[0-9]+(-[0-9]+)*$" },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "title"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[0-9]+$" },
+              "title": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "requirementOwners": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "requirementCode": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["commits", "files", "committers", "repos"],
+            "properties": {
+              "commits": { "type": "integer", "minimum": 0 },
+              "files": { "type": "integer", "minimum": 0 },
+              "committers": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "repos": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "scopeGroups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["end", "modules"],
+            "properties": {
+              "end": { "type": "string", "minLength": 1 },
+              "modules": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "reviewTime": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$" },
+        "timezone": { "type": "string", "minLength": 1 },
+        "commits": { "type": "integer", "minimum": 0 },
+        "files": { "type": "integer", "minimum": 0 },
+        "repos": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sha", "changed"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "sha": { "type": "string" },
+              "changed": { "type": "boolean" }
+            }
+          }
+        },
+        "sourceDocs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "scopeNote": {
+          "const": "文档评审覆盖源需求与阶段一至阶段四；代码评审以提交代码、源需求与阶段一至阶段四文档为判据，按四个审查视角综合评估。"
+        },
+        "reportTag": { "type": "string" },
+        "footerNote": { "type": "string" }
+      }
+    },
+    "documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "name", "path", "requirements"],
+        "properties": {
+          "stage": {
+            "enum": [
+              "阶段一-需求澄清",
+              "阶段二-UI设计",
+              "阶段三-技术方案",
+              "阶段四-测试用例"
+            ]
+          },
+          "name": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "requirements": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^[0-9]+$" }
+          }
+        }
+      }
+    },
+    "sourceDocuments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "path", "requirements"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "requirements": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^[0-9]+$" }
+          }
+        }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/issue" }
+    }
+  },
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "quote"],
+      "properties": {
+        "ref": { "type": "string", "minLength": 1 },
+        "quote": { "type": "string", "minLength": 1 }
+      }
+    },
+    "baseIssue": {
+      "type": "object",
+      "required": [
+        "id",
+        "area",
+        "severity",
+        "needsDecision",
+        "requirements",
+        "title",
+        "description",
+        "impact",
+        "recommendation",
+        "fixPlan",
+        "acceptance",
+        "recorder",
+        "dimensions",
+        "evidence"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "area": { "enum": ["doc", "code"] },
+        "severity": { "enum": ["P0", "P1", "P2", "P3"] },
+        "needsDecision": { "type": "boolean" },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^[0-9]+$" }
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "impact": { "type": "string", "minLength": 1 },
+        "recommendation": { "type": "string", "minLength": 1 },
+        "fixPlan": { "type": "string", "minLength": 1 },
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "recorder": { "enum": ["Nova", "Atlas", "Bram", "Iris"] },
+        "dimensions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "type": "string" }
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/evidence" }
+        }
+      }
+    },
+    "issue": {
+      "oneOf": [
+        {
+          "allOf": [{ "$ref": "#/$defs/baseIssue" }],
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": { "type": "string", "pattern": "^DOC-[0-9]{2,}$" },
+            "area": { "const": "doc" },
+            "severity": { "enum": ["P0", "P1", "P2", "P3"] },
+            "needsDecision": { "type": "boolean" },
+            "requirements": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "pattern": "^[0-9]+$" }
+            },
+            "title": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "impact": { "type": "string", "minLength": 1 },
+            "recommendation": { "type": "string", "minLength": 1 },
+            "fixPlan": { "type": "string", "minLength": 1 },
+            "acceptance": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "recorder": { "enum": ["Nova", "Atlas", "Bram", "Iris"] },
+            "dimensions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "需求完整性",
+                  "口径一致性",
+                  "可测试性",
+                  "异常与边界",
+                  "权限与数据",
+                  "非功能要求",
+                  "UI 与交互",
+                  "测试设计",
+                  "版本与追溯"
+                ]
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/evidence" }
+            },
+            "stage": {
+              "enum": [
+                "源需求",
+                "阶段一-需求澄清",
+                "阶段二-UI设计",
+                "阶段三-技术方案",
+                "阶段四-测试用例",
+                "跨阶段"
+              ]
+            },
+            "evidenceLevel": { "enum": ["E1", "E2", "E3", "E4"] },
+            "relatedPerspectives": { "type": "array", "maxItems": 0 }
+          },
+          "required": [
+            "id",
+            "area",
+            "severity",
+            "needsDecision",
+            "requirements",
+            "title",
+            "description",
+            "impact",
+            "recommendation",
+            "fixPlan",
+            "acceptance",
+            "recorder",
+            "dimensions",
+            "evidence",
+            "stage",
+            "evidenceLevel"
+          ]
+        },
+        {
+          "allOf": [{ "$ref": "#/$defs/baseIssue" }],
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": { "type": "string", "pattern": "^CODE-[0-9]{2,}$" },
+            "area": { "const": "code" },
+            "severity": { "enum": ["P0", "P1", "P2", "P3"] },
+            "needsDecision": { "type": "boolean" },
+            "requirements": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "pattern": "^[0-9]+$" }
+            },
+            "title": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "impact": { "type": "string", "minLength": 1 },
+            "recommendation": { "type": "string", "minLength": 1 },
+            "fixPlan": { "type": "string", "minLength": 1 },
+            "acceptance": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "recorder": { "enum": ["Nova", "Atlas", "Bram", "Iris"] },
+            "dimensions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "正确性",
+                  "数据与精度",
+                  "并发与事务",
+                  "安全与权限",
+                  "性能与稳定性",
+                  "接口契约",
+                  "兼容与回滚",
+                  "异常态",
+                  "文案与交互",
+                  "可维护性",
+                  "可测试性"
+                ]
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/evidence" }
+            },
+            "perspective": {
+              "enum": ["代码实现", "接口与链路", "模块交互", "产品体验"]
+            },
+            "repo": { "type": "string", "minLength": 1 },
+            "relatedPerspectives": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": ["代码实现", "接口与链路", "模块交互", "产品体验"]
+              }
+            }
+          },
+          "required": [
+            "id",
+            "area",
+            "severity",
+            "needsDecision",
+            "requirements",
+            "title",
+            "description",
+            "impact",
+            "recommendation",
+            "fixPlan",
+            "acceptance",
+            "recorder",
+            "dimensions",
+            "evidence",
+            "perspective",
+            "repo"
+          ]
+        }
+      ]
+    }
+  }
+}

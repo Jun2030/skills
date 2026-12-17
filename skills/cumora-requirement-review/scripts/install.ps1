@@ -90,7 +90,7 @@ foreach ($targetSkillsDir in Get-TargetDirs -AgentHomeRoot $agentHomeFull -Mode 
     } elseif (Test-Path -LiteralPath (Join-Path $targetFull "config\review.config.example.json")) {
         Copy-Item -LiteralPath (Join-Path $targetFull "config\review.config.example.json") `
             -Destination (Join-Path $targetFull "review.config.json")
-        Write-Host "Created review.config.json from example; edit paths and TC settings if needed"
+        Write-Host "Created review.config.json from example; edit repository paths if needed"
     }
     Write-Host "Installed $skillName -> $targetFull"
 }

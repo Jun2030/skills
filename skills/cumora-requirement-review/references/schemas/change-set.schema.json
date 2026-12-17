@@ -1,73 +1,35 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "change-set.schema.json",
+  "title": "Cumora v5 change-set.json",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema_version",
+    "run_id",
     "requirements",
+    "repo_order",
     "snapshot",
     "commits",
-    "files",
-    "excluded_unrelated"
+    "files"
   ],
   "properties": {
-    "schema_version": {
-      "const": "1.0"
-    },
+    "schema_version": { "type": "string" },
+    "run_id": { "type": "string" },
     "requirements": {
       "type": "array",
       "minItems": 1,
-      "uniqueItems": true,
-      "items": {
-        "type": "string",
-        "pattern": "^[0-9]+$"
-      }
+      "items": { "type": "string", "pattern": "^[0-9]+$" }
+    },
+    "repo_order": {
+      "type": "array",
+      "items": { "type": "string" }
     },
     "snapshot": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "run_id",
-        "repos"
-      ],
+      "required": ["repos"],
       "properties": {
-        "run_id": {
-          "type": "string",
-          "minLength": 1
-        },
         "repos": {
           "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "recircle-business-mobile",
-            "recircle-platform-front",
-            "recircle-platform",
-            "recircle-workflow",
-            "sekeuitest"
-          ],
-          "properties": {
-            "recircle-business-mobile": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{7,40}$"
-            },
-            "recircle-platform-front": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{7,40}$"
-            },
-            "recircle-platform": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{7,40}$"
-            },
-            "recircle-workflow": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{7,40}$"
-            },
-            "sekeuitest": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{7,40}$"
-            }
-          }
+          "additionalProperties": { "type": "string" }
         }
       }
     },
@@ -75,31 +37,39 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": true,
         "required": [
           "sha",
+          "repo",
           "source",
-          "files"
+          "files",
+          "author",
+          "subject",
+          "timestamp",
+          "requirements"
         ],
         "properties": {
-          "sha": {
-            "type": "string",
-            "minLength": 7
-          },
+          "sha": { "type": "string" },
+          "repo": { "type": "string" },
           "source": {
             "enum": [
               "grep",
+              "confirmed_grep",
               "confirmed_suspected_fix",
               "merge_conflict_resolution"
             ]
           },
-          "files": {
+          "files": { "type": "array", "items": { "type": "string" } },
+          "parent": { "type": "string" },
+          "author": { "type": "string" },
+          "subject": { "type": "string" },
+          "timestamp": { "type": "integer" },
+          "requirements": {
             "type": "array",
             "minItems": 1,
-            "items": {
-              "type": "string"
-            }
-          }
+            "items": { "type": "string", "pattern": "^[0-9]+$" }
+          },
+          "confirmed_by": { "type": "string" },
+          "confirmed_at": { "type": "string" }
         }
       }
     },
@@ -107,121 +77,28 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "repo",
-          "path",
-          "kind",
-          "status",
-          "inclusion_reason",
-          "commits",
-          "reverted",
-          "coverage_eligible"
-        ],
+        "required": ["repo", "path", "commits"],
         "properties": {
-          "repo": {
-            "type": "string",
-            "minLength": 1
-          },
-          "path": {
-            "type": "string",
-            "minLength": 1
-          },
-          "kind": {
-            "enum": [
-              "production_source",
-              "test",
-              "doc",
-              "config",
-              "generated",
-              "other"
-            ]
-          },
-          "status": {
-            "enum": [
-              "included",
-              "excluded_unrelated"
-            ]
-          },
-          "inclusion_reason": {
-            "enum": [
-              "direct_requirement_commit",
-              "confirmed_suspected_fix",
-              "merge_conflict_resolution",
-              "dependency",
-              "range_only"
-            ]
-          },
-          "commits": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "reverted": {
-            "type": "boolean"
-          },
-          "coverage_eligible": {
-            "type": "boolean"
-          }
+          "repo": { "type": "string" },
+          "path": { "type": "string" },
+          "commits": { "type": "array", "items": { "type": "string" } }
         }
       }
     },
-    "excluded_unrelated": {
+    "merge_candidates": { "type": "array" },
+    "suspicious_commits": { "type": "array" },
+    "suspected_fix_candidates": { "type": "array" },
+    "context_files": {
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "repo",
-          "path",
-          "reason"
-        ],
+        "required": ["repo", "path"],
         "properties": {
-          "repo": {
-            "type": "string",
-            "minLength": 1
-          },
-          "path": {
-            "type": "string",
-            "minLength": 1
-          },
-          "reason": {
-            "enum": [
-              "range_only"
-            ]
-          }
+          "repo": { "type": "string" },
+          "path": { "type": "string" }
         }
       }
     },
-    "range_context": {
-      "oneOf": [
-        {
-          "type": "null"
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "from",
-            "to",
-            "used_as_scope"
-          ],
-          "properties": {
-            "from": {
-              "type": "string",
-              "minLength": 1
-            },
-            "to": {
-              "type": "string",
-              "minLength": 1
-            },
-            "used_as_scope": {
-              "const": false
-            }
-          }
-        }
-      ]
-    }
+    "errors": { "type": "array", "items": { "type": "string" } }
   }
 }
