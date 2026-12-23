@@ -503,9 +503,9 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - 计划按文档顺序覆盖全部用例，不按 P0 / P1 必要性筛选。
 - Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），由 `prepare-tc-plan` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
-- 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{env.phone}}`、`{{env.secret}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
+- 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
 - 受控执行器按计划逐条调用可见的 `ego-browser` TaskSpace 执行。未配置 `execution.tc.browserProfileId` 时，每次 run 自动创建非默认专用 profile `rv6-<run-id>-<随机后缀>`；执行结束只清理本次调用创建的 profile，不删除任何既有 profile。显式配置的 profile 只复用、不删除。
-- 登录只在专用 profile 的可见页面中执行一次；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
+- 登录只在专用 profile 的可见页面中执行一次；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
 - 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能匹配当前页面菜单时同时发送 `X-Menu-Url` 与 `X-Menu-Token`。缺少所需菜单上下文时不猜测，相关用例记 `blocked`。
 - 每条用例至少保留：`TC-NNN`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
 - 浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案。

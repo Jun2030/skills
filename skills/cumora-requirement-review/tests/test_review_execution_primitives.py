@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -762,6 +764,228 @@ class UtScopeTests(unittest.TestCase):
             )
             log_text = (evidence_dir / "run.log").read_text(encoding="utf-8")
             self.assertIn("exit_code=0", log_text)
+
+    def test_nonzero_exit_requires_matching_junit_failure_evidence(self) -> None:
+        passing_junit = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<testsuite name="com.acme.AppTest" tests="1" failures="0" '
+            'errors="0" skipped="0">\n'
+            '  <testcase classname="com.acme.AppTest" name="testOne" time="0.2"/>\n'
+            "</testsuite>\n"
+        )
+        failing_junit = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<testsuite name="com.acme.AppTest" tests="1" failures="1" '
+            'errors="0" skipped="0">\n'
+            '  <testcase classname="com.acme.AppTest" name="testOne" time="0.2">'
+            '<failure message="boom">trace</failure></testcase>\n'
+            "</testsuite>\n"
+        )
+        variants = [
+            (
+                "nonzero_without_failure",
+                {
+                    "files": {
+                        "target/surefire-reports/TEST-com.acme.AppTest.xml": passing_junit,
+                        "target/site/jacoco/jacoco.xml": JACOCO_XML,
+                    },
+                    "stderr": "surefire crashed\n",
+                    "exit": 1,
+                },
+                "FAILED",
+                "测试命令异常退出（exit_code=1）",
+            ),
+            (
+                "nonzero_with_failure",
+                {
+                    "files": {
+                        "target/surefire-reports/TEST-com.acme.AppTest.xml": failing_junit,
+                        "target/site/jacoco/jacoco.xml": JACOCO_XML,
+                    },
+                    "exit": 1,
+                },
+                "COMPLETED",
+                "",
+            ),
+        ]
+        for label, spec, expected_status, expected_message in variants:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                repo, sha = self._make_repo(base)
+                _write_json(repo / "emit_spec.json", spec)
+                relative = "src/main/java/com/acme/App.java"
+                manifest = {
+                    "run_id": RUN_ID,
+                    "timezone": "Asia/Shanghai",
+                    "repos": [
+                        {
+                            "name": "svc",
+                            "snapshot_path": str(repo),
+                            "is_document_repo": False,
+                        }
+                    ],
+                }
+                change_set = {
+                    "requirements": ["4187"],
+                    "commits": [{"repo": "svc", "sha": sha}],
+                    "files": [{"repo": "svc", "path": relative}],
+                }
+                result = ut.run_ut_execution(
+                    base / "run",
+                    manifest,
+                    change_set,
+                )
+                self.assertEqual(result["status"], expected_status)
+                if expected_message:
+                    self.assertIn(expected_message, result["message"])
+                    self.assertIsNone(result["data"])
+                    self.assertEqual(result["progress"], {"completed": 0, "total": 1})
+                else:
+                    self.assertIsInstance(result["data"], dict)
+                    self.assertEqual(result["data"]["aggregate"]["testsFailed"], 1)
+                    self.assertEqual(result["data"]["aggregate"]["lineRate"], 75.0)
+
+    def test_inconsistent_junit_suite_counts_fail_without_metrics(self) -> None:
+        cases = [
+            (
+                "truncated_cases",
+                (
+                    '<testsuite name="com.acme.AppTest" tests="2" failures="0" '
+                    'errors="0" skipped="0">\n'
+                    '  <testcase classname="com.acme.AppTest" name="testOne" time="0.2"/>\n'
+                    "</testsuite>\n"
+                ),
+                "单测报告不完整",
+            ),
+            (
+                "failure_count_mismatch",
+                (
+                    '<testsuite name="com.acme.AppTest" tests="1" failures="0" '
+                    'errors="0" skipped="0">\n'
+                    '  <testcase classname="com.acme.AppTest" name="testOne" time="0.2">'
+                    '<failure message="boom">trace</failure></testcase>\n'
+                    "</testsuite>\n"
+                ),
+                "failures 计数不一致",
+            ),
+            (
+                "failure_count_without_tests_attribute",
+                (
+                    '<testsuite name="com.acme.AppTest" failures="0" '
+                    'errors="0" skipped="0">\n'
+                    '  <testcase classname="com.acme.AppTest" name="testOne" time="0.2">'
+                    '<failure message="boom">trace</failure></testcase>\n'
+                    "</testsuite>\n"
+                ),
+                "failures 计数不一致",
+            ),
+        ]
+        for label, junit, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                repo, sha = self._make_repo(base)
+                _write_json(
+                    repo / "emit_spec.json",
+                    {
+                        "files": {
+                            "target/surefire-reports/TEST-com.acme.AppTest.xml": junit,
+                            "target/site/jacoco/jacoco.xml": JACOCO_XML,
+                        },
+                        "exit": 0,
+                    },
+                )
+                manifest = {
+                    "run_id": RUN_ID,
+                    "timezone": "Asia/Shanghai",
+                    "repos": [
+                        {
+                            "name": "svc",
+                            "snapshot_path": str(repo),
+                            "is_document_repo": False,
+                        }
+                    ],
+                }
+                change_set = {
+                    "requirements": ["4187"],
+                    "commits": [{"repo": "svc", "sha": sha}],
+                    "files": [
+                        {
+                            "repo": "svc",
+                            "path": "src/main/java/com/acme/App.java",
+                        }
+                    ],
+                }
+                result = ut.run_ut_execution(
+                    base / "run",
+                    manifest,
+                    change_set,
+                )
+                self.assertEqual(result["status"], "FAILED")
+                self.assertIsNone(result["data"])
+                self.assertIn(expected, result["message"])
+
+    def test_module_seconds_are_rounded_individually_before_summing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_a, sha_a = self._make_repo(base, "svc-a")
+            repo_b, sha_b = self._make_repo(base, "svc-b")
+            junit = (
+                '<testsuite name="com.acme.AppTest" tests="1" failures="0" '
+                'errors="0" skipped="0">\n'
+                '  <testcase classname="com.acme.AppTest" name="testOne" time="0.6"/>\n'
+                "</testsuite>\n"
+            )
+            for repo in (repo_a, repo_b):
+                _write_json(
+                    repo / "emit_spec.json",
+                    {
+                        "files": {
+                            "target/surefire-reports/TEST-com.acme.AppTest.xml": junit,
+                            "target/site/jacoco/jacoco.xml": JACOCO_XML,
+                        },
+                        "exit": 0,
+                    },
+                )
+            relative = "src/main/java/com/acme/App.java"
+            manifest = {
+                "run_id": RUN_ID,
+                "timezone": "Asia/Shanghai",
+                "repos": [
+                    {
+                        "name": "svc-a",
+                        "snapshot_path": str(repo_a),
+                        "is_document_repo": False,
+                    },
+                    {
+                        "name": "svc-b",
+                        "snapshot_path": str(repo_b),
+                        "is_document_repo": False,
+                    },
+                ],
+            }
+            change_set = {
+                "requirements": ["4187"],
+                "commits": [
+                    {"repo": "svc-a", "sha": sha_a},
+                    {"repo": "svc-b", "sha": sha_b},
+                ],
+                "files": [
+                    {"repo": "svc-a", "path": relative},
+                    {"repo": "svc-b", "path": relative},
+                ],
+            }
+            result = ut.run_ut_execution(
+                base / "run",
+                manifest,
+                change_set,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            self.assertEqual(data["aggregate"]["duration"], "00:02")
+            self.assertEqual(
+                [module["tests"]["duration"] for module in data["modules"]],
+                ["00:01", "00:01"],
+            )
 
     def test_missing_or_malformed_reports_fail_without_partial_metrics(self) -> None:
         variants = [
@@ -2019,7 +2243,7 @@ class TcEnvironmentLoadingTests(unittest.TestCase):
     def test_safe_test_origin_allowlist(self) -> None:
         allowed = [
             "https://test.irecircle.com",
-            "https://apptest.irecircle.com/path",
+            "https://apptest.irecircle.com",
             "http://localhost:8080",
             "https://127.0.0.1",
             "http://[::1]:3000",
@@ -2036,6 +2260,14 @@ class TcEnvironmentLoadingTests(unittest.TestCase):
             "http://127.0.0.1.evil.com",
             "ftp://test.recircle.example",
             "test.recircle.example",
+            "https://test.irecircle.com/path",
+            "https://test.irecircle.com/path/",
+            "https://test.irecircle.com?x=1",
+            "https://test.irecircle.com#fragment",
+            "https://user@test.irecircle.com",
+            "https://test.irecircle.com:99999",
+            "https://test.irecircle.com\\evil",
+            "https://test.irecircle.com ",
             "",
         ]
         for origin in allowed:
@@ -2279,6 +2511,73 @@ class TcApiClientTests(unittest.TestCase):
                     with self.assertRaises(tc_env.TcEnvironmentError) as ctx:
                         tc_env.api_request(env, "tok", method=method, path=path)
                     self.assertIn(fragment, str(ctx.exception))
+
+    def test_api_request_does_not_follow_redirect_or_forward_credentials(
+        self,
+    ) -> None:
+        second_requests: list[dict[str, str]] = []
+        first_requests: list[dict[str, str]] = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                second_requests.append(dict(self.headers))
+                body = b'{"stolen": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        second = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            SecondHandler,
+        )
+        second_thread = threading.Thread(target=second.serve_forever, daemon=True)
+        second_thread.start()
+
+        second_origin = f"http://127.0.0.1:{second.server_port}"
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                first_requests.append(dict(self.headers))
+                self.send_response(302)
+                self.send_header("Location", f"{second_origin}/stolen")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        first = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FirstHandler)
+        first_thread = threading.Thread(target=first.serve_forever, daemon=True)
+        first_thread.start()
+        try:
+            env = _make_tc_env()
+            env.api_base = f"http://127.0.0.1:{first.server_port}/api"
+            result = tc_env.api_request(
+                env,
+                "Bearer redirect-secret",
+                method="GET",
+                path="/api/orders",
+                headers={"X-Menu-Token": "menu-redirect-secret"},
+            )
+            self.assertEqual(result["status"], 302)
+            self.assertEqual(first_requests[0]["Authorization"], "Bearer redirect-secret")
+            self.assertEqual(
+                first_requests[0]["X-Menu-Token"],
+                "menu-redirect-secret",
+            )
+            self.assertEqual(second_requests, [])
+        finally:
+            first.shutdown()
+            first.server_close()
+            first_thread.join(timeout=5)
+            second.shutdown()
+            second.server_close()
+            second_thread.join(timeout=5)
 
     def test_api_request_handles_http_error_non_json_and_redacts_network_error(
         self,

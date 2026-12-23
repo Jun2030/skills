@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -236,6 +238,15 @@ def build_case_fixture(
     )
     tc_runner.write_json(run_dir / "tc-plan.json", plan)
     manifest = make_manifest(run_dir, snapshot)
+    manifest["execution"]["tc"]["status"] = "PENDING"
+    plan_path = run_dir / "tc-plan.json"
+    manifest["paths"].update(
+        {
+            "tc_plan": str(plan_path),
+            "tc_plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+            "tc_plan_generated_at": str(plan.get("generatedAt") or ""),
+        }
+    )
     environment = make_environment(root)
     return snapshot, run_dir, plan, manifest, doc_file, environment
 
@@ -254,7 +265,7 @@ def make_fake_browser(
                 "from pathlib import Path",
                 "",
                 f"SECRET_BLOB = {json.dumps(secret_blob, ensure_ascii=False)}",
-                "request = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))",
+                "request = json.loads(sys.stdin.read())",
                 "action = request['action']",
                 "kind = action['type']",
                 "case_id = request['caseId']",
@@ -384,6 +395,77 @@ class PureHelperTests(unittest.TestCase):
         with self.assertRaises(tc_runner.TemplateResolutionError):
             tc_runner.resolve_templates("{{missing.value}}", variables)
 
+    def test_runtime_variables_exclude_credentials_and_reject_env_secret(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            environment = make_environment(root)
+            credentials = environment.browser_credentials()
+            login_secret = next(
+                value
+                for key, value in credentials.items()
+                if key not in {"phone", "companyName"}
+            )
+            variables = tc_runner._build_runtime_variables(
+                environment,
+                run_id=RUN_ID,
+                object_prefix=f"RV6-{RUN_ID}-",
+                session=f"rv6-{RUN_ID}",
+                case_id="TC-001",
+            )
+            rendered = json.dumps(variables, ensure_ascii=False)
+            self.assertNotIn("auth", variables)
+            self.assertNotIn("secret", variables["env"])
+            self.assertNotIn(login_secret, rendered)
+            with self.assertRaises(tc_runner.TemplateResolutionError) as ctx:
+                tc_runner.resolve_templates(
+                    {"value": "{{env.secret}}"},
+                    variables,
+                )
+            self.assertIn("TEMPLATE_UNRESOLVED", str(ctx.exception))
+            self.assertIn("env.secret", str(ctx.exception))
+
+            cases = [{"id": "TC-001", "title": "模板不得读取登录密码"}]
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {
+                            "type": "fill",
+                            "selector": "#pwd",
+                            "value": "{{env.secret}}",
+                        }
+                    ]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root,
+                cases,
+                actions,
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["cases"][0]["status"], "blocked")
+            self.assertIn("TEMPLATE_UNRESOLVED", data["cases"][0]["note"])
+            persisted = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn(login_secret, persisted)
+            for artifact in (run_dir / "evidence" / "tc" / RUN_ID).rglob("*"):
+                if artifact.is_file():
+                    self.assertNotIn(
+                        login_secret,
+                        artifact.read_text(encoding="utf-8", errors="replace"),
+                    )
+
     def test_redaction_and_url_safety(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -498,8 +580,30 @@ class PureHelperTests(unittest.TestCase):
                 },
             }
         )
-        self.assertIn("POST /api/x/add", index_style.index)
-        self.assertIn("POST /api/x/delete", index_style.blocked_ids)
+        self.assertEqual(index_style.allowed_count, 0)
+        self.assertEqual(index_style.index, {})
+        variants = [
+            (
+                "id_mismatch",
+                lambda item: item.update({"id": "POST /api/warehouse/other"}),
+            ),
+            ("corroborated_missing", lambda item: item.pop("corroborated")),
+            ("reasons_nonempty", lambda item: item.update({"reasons": ["READ_ROUTE"]})),
+            ("intent_not_create", lambda item: item.update({"intent": "read"})),
+            ("fields_missing", lambda item: item.update({"fields": []})),
+        ]
+        for label, mutate in variants:
+            with self.subTest(label=label):
+                payload = make_capabilities()
+                mutate(payload["allowed"][0])
+                normalized = tc_runner.normalize_capability_set(payload)
+                self.assertEqual(normalized.allowed_count, 0)
+                self.assertEqual(normalized.index, {})
+        bad_count = make_capabilities()
+        bad_count["allowedCount"] = 2
+        normalized = tc_runner.normalize_capability_set(bad_count)
+        self.assertEqual(normalized.allowed_count, 0)
+        self.assertEqual(normalized.index, {})
 
     def test_select_menu_context_uses_longest_prefix_and_nested_children(self) -> None:
         user_info = {
@@ -1417,16 +1521,262 @@ class PlanValidationTests(unittest.TestCase):
             tc_runner.write_json(run_dir / "run-manifest.json", manifest)
             loaded = tc_runner.load_tc_plan(run_dir)
             self.assertEqual(loaded["runId"], plan["runId"])
-            result = tc_runner.run_tc_from_run_dir(
-                run_dir,
-                browser_command=make_fake_browser(root),
-                test_db_config=root / "test-db.json",
-            )
+            with mock.patch.object(
+                tc_runner,
+                "discover_api_capabilities",
+                return_value=make_capabilities(),
+            ):
+                result = tc_runner.run_tc_from_run_dir(
+                    run_dir,
+                    browser_command=make_fake_browser(root),
+                    test_db_config=root / "test-db.json",
+                )
             self.assertEqual(result["status"], "COMPLETED")
             data = result["data"]
             assert_tc_schema(self, data)
             self.assertEqual(data["passed"], 1)
             self.assertEqual(data["apiCapabilities"], 1)
+
+    def test_run_from_run_dir_skips_without_request_or_result_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            run_dir = Path(temp) / "run"
+            run_dir.mkdir(parents=True)
+            tc_runner.write_json(
+                run_dir / "run-manifest.json",
+                {
+                    "run_id": RUN_ID,
+                    "timezone": "Asia/Shanghai",
+                    "execution": {
+                        "tc": {
+                            "requested": False,
+                            "requestSource": "command:--no-tc",
+                            "status": "SKIPPED_BY_USER",
+                        }
+                    },
+                    "paths": {"run_dir": str(run_dir)},
+                },
+            )
+            with mock.patch.object(
+                tc_runner,
+                "discover_api_capabilities",
+                side_effect=AssertionError("must not discover"),
+            ), mock.patch.object(
+                tc_runner,
+                "load_tc_environment",
+                side_effect=AssertionError("must not load environment"),
+            ):
+                result = tc_runner.run_tc_from_run_dir(run_dir)
+                self.assertEqual(result["status"], "SKIPPED_BY_USER")
+                self.assertEqual(
+                    result["progress"],
+                    {"completed": 0, "total": 0},
+                )
+                self.assertIsNone(result["data"])
+                self.assertIn("--no-tc", result["message"])
+                self.assertFalse((run_dir / "tc-result.json").exists())
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    code = tc_runner.main(["run", "--run", str(run_dir)])
+                self.assertEqual(code, 0)
+            self.assertFalse((run_dir / "tc-result.json").exists())
+
+    def test_run_from_run_dir_blocks_plan_tampering(self) -> None:
+        scenarios = [
+            "digest",
+            "generated_at",
+            "noncanonical_override",
+            "status",
+        ]
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                cases = [{"id": "TC-001", "title": "计划摘要校验"}]
+                actions = {
+                    "TC-001": {
+                        "browser": [
+                            {"type": "assertText", "text": "创建成功"}
+                        ]
+                    }
+                }
+                _, run_dir, _, manifest, _, _ = build_case_fixture(
+                    root,
+                    cases,
+                    actions,
+                )
+                tc_runner.write_json(
+                    run_dir / "api-capabilities.json",
+                    make_capabilities(),
+                )
+                manifest["paths"]["api_capabilities"] = str(
+                    run_dir / "api-capabilities.json"
+                )
+                override = None
+                if scenario == "digest":
+                    manifest["paths"]["tc_plan_sha256"] = "0" * 64
+                elif scenario == "generated_at":
+                    manifest["paths"]["tc_plan_generated_at"] = (
+                        "2020-01-01 00:00"
+                    )
+                elif scenario == "status":
+                    manifest["execution"]["tc"]["status"] = "COMPLETED"
+                else:
+                    override = root / "other-plan.json"
+                    tc_runner.write_json(
+                        override,
+                        json.loads(
+                            (run_dir / "tc-plan.json").read_text(encoding="utf-8")
+                        ),
+                    )
+                tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+                with mock.patch.object(
+                    tc_runner,
+                    "discover_api_capabilities",
+                    side_effect=AssertionError("must not discover"),
+                ):
+                    result = tc_runner.run_tc_from_run_dir(
+                        run_dir,
+                        plan_path=override,
+                        test_db_config=root / "test-db.json",
+                    )
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn(
+                    "TC_PLAN_STALE"
+                    if scenario in {"digest", "generated_at"}
+                    else "TC_PLAN_INVALID",
+                    result["message"],
+                )
+                self.assertIsNone(result["data"])
+                saved = json.loads(
+                    (run_dir / "tc-result.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(saved["status"], "BLOCKED")
+
+    def test_run_from_run_dir_blocks_stale_capability_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "能力清单重算"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, _, manifest, _, _ = build_case_fixture(
+                root,
+                cases,
+                actions,
+            )
+            stale = make_capabilities()
+            stale["allowed"][0]["fields"].append(
+                {"name": "injected", "type": "String"}
+            )
+            tc_runner.write_json(run_dir / "api-capabilities.json", stale)
+            manifest["paths"]["api_capabilities"] = str(
+                run_dir / "api-capabilities.json"
+            )
+            tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+            with mock.patch.object(
+                tc_runner,
+                "discover_api_capabilities",
+                return_value=make_capabilities(),
+            ):
+                result = tc_runner.run_tc_from_run_dir(
+                    run_dir,
+                    test_db_config=root / "test-db.json",
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("TC_API_CAPABILITIES_STALE", result["message"])
+            self.assertIsNone(result["data"])
+            saved = json.loads(
+                (run_dir / "tc-result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["status"], "BLOCKED")
+
+    def test_run_from_run_dir_blocks_environment_error_with_result_file(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, run_dir, _, manifest, _, _ = build_case_fixture(
+                root,
+                [{"id": "TC-001", "title": "环境失败关闭"}],
+                {
+                    "TC-001": {
+                        "browser": [
+                            {"type": "assertText", "text": "创建成功"}
+                        ]
+                    }
+                },
+            )
+            tc_runner.write_json(
+                run_dir / "api-capabilities.json",
+                make_capabilities(),
+            )
+            manifest["paths"]["api_capabilities"] = str(
+                run_dir / "api-capabilities.json"
+            )
+            tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+            secret = "env-secret-token-4187"
+            with mock.patch.object(
+                tc_runner,
+                "load_tc_environment",
+                side_effect=tc_runner.TcEnvironmentError(
+                    f"测试环境配置包含 {secret}"
+                ),
+            ):
+                result = tc_runner.run_tc_from_run_dir(
+                    run_dir,
+                    test_db_config=root / "test-db.json",
+                    extra_secrets=[secret],
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("TC_ENVIRONMENT_INVALID", result["message"])
+            self.assertNotIn(secret, result["message"])
+            self.assertIsNone(result["data"])
+            saved = json.loads(
+                (run_dir / "tc-result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["status"], "BLOCKED")
+            self.assertNotIn(secret, json.dumps(saved, ensure_ascii=False))
+
+    def test_run_from_run_dir_blocks_missing_snapshot_with_result_file(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, run_dir, _, manifest, _, _ = build_case_fixture(
+                root,
+                [{"id": "TC-001", "title": "快照缺失关闭"}],
+                {
+                    "TC-001": {
+                        "browser": [
+                            {"type": "assertText", "text": "创建成功"}
+                        ]
+                    }
+                },
+            )
+            tc_runner.write_json(
+                run_dir / "api-capabilities.json",
+                make_capabilities(),
+            )
+            manifest["paths"]["api_capabilities"] = str(
+                run_dir / "api-capabilities.json"
+            )
+            tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+            with mock.patch.object(
+                tc_runner,
+                "find_sekeuitest_snapshot",
+                return_value=None,
+            ):
+                result = tc_runner.run_tc_from_run_dir(
+                    run_dir,
+                    test_db_config=root / "test-db.json",
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("SEKEUITEST_SNAPSHOT_MISSING", result["message"])
+            self.assertIsNone(result["data"])
+            saved = json.loads(
+                (run_dir / "tc-result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["status"], "BLOCKED")
 
 
 class FakeEgoRuntime:

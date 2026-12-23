@@ -181,10 +181,23 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _is_safe_test_origin(origin: str) -> bool:
-    parsed = urllib.parse.urlparse(origin)
-    host = (parsed.hostname or "").lower()
+    raw = str(origin or "")
+    if not raw or "?" in raw or "#" in raw or "\\" in raw:
+        return False
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        parsed.port
+    except ValueError:
+        return False
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not host:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in {"", "/"}:
         return False
     is_loopback = host in {"localhost", "127.0.0.1", "::1"} or host.endswith(
         ".localhost"
@@ -201,6 +214,24 @@ def _is_safe_test_origin(origin: str) -> bool:
         or first_label.startswith(("test-", "apptest-"))
     )
     return is_named_test and host.endswith(NAMED_TEST_HOST_SUFFIXES)
+
+
+def _normalize_test_origin(value: Any, *, label: str, required: bool) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        if required:
+            raise TcEnvironmentError(
+                f"拒绝执行：{label} 不是受认可的测试环境地址。"
+            )
+        return ""
+    if not _is_safe_test_origin(raw):
+        raise TcEnvironmentError(
+            f"拒绝执行：{label} 不是受认可的测试环境地址。"
+        )
+    parsed = urllib.parse.urlsplit(raw)
+    return urllib.parse.urlunsplit(
+        (parsed.scheme.lower(), parsed.netloc, "", "", "")
+    )
 
 
 def _reject_unsafe_path(path: str, label: str) -> None:
@@ -311,8 +342,16 @@ def load_tc_environment(
     payload = _load_yaml(config_path)
     web = payload.get("v1web") if isinstance(payload.get("v1web"), dict) else {}
     app = payload.get("v1app") if isinstance(payload.get("v1app"), dict) else {}
-    web_origin = str(web.get("base_url") or "").strip().rstrip("/")
-    app_origin = str(app.get("base_url") or "").strip().rstrip("/")
+    web_origin = _normalize_test_origin(
+        web.get("base_url"),
+        label=f"{profile}.v1web.base_url",
+        required=True,
+    )
+    app_origin = _normalize_test_origin(
+        app.get("base_url"),
+        label=f"{profile}.v1app.base_url",
+        required=False,
+    )
     api = payload.get("api") if isinstance(payload.get("api"), dict) else {}
     api_base = str(
         api.get("base_url")
@@ -326,14 +365,6 @@ def load_tc_environment(
         or payload.get("api_base_path")
         or DEFAULT_API_PATH_PREFIX
     ).strip()
-    if not _is_safe_test_origin(web_origin):
-        raise TcEnvironmentError(
-            f"拒绝执行：{profile}.v1web.base_url 不是受认可的测试环境地址。"
-        )
-    if app_origin and not _is_safe_test_origin(app_origin):
-        raise TcEnvironmentError(
-            f"拒绝执行：{profile}.v1app.base_url 不是受认可的测试环境地址。"
-        )
     if api_base:
         _normalize_api_base(api_base, label=f"{profile}.api_base")
     _normalize_api_path_prefix(api_path_prefix)
@@ -359,10 +390,18 @@ def load_tc_environment(
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Surface redirect responses as HTTP errors instead of following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _NoRedirectHandler(),
     )
 
 
@@ -383,7 +422,10 @@ def api_request(
     safe_path = _validate_api_path(path)
     api_root = environment.api_base_url()
     url = api_root + safe_path[len("/api") :]
-    if not _is_safe_test_origin(url):
+    parsed_url = urllib.parse.urlsplit(url)
+    if not _is_safe_test_origin(
+        urllib.parse.urlunsplit((parsed_url.scheme, parsed_url.netloc, "", "", ""))
+    ):
         raise TcEnvironmentError("拒绝执行：API 请求地址不是受认可的测试环境。")
     if query:
         encoded = urllib.parse.urlencode(
@@ -415,8 +457,11 @@ def api_request(
             raw = response.read().decode("utf-8", errors="replace")
             status = response.status
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        status = exc.code
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+        finally:
+            exc.close()
     except (OSError, urllib.error.URLError) as exc:
         raise TcEnvironmentError(
             environment.redact(

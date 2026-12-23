@@ -462,6 +462,8 @@ def _parse_junit(patterns: Sequence[str], snapshot: Path) -> dict[str, Any]:
             raise UtExecutionError(
                 f"无法解析单测报告: {report_path}: {exc}"
             ) from exc
+        for suite in root.iter("testsuite"):
+            _validate_junit_suite_counts(suite, report_path)
         for case in root.iter("testcase"):
             classname = case.attrib.get("classname", "")
             name = case.attrib.get("name", "")
@@ -495,6 +497,41 @@ def _parse_junit(patterns: Sequence[str], snapshot: Path) -> dict[str, Any]:
         "skipped": skipped,
         "seconds": test_seconds,
     }
+
+
+def _validate_junit_suite_counts(suite: ET.Element, report_path: Path) -> None:
+    if suite.findall("testsuite"):
+        return
+    cases = suite.findall("testcase")
+    declared_tests = suite.attrib.get("tests")
+    if declared_tests is not None:
+        try:
+            expected_tests = int(declared_tests.strip())
+        except (TypeError, ValueError) as exc:
+            raise UtExecutionError(f"单测报告 tests 计数无效: {report_path}") from exc
+        if expected_tests != len(cases):
+            raise UtExecutionError(
+                f"单测报告不完整（tests={expected_tests}，实际 {len(cases)} 条）: {report_path}"
+            )
+    actual_counts = {
+        "failures": sum(1 for case in cases if case.find("failure") is not None),
+        "errors": sum(1 for case in cases if case.find("error") is not None),
+        "skipped": sum(1 for case in cases if case.find("skipped") is not None),
+    }
+    for attribute, actual in actual_counts.items():
+        declared = suite.attrib.get(attribute)
+        if declared is None:
+            continue
+        try:
+            expected = int(declared.strip())
+        except (TypeError, ValueError) as exc:
+            raise UtExecutionError(
+                f"单测报告 {attribute} 计数无效: {report_path}"
+            ) from exc
+        if expected != actual:
+            raise UtExecutionError(
+                f"单测报告 {attribute} 计数不一致（声明 {expected}，实际 {actual}）: {report_path}"
+            )
 
 
 def _counter_totals(root: ET.Element) -> tuple[dict[str, int], dict[str, int]]:
@@ -1046,6 +1083,25 @@ def _execute_target(
                 extra_secrets=extra_secrets,
             )
         )
+    if returncode != 0 and int(tests["failed"]) <= 0:
+        detail = (stderr or stdout).strip().splitlines()[-1:] or [
+            f"exit_code={returncode}"
+        ]
+        message = (
+            f"测试命令异常退出（exit_code={returncode}）"
+            f"且有效报告中未发现失败用例: {detail[0][:300]}"
+        )
+        evidence_path = persist_failure_evidence(
+            "COMMAND_FAILED",
+            message,
+            tests["reports"],
+        )
+        raise UtExecutionError(
+            redact_sensitive_text(
+                f"{message}；证据: {evidence_path}",
+                extra_secrets=extra_secrets,
+            )
+        )
     try:
         if target.kind == "java":
             changed, actual, coverage_reports = _parse_jacoco(
@@ -1069,7 +1125,7 @@ def _execute_target(
                 extra_secrets=extra_secrets,
             )
         ) from exc
-    test_seconds = tests["seconds"] or elapsed
+    test_seconds = max(0, int(round(float(tests["seconds"] or elapsed))))
     failures = ""
     if tests["failed"]:
         names = [
@@ -1162,7 +1218,7 @@ def run_ut_execution(
         "branchTotal": 0,
     }
     total_tests = total_passed = total_failed = 0
-    total_seconds = 0.0
+    total_seconds = 0
     errors: list[str] = []
     completed = 0
     for target in targets:
@@ -1189,7 +1245,7 @@ def run_ut_execution(
         total_tests += module["tests"]["total"]
         total_passed += module["tests"]["passed"]
         total_failed += module["tests"]["failed"]
-        total_seconds += float(detail["testSeconds"])
+        total_seconds += int(detail["testSeconds"])
 
     if errors:
         status = "PARTIAL" if completed else "FAILED"

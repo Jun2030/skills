@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -570,39 +571,144 @@ def _parse_annotation_at(
     return name, args, end
 
 
+_JAVA_STRING_ESCAPES = {
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+}
+
+
+def _decode_java_string_literal(literal: str) -> str | None:
+    if len(literal) < 2 or literal[0] != '"' or literal[-1] != '"':
+        return None
+    body = re.sub(
+        r"\\u+([0-9a-fA-F]{4})",
+        lambda match: chr(int(match.group(1), 16)),
+        literal[1:-1],
+    )
+    pieces: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\":
+            pieces.append(char)
+            index += 1
+            continue
+        if index + 1 >= len(body):
+            return None
+        escaped = body[index + 1]
+        if escaped not in _JAVA_STRING_ESCAPES:
+            return None
+        pieces.append(_JAVA_STRING_ESCAPES[escaped])
+        index += 2
+    return "".join(pieces)
+
+
+def _evaluate_java_string_concat(expression: str) -> tuple[str, bool]:
+    text = expression.strip()
+    while (
+        text.startswith("(")
+        and _find_matching(text, 0, "(", ")") == len(text) - 1
+    ):
+        text = text[1:-1].strip()
+        if not text:
+            return "*", False
+    pieces: list[str] = []
+    resolved = True
+    for part in _split_top_level(text, "+"):
+        term = part.strip()
+        unwrapped = term
+        while (
+            unwrapped.startswith("(")
+            and _find_matching(unwrapped, 0, "(", ")") == len(unwrapped) - 1
+        ):
+            unwrapped = unwrapped[1:-1].strip()
+        if not unwrapped:
+            resolved = False
+            pieces.append("*")
+            continue
+        if (
+            unwrapped.startswith('"')
+            and _skip_quoted(unwrapped, 0) == len(unwrapped)
+        ):
+            decoded = _decode_java_string_literal(unwrapped)
+            if decoded is not None:
+                pieces.append(decoded)
+                continue
+        if unwrapped != term and len(_split_top_level(unwrapped, "+")) > 1:
+            nested, nested_resolved = _evaluate_java_string_concat(unwrapped)
+            pieces.append(nested)
+            resolved = resolved and nested_resolved
+            continue
+        resolved = False
+        pieces.append("*")
+    return "".join(pieces), resolved
+
+
+def _evaluate_java_string_list(expression: str) -> tuple[list[str], bool]:
+    text = expression.strip()
+    while (
+        text.startswith("(")
+        and _find_matching(text, 0, "(", ")") == len(text) - 1
+    ):
+        text = text[1:-1].strip()
+    if not text:
+        return ["*"], False
+    if text.startswith("{"):
+        if _find_matching(text, 0, "{", "}") != len(text) - 1:
+            return ["*"], False
+        inner = text[1:-1].strip()
+        if not inner:
+            return ["*"], False
+        values: list[str] = []
+        resolved = True
+        for element in _split_top_level(inner, ","):
+            value, item_resolved = _evaluate_java_string_concat(element)
+            values.append(value)
+            resolved = resolved and item_resolved
+        return values, resolved
+    value, resolved = _evaluate_java_string_concat(text)
+    return [value], resolved
+
+
 def _extract_mapping_paths(args: str) -> tuple[list[str], bool]:
     segments = (
         [segment.strip() for segment in _split_top_level(args, ",") if segment.strip()]
         if args.strip()
         else []
     )
-    path_expr: str | None = None
+    expressions: list[str] = []
     positional: str | None = None
     for segment in segments:
         if re.match(r"^[A-Za-z_]\w*\s*=", segment):
             key, _, value = segment.partition("=")
             if key.strip() in {"value", "path"}:
-                value = value.strip()
-                path_expr = value if path_expr is None else path_expr + "," + value
+                expressions.append(value.strip())
         elif positional is None:
             positional = segment
-    if path_expr is None:
-        path_expr = positional
-    if path_expr is None:
+    if not expressions and positional is not None:
+        expressions.append(positional)
+    if not expressions:
         return [""], False
-    literals = re.findall(r'"((?:\\.|[^"\\])*)"', path_expr)
-    if not literals:
-        return [""], True
     paths: list[str] = []
     unresolved = False
-    for literal in literals:
-        if "${" in literal or "#{" in literal or "*" in literal:
+    for expression in expressions:
+        values, resolved = _evaluate_java_string_list(expression)
+        if not resolved:
             unresolved = True
-            continue
-        paths.append(literal)
-    if not paths:
+        for value in values:
+            if "${" in value or "#{" in value or "*" in value:
+                unresolved = True
+            paths.append(value)
+    deduped = list(dict.fromkeys(paths))
+    if not deduped:
         return [""], True
-    return paths, unresolved
+    return deduped, unresolved
 
 
 def _mapping_spec(
@@ -1241,6 +1347,8 @@ def _classification(
         or "*" in path
     ):
         reasons.append("UNRESOLVED_ROUTE_PATH")
+    if not path or path not in corroborated_paths:
+        reasons.append("CORROBORATION_MISSING")
     create_intent = bool(action_tokens.intersection(CREATE_TOKENS))
     if not create_intent:
         reasons.append("CREATE_INTENT_UNPROVEN")
@@ -1372,6 +1480,17 @@ def discover_api_capabilities(
         capabilities.append(capability)
 
     allowed = [item for item in capabilities if item["allowed"]]
+    binding = {
+        "snapshotShas": {
+            str(repo.get("name") or ""): str(repo.get("snapshot_sha") or "")
+            for repo in manifest.get("repos") or []
+            if isinstance(repo, dict) and str(repo.get("name") or "")
+        },
+        "profile": environment.profile,
+        "webOrigin": environment.web_origin,
+        "appOrigin": environment.app_origin,
+        "companyName": environment.company_name,
+    }
     return {
         "schemaVersion": "6.0",
         "profile": environment.profile,
@@ -1380,6 +1499,7 @@ def discover_api_capabilities(
             "appOrigin": environment.app_origin,
             "companyName": environment.company_name,
         },
+        "binding": binding,
         "policy": "auto-discovery+deterministic-rules+fail-closed",
         "candidateCount": len(capabilities),
         "allowedCount": len(allowed),
@@ -1394,6 +1514,56 @@ def capability_index(manifest: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         for item in manifest.get("allowed") or []
         if isinstance(item, dict) and item.get("id")
     }
+
+
+def _canonical_allowed_entries(manifest: Mapping[str, Any]) -> list[str] | None:
+    allowed = manifest.get("allowed")
+    if not isinstance(allowed, list):
+        return None
+    entries: list[str] = []
+    for item in allowed:
+        if not isinstance(item, Mapping):
+            return None
+        entries.append(json.dumps(dict(item), ensure_ascii=False, sort_keys=True))
+    return sorted(entries)
+
+
+def verify_capability_manifest(
+    stored: Mapping[str, Any],
+    fresh: Mapping[str, Any],
+) -> list[str]:
+    if not isinstance(stored, Mapping) or not isinstance(fresh, Mapping):
+        return ["TC_API_CAPABILITIES_INVALID：能力清单必须是对象。"]
+    errors: list[str] = []
+    if stored.get("binding") != fresh.get("binding"):
+        errors.append(
+            "TC_API_CAPABILITIES_STALE：能力清单绑定的快照或测试环境已变化，请重新运行 discover-api。"
+        )
+    stored_allowed = _canonical_allowed_entries(stored)
+    fresh_allowed = _canonical_allowed_entries(fresh)
+    stored_count = stored.get("allowedCount")
+    fresh_count = fresh.get("allowedCount")
+    counts_valid = (
+        isinstance(stored_count, int)
+        and not isinstance(stored_count, bool)
+        and isinstance(fresh_count, int)
+        and not isinstance(fresh_count, bool)
+        and stored_allowed is not None
+        and fresh_allowed is not None
+        and stored_count == len(stored_allowed)
+        and fresh_count == len(fresh_allowed)
+    )
+    if (
+        stored_allowed is None
+        or fresh_allowed is None
+        or stored_allowed != fresh_allowed
+        or not counts_valid
+        or stored_count != fresh_count
+    ):
+        errors.append(
+            "TC_API_CAPABILITIES_STALE：允许能力清单与重新计算结果不一致，请重新运行 discover-api。"
+        )
+    return errors
 
 
 def summarize_capability_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:

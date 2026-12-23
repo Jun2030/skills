@@ -15,6 +15,7 @@ from typing import Any, Iterable, Sequence
 from review_api_caps import (
     discover_api_capabilities,
     summarize_capability_manifest,
+    verify_capability_manifest,
 )
 from review_common import (
     ROLES,
@@ -997,7 +998,72 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _write_scan_exception(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    exc: Exception,
+) -> dict[str, Any]:
+    errors = [
+        f"扫描执行异常：{type(exc).__name__}: {exc}"[:4000]
+    ]
+    business_repos = [
+        repo
+        for repo in (manifest.get("repos") or [])
+        if isinstance(repo, dict) and not repo.get("is_document_repo")
+    ]
+    summary = {
+        "repos": len(business_repos),
+        "hit_repos": 0,
+        "not_found_repos": 0,
+        "commits": 0,
+        "files": 0,
+        "suspicious_commits": 0,
+        "merge_candidates": 0,
+        "unconfirmed_merge_candidates": 0,
+        "suspected_fix_candidates": 0,
+    }
+    write_json(
+        run_dir / "scan.json",
+        {
+            "schema_version": SCHEMA_VERSION,
+            "status": "failed",
+            "generated_at": now_iso(),
+            "requirements": manifest_requirements(manifest),
+            "repos": [],
+            "summary": summary,
+            "errors": errors,
+        },
+    )
+    manifest["scan_status"] = "failed"
+    manifest.pop("change_set", None)
+    save_run(run_dir, manifest)
+    return {
+        "ok": False,
+        "status": "failed",
+        "run_id": manifest.get("run_id"),
+        "scan": str(run_dir / "scan.json"),
+        "summary": summary,
+        "errors": errors,
+    }
+
+
 def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = run_dir_arg(args.run)
+    manifest = load_run(run_dir)
+    try:
+        (run_dir / "change-set.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    manifest["scan_status"] = "failed"
+    manifest.pop("change_set", None)
+    save_run(run_dir, manifest)
+    try:
+        return _cmd_scan(args)
+    except Exception as exc:
+        return _write_scan_exception(run_dir, manifest, exc)
+
+
+def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     manifest = load_run(run_dir)
     requirements = manifest_requirements(manifest)
@@ -1276,6 +1342,55 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         scan_repos.append(repo_row)
         change_commits.extend(included_repo)
 
+    if errors:
+        failed_summary = {
+            "repos": len(business_repos),
+            "hit_repos": sum(1 for repo in scan_repos if repo["status"] == "hit"),
+            "not_found_repos": sum(
+                1 for repo in scan_repos if repo["status"] == "not_found"
+            ),
+            "commits": len({str(item["sha"]) for item in change_commits}),
+            "files": len(
+                {
+                    (str(item["repo"]), str(path))
+                    for item in change_commits
+                    for path in item.get("files") or []
+                }
+            ),
+            "suspicious_commits": len(all_suspicious),
+            "merge_candidates": len(all_merge_candidates),
+            "unconfirmed_merge_candidates": sum(
+                1 for item in all_merge_candidates if not item.get("included")
+            ),
+            "suspected_fix_candidates": len(all_suspected_candidates),
+        }
+        failed_scan = {
+            "schema_version": SCHEMA_VERSION,
+            "status": "failed",
+            "generated_at": now_iso(),
+            "requirements": requirements,
+            "repos": scan_repos,
+            "summary": failed_summary,
+            "errors": errors,
+        }
+        write_json(run_dir / "scan.json", failed_scan)
+        stale_change_set = run_dir / "change-set.json"
+        try:
+            stale_change_set.unlink(missing_ok=True)
+        except OSError:
+            pass
+        manifest["scan_status"] = "failed"
+        manifest.pop("change_set", None)
+        save_run(run_dir, manifest)
+        return {
+            "ok": False,
+            "status": "failed",
+            "run_id": manifest.get("run_id"),
+            "scan": str(run_dir / "scan.json"),
+            "summary": failed_summary,
+            "errors": errors,
+        }
+
     change_commits.sort(
         key=lambda item: (
             int(item.get("timestamp") or 0),
@@ -1301,7 +1416,13 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             "errors": errors,
         }
         write_json(run_dir / "scan.json", data)
+        stale_change_set = run_dir / "change-set.json"
+        try:
+            stale_change_set.unlink(missing_ok=True)
+        except OSError:
+            pass
         manifest["scan_status"] = "not_found"
+        manifest.pop("change_set", None)
         save_run(run_dir, manifest)
         return {
             "ok": False,
@@ -1951,6 +2072,124 @@ def cmd_discover_api(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+_TC_PLAN_PATH_KEYS = ("tc_plan", "tc_plan_sha256", "tc_plan_generated_at")
+
+
+def _clear_tc_plan_artifacts(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    remove_result: bool,
+) -> None:
+    try:
+        (run_dir / "tc-plan.json").resolve().unlink(missing_ok=True)
+    except OSError:
+        pass
+    paths = manifest.get("paths")
+    if isinstance(paths, dict):
+        for key in _TC_PLAN_PATH_KEYS:
+            paths.pop(key, None)
+    if remove_result:
+        try:
+            (run_dir / "tc-result.json").resolve().unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(paths, dict):
+            paths.pop("tc_result", None)
+
+
+def _reset_tc_plan_for_prepare(
+    run_dir: Path,
+    manifest: dict[str, Any],
+) -> None:
+    _clear_tc_plan_artifacts(run_dir, manifest, remove_result=True)
+    execution = manifest.get("execution")
+    if not isinstance(execution, dict):
+        execution = {}
+        manifest["execution"] = execution
+    current = execution.get("tc")
+    current = dict(current) if isinstance(current, dict) else {}
+    current["requested"] = True
+    current["requestSource"] = str(current.get("requestSource") or "default")
+    current["status"] = "PENDING"
+    for key in ("message", "progress", "evidence"):
+        current.pop(key, None)
+    execution["tc"] = current
+    save_run(run_dir, manifest)
+
+
+def _block_tc_gate(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    message: str,
+    secrets: Sequence[str],
+) -> dict[str, Any]:
+    _clear_tc_plan_artifacts(run_dir, manifest, remove_result=True)
+    return _write_tc_blocked(
+        run_dir,
+        manifest,
+        message,
+        extra_secrets=secrets,
+    )
+
+
+def _load_verified_tc_plan(
+    run_dir: Path,
+    manifest: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    execution = manifest.get("execution")
+    execution = execution if isinstance(execution, dict) else {}
+    tc_state = execution.get("tc")
+    tc_state = tc_state if isinstance(tc_state, dict) else {}
+    current_status = str(tc_state.get("status") or "").strip().upper()
+    if current_status != "PENDING":
+        return None, (
+            "TC_PLAN_INVALID：execution.tc.status 必须为 PENDING，"
+            f"当前为 {current_status or 'missing'}。"
+        )
+    paths = manifest.get("paths")
+    paths = paths if isinstance(paths, dict) else {}
+    if not str(paths.get("tc_plan") or "").strip():
+        return None, "TC_PLAN_INVALID：manifest 缺少 paths.tc_plan。"
+    try:
+        plan_path = _tc_plan_path_for_run(run_dir, manifest)
+    except ReviewError as exc:
+        return None, f"TC_PLAN_INVALID：{exc}"
+    expected_sha = str(paths.get("tc_plan_sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return None, (
+            "TC_PLAN_STALE：manifest 缺少有效的 paths.tc_plan_sha256，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    expected_generated = str(paths.get("tc_plan_generated_at") or "").strip()
+    if not expected_generated:
+        return None, (
+            "TC_PLAN_STALE：manifest 缺少 paths.tc_plan_generated_at，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    if not plan_path.is_file():
+        return None, "TC_PLAN_INVALID：tc-plan.json 不存在，请重新运行 prepare-tc-plan。"
+    try:
+        actual_sha = sha256_file(plan_path)
+    except OSError as exc:
+        return None, f"TC_PLAN_INVALID：无法读取 tc-plan.json：{type(exc).__name__}"
+    if actual_sha != expected_sha:
+        return None, (
+            "TC_PLAN_STALE：tc-plan.json 摘要与 manifest 不一致，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    try:
+        plan = load_tc_plan(run_dir, plan_path)
+    except (TcPlanError, ValueError, OSError) as exc:
+        return None, f"TC_PLAN_INVALID：{exc}"
+    if str(plan.get("generatedAt") or "").strip() != expected_generated:
+        return None, (
+            "TC_PLAN_STALE：tc-plan.json generatedAt 与 manifest 不一致，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    return plan, None
+
+
 def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     manifest = load_run(run_dir)
@@ -1961,6 +2200,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
             "status": "SKIPPED_BY_USER",
             "message": _skipped_extension_message(manifest, "tc"),
         }
+    _reset_tc_plan_for_prepare(run_dir, manifest)
     config = load_config(getattr(args, "config", None))
     secrets = _collect_run_redaction_secrets(manifest, config)
     docs_path = run_dir / "docs-index.json"
@@ -2079,7 +2319,10 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
         "requestSource": str(current.get("requestSource") or "default"),
         "status": "PENDING",
     }
-    manifest.setdefault("paths", {})["tc_plan"] = str(plan_path)
+    paths = manifest.setdefault("paths", {})
+    paths["tc_plan"] = str(plan_path)
+    paths["tc_plan_sha256"] = sha256_file(plan_path)
+    paths["tc_plan_generated_at"] = str(plan.get("generatedAt") or "")
     save_run(run_dir, manifest)
     return {
         "ok": True,
@@ -2107,50 +2350,49 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
         case_timeout = _tc_case_timeout(config, getattr(args, "timeout", None))
         browser_command = _tc_browser_command(config)
     except ReviewError as exc:
-        return _write_tc_blocked(
+        return _block_tc_gate(
             run_dir,
             manifest,
             f"TC_CONFIG_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
-            extra_secrets=secrets,
+            secrets,
         )
 
-    paths = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
-    plan_path = Path(str(paths.get("tc_plan") or run_dir / "tc-plan.json"))
-    try:
-        plan = load_tc_plan(run_dir, plan_path)
-    except (TcPlanError, ValueError) as exc:
-        return _write_tc_blocked(
+    plan, plan_error = _load_verified_tc_plan(run_dir, manifest)
+    if plan_error:
+        return _block_tc_gate(
             run_dir,
             manifest,
-            f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
-            extra_secrets=secrets,
+            redact_sensitive_text(plan_error, extra_secrets=secrets),
+            secrets,
         )
+    assert plan is not None
+    paths = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
 
     capabilities_path = Path(
         str(paths.get("api_capabilities") or run_dir / "api-capabilities.json")
     )
     if not capabilities_path.is_file():
-        return _write_tc_blocked(
+        return _block_tc_gate(
             run_dir,
             manifest,
             "TC_API_CAPABILITIES_MISSING：api-capabilities.json 不存在，请先运行 discover-api。",
-            extra_secrets=secrets,
+            secrets,
         )
     try:
         capabilities = read_json(capabilities_path)
     except ReviewError as exc:
-        return _write_tc_blocked(
+        return _block_tc_gate(
             run_dir,
             manifest,
             f"TC_API_CAPABILITIES_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
-            extra_secrets=secrets,
+            secrets,
         )
     if not isinstance(capabilities, dict):
-        return _write_tc_blocked(
+        return _block_tc_gate(
             run_dir,
             manifest,
             "TC_API_CAPABILITIES_INVALID：api-capabilities.json 顶层必须是对象。",
-            extra_secrets=secrets,
+            secrets,
         )
 
     snapshot, _ = _snapshot_for(manifest, "sekeuitest")
@@ -2161,11 +2403,32 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             profile=_tc_profile(config),
         )
     except TcEnvironmentError as exc:
-        return _write_tc_blocked(
+        return _block_tc_gate(
             run_dir,
             manifest,
             f"TC_ENVIRONMENT_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
-            extra_secrets=secrets,
+            secrets,
+        )
+    try:
+        fresh_capabilities = discover_api_capabilities(manifest, snapshot, environment)
+    except Exception as exc:
+        return _block_tc_gate(
+            run_dir,
+            manifest,
+            redact_sensitive_text(
+                "TC_API_CAPABILITIES_STALE：无法重新发现 API 能力："
+                f"{type(exc).__name__}: {exc}",
+                extra_secrets=secrets,
+            ),
+            secrets,
+        )
+    capability_errors = verify_capability_manifest(capabilities, fresh_capabilities)
+    if capability_errors:
+        return _block_tc_gate(
+            run_dir,
+            manifest,
+            redact_sensitive_text("；".join(capability_errors), extra_secrets=secrets),
+            secrets,
         )
 
     try:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -162,6 +164,80 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             ],
         }
 
+    def _make_scan_repo(
+        self,
+        root: Path,
+        *,
+        subject: str = "4187 change",
+    ) -> tuple[Path, str]:
+        repo = root / "svc"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            completed = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if completed.returncode != 0:
+                raise AssertionError(
+                    f"git {' '.join(args)} failed: "
+                    f"{completed.stderr or completed.stdout}"
+                )
+            return completed.stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "Test")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.autocrlf", "false")
+        source = repo / "src.txt"
+        source.write_text("v1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", "init")
+        source.write_text("v2\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", subject)
+        return repo, git("rev-parse", "HEAD")
+
+    def _plan_run(self, root: Path) -> tuple[Path, Path, dict, str]:
+        run_dir, _, config_path, _ = self._base_run(root)
+        generated_at = "2026-12-22 16:36:54"
+        plan = {
+            "schemaVersion": "6.0",
+            "runId": RUN_ID,
+            "generatedAt": generated_at,
+            "cases": [{"id": "TC-001"}],
+        }
+        plan_path = run_dir / "tc-plan.json"
+        write_json(plan_path, plan)
+        digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        manifest = runner.load_run(run_dir)
+        manifest["execution"]["tc"]["status"] = "PENDING"
+        manifest["paths"].update(
+            {
+                "tc_plan": str(plan_path),
+                "tc_plan_sha256": digest,
+                "tc_plan_generated_at": generated_at,
+            }
+        )
+        capabilities_path = run_dir / "api-capabilities.json"
+        write_json(
+            capabilities_path,
+            {
+                "binding": {},
+                "allowed": [],
+                "blocked": [],
+                "allowedCount": 0,
+            },
+        )
+        manifest["paths"]["api_capabilities"] = str(capabilities_path)
+        runner.save_run(run_dir, manifest)
+        return run_dir, config_path, runner.load_run(run_dir), digest
+
     def test_persist_extension_result_updates_manifest_and_redacts(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             run_dir, _, _, _ = self._base_run(Path(raw))
@@ -294,6 +370,366 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             self.assertEqual(plan["cases"][0]["browser"][0]["action"], "goto")
             manifest = runner.load_run(run_dir)
             self.assertEqual(manifest["execution"]["tc"]["status"], "PENDING")
+            plan_path = run_dir / "tc-plan.json"
+            self.assertEqual(manifest["paths"]["tc_plan"], str(plan_path))
+            self.assertEqual(
+                manifest["paths"]["tc_plan_sha256"],
+                hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                manifest["paths"]["tc_plan_generated_at"],
+                plan["generatedAt"],
+            )
+
+    def test_prepare_tc_plan_failure_and_template_remove_stale_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, _, config_path, _ = self._base_run(root)
+
+            def write_stale_state() -> None:
+                write_json(run_dir / "tc-plan.json", {"stale": True})
+                write_json(run_dir / "tc-result.json", {"status": "COMPLETED"})
+                manifest = runner.load_run(run_dir)
+                manifest["execution"]["tc"]["status"] = "COMPLETED"
+                manifest["paths"].update(
+                    {
+                        "tc_plan": str(run_dir / "tc-plan.json"),
+                        "tc_plan_sha256": "a" * 64,
+                        "tc_plan_generated_at": "2026-12-22 16:36:54",
+                        "tc_result": str(run_dir / "tc-result.json"),
+                    }
+                )
+                runner.save_run(run_dir, manifest)
+
+            write_stale_state()
+            failed = runner.cmd_prepare_tc_plan(
+                Namespace(
+                    run=str(run_dir),
+                    config=str(config_path),
+                    actions=None,
+                    emit_actions_template=None,
+                )
+            )
+            self.assertEqual(failed["status"], "BLOCKED")
+            self.assertFalse((run_dir / "tc-plan.json").exists())
+            self.assertEqual(
+                json.loads((run_dir / "tc-result.json").read_text(encoding="utf-8"))[
+                    "status"
+                ],
+                "BLOCKED",
+            )
+            manifest = runner.load_run(run_dir)
+            self.assertEqual(manifest["execution"]["tc"]["status"], "BLOCKED")
+            for key in ("tc_plan", "tc_plan_sha256", "tc_plan_generated_at"):
+                self.assertNotIn(key, manifest["paths"])
+
+            write_json(
+                run_dir / "docs-index.json",
+                {
+                    "status": "ok",
+                    "requirements": ["4187"],
+                    "documents": [
+                        {
+                            "stage": "阶段四-测试用例",
+                            "path": "docs/web/仓储/4187-阶段四-测试用例文档.md",
+                        }
+                    ],
+                },
+            )
+            write_stale_state()
+            template_path = root / "tc-actions.template.json"
+            with patch.object(
+                runner,
+                "parse_stage4_documents",
+                return_value=self._parsed_stage4(),
+            ):
+                templated = runner.cmd_prepare_tc_plan(
+                    Namespace(
+                        run=str(run_dir),
+                        config=str(config_path),
+                        actions=None,
+                        emit_actions_template=str(template_path),
+                    )
+                )
+            self.assertEqual(templated["status"], "TEMPLATE_READY")
+            self.assertTrue(template_path.is_file())
+            self.assertFalse((run_dir / "tc-plan.json").exists())
+            self.assertFalse((run_dir / "tc-result.json").exists())
+            manifest = runner.load_run(run_dir)
+            self.assertEqual(manifest["execution"]["tc"]["status"], "PENDING")
+            for key in ("tc_plan", "tc_plan_sha256", "tc_plan_generated_at"):
+                self.assertNotIn(key, manifest["paths"])
+
+    def test_cmd_scan_failure_and_not_found_clear_change_set(self) -> None:
+        for label, confirmed_suspected, subject, expected_status in (
+            ("repo_error", ["deadbeef" * 5], "4187 change", "failed"),
+            ("not_found", [], "unrelated change", "not_found"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                run_dir, _, _, _ = self._base_run(root)
+                repo, sha = self._make_scan_repo(root, subject=subject)
+                manifest = runner.load_run(run_dir)
+                manifest["repos"].append(
+                    {
+                        "name": "svc",
+                        "kind": "backend",
+                        "snapshot_sha": sha,
+                        "fetched_sha": sha,
+                        "ls_remote_sha": sha,
+                        "snapshot_path": str(repo),
+                        "is_document_repo": False,
+                    }
+                )
+                stale_change_set = run_dir / "change-set.json"
+                write_json(stale_change_set, {"stale": True})
+                manifest["scan_status"] = "ok"
+                manifest["change_set"] = str(stale_change_set)
+                runner.save_run(run_dir, manifest)
+                result = runner.cmd_scan(
+                    Namespace(
+                        run=str(run_dir),
+                        confirmed_suspected=confirmed_suspected or None,
+                        confirmed_by="test",
+                    )
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], expected_status)
+                scan = json.loads(
+                    (run_dir / "scan.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(scan["status"], expected_status)
+                self.assertFalse(stale_change_set.exists())
+                manifest = runner.load_run(run_dir)
+                self.assertEqual(manifest["scan_status"], expected_status)
+                self.assertNotIn("change_set", manifest)
+                if expected_status == "failed":
+                    self.assertTrue(scan["errors"])
+                else:
+                    self.assertIn(
+                        "未在已核验的业务仓库快照中找到可纳入的关联提交",
+                        result["errors"][0],
+                    )
+
+    def test_cmd_scan_exception_writes_failed_scan_and_clears_change_set(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, _, _, _ = self._base_run(root)
+            repo, sha = self._make_scan_repo(root)
+            manifest = runner.load_run(run_dir)
+            manifest["repos"].append(
+                {
+                    "name": "svc",
+                    "kind": "backend",
+                    "snapshot_sha": sha,
+                    "fetched_sha": sha,
+                    "ls_remote_sha": sha,
+                    "snapshot_path": str(repo),
+                    "is_document_repo": False,
+                }
+            )
+            stale_change_set = run_dir / "change-set.json"
+            write_json(stale_change_set, {"stale": True})
+            manifest["scan_status"] = "ok"
+            manifest["change_set"] = str(stale_change_set)
+            runner.save_run(run_dir, manifest)
+            result = runner.cmd_scan(
+                Namespace(
+                    run=str(run_dir),
+                    dependency=["svc:../outside"],
+                )
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "failed")
+            scan = json.loads(
+                (run_dir / "scan.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(scan["status"], "failed")
+            self.assertTrue(scan["errors"])
+            self.assertFalse(stale_change_set.exists())
+            saved = runner.load_run(run_dir)
+            self.assertEqual(saved["scan_status"], "failed")
+            self.assertNotIn("change_set", saved)
+
+    def test_cmd_scan_verified_commit_writes_ok_change_set(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, _, _, _ = self._base_run(root)
+            repo, sha = self._make_scan_repo(root)
+            manifest = runner.load_run(run_dir)
+            manifest["repos"].append(
+                {
+                    "name": "svc",
+                    "kind": "backend",
+                    "snapshot_sha": sha,
+                    "fetched_sha": sha,
+                    "ls_remote_sha": sha,
+                    "snapshot_path": str(repo),
+                    "is_document_repo": False,
+                }
+            )
+            runner.save_run(run_dir, manifest)
+            result = runner.cmd_scan(Namespace(run=str(run_dir)))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["status"], "ok")
+            change_set = json.loads(
+                (run_dir / "change-set.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(change_set["commits"][0]["sha"], sha)
+            manifest = runner.load_run(run_dir)
+            self.assertEqual(manifest["scan_status"], "ok")
+            self.assertEqual(
+                manifest["change_set"],
+                str(run_dir / "change-set.json"),
+            )
+
+    def test_execute_tc_rejects_stale_or_noncanonical_plan(self) -> None:
+        mutations = [
+            (
+                "digest",
+                lambda run_dir, manifest: manifest["paths"].update(
+                    {"tc_plan_sha256": "0" * 64}
+                ),
+                "TC_PLAN_STALE",
+            ),
+            (
+                "generated",
+                lambda run_dir, manifest: manifest["paths"].update(
+                    {"tc_plan_generated_at": "2020-01-01 00:00"}
+                ),
+                "TC_PLAN_STALE",
+            ),
+            (
+                "status",
+                lambda run_dir, manifest: manifest["execution"]["tc"].update(
+                    {"status": "COMPLETED"}
+                ),
+                "TC_PLAN_INVALID",
+            ),
+            (
+                "noncanonical",
+                lambda run_dir, manifest: manifest["paths"].update(
+                    {"tc_plan": str(run_dir.parent / "other-plan.json")}
+                ),
+                "TC_PLAN_INVALID",
+            ),
+            (
+                "missing_digest",
+                lambda run_dir, manifest: manifest["paths"].pop(
+                    "tc_plan_sha256",
+                    None,
+                ),
+                "TC_PLAN_STALE",
+            ),
+        ]
+        for label, mutate, expected in mutations:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                run_dir, config_path, manifest, _ = self._plan_run(root)
+                mutate(run_dir, manifest)
+                runner.save_run(run_dir, manifest)
+                with patch.object(runner, "execute_tc_plan") as execute_mock:
+                    result = runner.cmd_execute_tc(
+                        Namespace(
+                            run=str(run_dir),
+                            config=str(config_path),
+                            timeout=None,
+                        )
+                    )
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn(expected, result["message"])
+                execute_mock.assert_not_called()
+                self.assertFalse((run_dir / "tc-plan.json").exists())
+                self.assertTrue((run_dir / "tc-result.json").is_file())
+                saved = runner.load_run(run_dir)
+                self.assertEqual(saved["execution"]["tc"]["status"], "BLOCKED")
+                for key in ("tc_plan", "tc_plan_sha256", "tc_plan_generated_at"):
+                    self.assertNotIn(key, saved["paths"])
+
+    def test_execute_tc_blocks_stale_capability_manifest_and_clears_plan(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, config_path, manifest, _ = self._plan_run(root)
+            fresh = {
+                "binding": {"snapshotShas": {"svc": "f" * 40}},
+                "allowed": [],
+                "blocked": [],
+                "allowedCount": 0,
+            }
+            with patch.object(
+                runner,
+                "load_tc_environment",
+                return_value=object(),
+            ), patch.object(
+                runner,
+                "discover_api_capabilities",
+                return_value=fresh,
+            ), patch.object(runner, "execute_tc_plan") as execute_mock:
+                result = runner.cmd_execute_tc(
+                    Namespace(
+                        run=str(run_dir),
+                        config=str(config_path),
+                        timeout=None,
+                    )
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("TC_API_CAPABILITIES_STALE", result["message"])
+            execute_mock.assert_not_called()
+            self.assertFalse((run_dir / "tc-plan.json").exists())
+            saved = runner.load_run(run_dir)
+            self.assertEqual(saved["execution"]["tc"]["status"], "BLOCKED")
+
+    def test_execute_tc_verifies_capabilities_and_persists_result(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, config_path, manifest, _ = self._plan_run(root)
+            stored = json.loads(
+                (run_dir / "api-capabilities.json").read_text(encoding="utf-8")
+            )
+            completed = {
+                "status": "COMPLETED",
+                "message": "",
+                "progress": {"completed": 1, "total": 1},
+                "finishedAt": "2026-12-22 16:40",
+                "data": {
+                    "totalCases": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "blocked": 0,
+                    "notRun": 0,
+                },
+            }
+            with patch.object(
+                runner,
+                "load_tc_environment",
+                return_value=object(),
+            ), patch.object(
+                runner,
+                "discover_api_capabilities",
+                return_value=stored,
+            ) as discover_mock, patch.object(
+                runner,
+                "execute_tc_plan",
+                return_value=completed,
+            ) as execute_mock:
+                result = runner.cmd_execute_tc(
+                    Namespace(
+                        run=str(run_dir),
+                        config=str(config_path),
+                        timeout=None,
+                    )
+                )
+            discover_mock.assert_called_once()
+            execute_mock.assert_called_once()
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["passed"], 1)
+            self.assertTrue((run_dir / "tc-plan.json").is_file())
+            saved = runner.load_run(run_dir)
+            self.assertEqual(saved["execution"]["tc"]["status"], "COMPLETED")
 
     def test_prepare_tc_plan_blocks_actions_rejected_by_executor(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

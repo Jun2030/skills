@@ -9,8 +9,8 @@ The runner keeps all execution behaviour declarative and fail-closed:
   ``review_api_caps``; direct database writes are never performed.
 * Browser actions are executed by an injectable command adapter.  With no
   ``browser_command`` the adapter drives ``ego-browser nodejs`` TaskSpace
-  scripts; a custom command receives a JSON request file and must print a
-  ``TC_RUNNER_RESULT <json>`` line.
+  scripts; a custom command receives a JSON request on stdin and must print
+  a ``TC_RUNNER_RESULT <json>`` line.
 * Screenshots and redacted text logs are written under
   ``<run-dir>/evidence/tc/<run-id>/``.
 """
@@ -27,7 +27,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 import uuid
@@ -35,11 +34,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from review_api_caps import discover_api_capabilities
+from review_api_caps import discover_api_capabilities, verify_capability_manifest
 from review_common import (
+    ReviewError,
     command_for_subprocess,
     read_json,
     review_time_for_zone,
+    sha256_file,
     write_json,
     write_text,
 )
@@ -686,58 +687,96 @@ def validate_plan(
     return errors
 
 
+def _valid_allowed_capability(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    capability_id = item.get("id")
+    method = item.get("method")
+    path = item.get("path")
+    if not isinstance(capability_id, str) or not capability_id.strip():
+        return False
+    if method != "POST" or not isinstance(path, str) or not path.startswith("/api/"):
+        return False
+    if capability_id != f"{method} {path}":
+        return False
+    if item.get("allowed") is not True or item.get("corroborated") is not True:
+        return False
+    if item.get("intent") != "create":
+        return False
+    reasons = item.get("reasons")
+    if not isinstance(reasons, list) or reasons:
+        return False
+    fields = item.get("fields")
+    if not isinstance(fields, list) or not fields:
+        return False
+    query_fields = item.get("queryFields", [])
+    if not isinstance(query_fields, list):
+        return False
+    for field in [*fields, *query_fields]:
+        if not isinstance(field, Mapping):
+            return False
+        name = field.get("name")
+        field_type = field.get("type")
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if not isinstance(field_type, str) or not field_type.strip():
+            return False
+    return True
+
+
 def normalize_capability_set(capabilities: Any) -> CapabilitySet:
-    index: dict[str, dict[str, Any]] = {}
+    empty = CapabilitySet(index={}, blocked_ids=frozenset(), allowed_count=0)
+    if not isinstance(capabilities, Mapping):
+        return empty
+    allowed_list = capabilities.get("allowed")
+    blocked_list = capabilities.get("blocked", [])
+    if not isinstance(allowed_list, list):
+        return empty
+    if blocked_list is None:
+        blocked_list = []
+    if not isinstance(blocked_list, list):
+        return empty
     blocked_ids: set[str] = set()
-    allowed_count = 0
-    if isinstance(capabilities, Mapping):
-        allowed_list = capabilities.get("allowed")
-        if isinstance(allowed_list, list):
-            for item in allowed_list:
-                if not isinstance(item, Mapping) or not item.get("id"):
-                    continue
-                if item.get("allowed") is True:
-                    index[str(item["id"])] = dict(item)
-            raw_count = capabilities.get("allowedCount")
-            allowed_count = (
-                raw_count
-                if isinstance(raw_count, int) and not isinstance(raw_count, bool)
-                else len(index)
-            )
-            for item in capabilities.get("blocked") or []:
-                if isinstance(item, Mapping) and item.get("id"):
-                    blocked_ids.add(str(item["id"]))
-        else:
-            entries = capabilities.get("capabilities")
-            if isinstance(entries, list):
-                iterable = entries
-            else:
-                iterable = [
-                    {"id": key, **value}
-                    for key, value in capabilities.items()
-                    if isinstance(value, Mapping)
-                ]
-            for item in iterable:
-                if not isinstance(item, Mapping) or not item.get("id"):
-                    continue
-                if item.get("allowed") is True:
-                    index[str(item["id"])] = dict(item)
-                elif item.get("allowed") is False:
-                    blocked_ids.add(str(item["id"]))
-            allowed_count = len(index)
-    elif isinstance(capabilities, list):
-        for item in capabilities:
-            if not isinstance(item, Mapping) or not item.get("id"):
-                continue
-            if item.get("allowed") is True:
-                index[str(item["id"])] = dict(item)
-            elif item.get("allowed") is False:
-                blocked_ids.add(str(item["id"]))
-        allowed_count = len(index)
+    for item in blocked_list:
+        if (
+            isinstance(item, Mapping)
+            and isinstance(item.get("id"), str)
+            and item["id"].strip()
+        ):
+            blocked_ids.add(item["id"])
+    index: dict[str, dict[str, Any]] = {}
+    invalid = False
+    for item in allowed_list:
+        capability_id = item.get("id") if isinstance(item, Mapping) else None
+        if not _valid_allowed_capability(item):
+            invalid = True
+            if isinstance(capability_id, str) and capability_id.strip():
+                blocked_ids.add(capability_id)
+            continue
+        if capability_id in index:
+            invalid = True
+            blocked_ids.add(str(capability_id))
+            continue
+        entry = dict(item)
+        entry.setdefault("queryFields", [])
+        index[str(capability_id)] = entry
+    declared_count = capabilities.get("allowedCount")
+    if (
+        isinstance(declared_count, bool)
+        or not isinstance(declared_count, int)
+        or declared_count != len(index)
+    ):
+        invalid = True
+    if invalid:
+        return CapabilitySet(
+            index={},
+            blocked_ids=frozenset(blocked_ids),
+            allowed_count=0,
+        )
     return CapabilitySet(
         index=index,
         blocked_ids=frozenset(blocked_ids),
-        allowed_count=allowed_count,
+        allowed_count=len(index),
     )
 
 
@@ -1088,21 +1127,11 @@ def _build_runtime_variables(
     session: str,
     case_id: str,
 ) -> dict[str, Any]:
-    credentials = dict(environment.browser_credentials())
     env_variables = {
-        **credentials,
         "webOrigin": environment.web_origin,
         "appOrigin": environment.app_origin,
         "companyName": environment.company_name,
         "phone": environment.user_phone,
-        "secret": next(
-            (
-                value
-                for key, value in credentials.items()
-                if key not in {"phone", "companyName"}
-            ),
-            "",
-        ),
     }
     return {
         "runId": run_id,
@@ -1110,7 +1139,6 @@ def _build_runtime_variables(
         "session": session,
         "caseId": case_id,
         "env": env_variables,
-        "auth": credentials,
     }
 
 
@@ -2196,22 +2224,11 @@ class EgoBrowserCommandAdapter(BrowserCommandAdapter):
                     ),
                 },
             }
-            handle = tempfile.NamedTemporaryFile(
-                "w",
-                suffix=".json",
-                delete=False,
-                encoding="utf-8",
+            completed = self._run(
+                list(self.command),
+                timeout_seconds=timeout_seconds,
+                input_text=json.dumps(request_payload, ensure_ascii=False),
             )
-            try:
-                handle.write(json.dumps(request_payload, ensure_ascii=False))
-                handle.close()
-                command = [*self.command, handle.name]
-                completed = self._run(command, timeout_seconds=timeout_seconds)
-            finally:
-                try:
-                    Path(handle.name).unlink(missing_ok=True)
-                except OSError:
-                    pass
         return _parse_marker_response(
             completed.stdout or "",
             completed.stderr or "",
@@ -2675,6 +2692,9 @@ def _execute_case(
                     timeout_ms=remaining_ms,
                     screenshot_path=screenshot_path,
                 )
+            except TemplateResolutionError as exc:
+                logs["browser"].append({"step": step, "error": str(exc)})
+                return finish("blocked", str(exc))
             except PlanValidationError as exc:
                 logs["browser"].append(
                     {"step": step, "error": f"ACTION_INVALID: {exc}"}
@@ -3272,18 +3292,114 @@ def run_tc_from_run_dir(
     manifest = read_json(run_dir / "run-manifest.json")
     if not isinstance(manifest, dict):
         raise TcPlanError("run-manifest.json 顶层必须是对象")
-    plan = load_tc_plan(run_dir, plan_path)
-    snapshot = find_sekeuitest_snapshot(manifest)
-    if snapshot is None:
-        raise TcPlanError("SEKEUITEST_SNAPSHOT_MISSING: 未找到 sekeuitest 文档仓库快照")
-    db_config = Path(
-        test_db_config or Path("~/.config/recircle/test-db.json").expanduser()
-    )
-    environment = load_tc_environment(snapshot, db_config, profile=profile)
-    if capabilities_path:
+    execution = manifest.get("execution")
+    execution = execution if isinstance(execution, Mapping) else {}
+    tc_state = execution.get("tc")
+    tc_state = tc_state if isinstance(tc_state, Mapping) else {}
+    if tc_state.get("requested") is not True:
+        request_source = str(tc_state.get("requestSource") or "")
+        if request_source == "config:enabledByDefault=false":
+            message = "本次运行配置将 execution.tc.enabledByDefault 设为 false，未请求执行。"
+        elif request_source == "command:--no-tc":
+            message = "用户通过 --no-tc 显式跳过 TC 主流程。"
+        else:
+            message = "本次运行未请求 TC 主流程。"
+        return {
+            "status": "SKIPPED_BY_USER",
+            "message": message,
+            "progress": {"completed": 0, "total": 0},
+            "finishedAt": review_time_for_zone(
+                str(manifest.get("timezone") or "Asia/Shanghai")
+            ),
+            "data": None,
+        }
+
+    def blocked(message: str) -> dict[str, Any]:
+        result = {
+            "status": "BLOCKED",
+            "message": redact_evidence_text(
+                message,
+                extra_secrets=extra_secrets,
+            )[:4000],
+            "progress": {"completed": 0, "total": 0},
+            "finishedAt": review_time_for_zone(
+                str(manifest.get("timezone") or "Asia/Shanghai")
+            ),
+            "data": None,
+        }
+        write_json(run_dir / "tc-result.json", result)
+        return result
+
+    if str(tc_state.get("status") or "").strip().upper() != "PENDING":
+        return blocked(
+            "TC_PLAN_INVALID：execution.tc.status 必须为 PENDING，"
+            f"当前为 {str(tc_state.get('status') or 'missing')}。"
+        )
+    paths = manifest.get("paths")
+    paths = paths if isinstance(paths, Mapping) else {}
+    canonical_plan = (run_dir / "tc-plan.json").resolve()
+    try:
+        if plan_path is not None:
+            resolved_plan = Path(plan_path).expanduser().resolve()
+            if resolved_plan != canonical_plan:
+                return blocked(
+                    "TC_PLAN_INVALID：--plan 只能指向 "
+                    "<run-dir>/tc-plan.json。"
+                )
+        else:
+            raw_plan = str(paths.get("tc_plan") or "").strip()
+            if not raw_plan:
+                return blocked(
+                    "TC_PLAN_INVALID：manifest 缺少 paths.tc_plan。"
+                )
+            if Path(raw_plan).expanduser().resolve() != canonical_plan:
+                return blocked(
+                    "TC_PLAN_INVALID：paths.tc_plan 必须指向 "
+                    "<run-dir>/tc-plan.json。"
+                )
+    except OSError as exc:
+        return blocked(
+            f"TC_PLAN_INVALID：无法解析 tc-plan 路径：{type(exc).__name__}"
+        )
+    expected_sha = str(paths.get("tc_plan_sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return blocked(
+            "TC_PLAN_STALE：manifest 缺少有效的 paths.tc_plan_sha256，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    expected_generated = str(paths.get("tc_plan_generated_at") or "").strip()
+    if not expected_generated:
+        return blocked(
+            "TC_PLAN_STALE：manifest 缺少 paths.tc_plan_generated_at，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    if not canonical_plan.is_file():
+        return blocked(
+            "TC_PLAN_INVALID：tc-plan.json 不存在，请重新运行 prepare-tc-plan。"
+        )
+    try:
+        actual_sha = sha256_file(canonical_plan)
+    except OSError as exc:
+        return blocked(
+            f"TC_PLAN_INVALID：无法读取 tc-plan.json：{type(exc).__name__}"
+        )
+    if actual_sha != expected_sha:
+        return blocked(
+            "TC_PLAN_STALE：tc-plan.json 摘要与 manifest 不一致，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    try:
+        plan = load_tc_plan(run_dir, canonical_plan)
+    except (TcPlanError, ValueError, OSError) as exc:
+        return blocked(f"TC_PLAN_INVALID：{exc}")
+    if str(plan.get("generatedAt") or "").strip() != expected_generated:
+        return blocked(
+            "TC_PLAN_STALE：tc-plan.json generatedAt 与 manifest 不一致，"
+            "请重新运行 prepare-tc-plan。"
+        )
+    if capabilities_path is not None:
         cap_path = Path(capabilities_path)
     else:
-        paths = manifest.get("paths") if isinstance(manifest.get("paths"), Mapping) else {}
         configured = paths.get("api_capabilities")
         cap_path = (
             Path(str(configured))
@@ -3294,10 +3410,44 @@ def run_tc_from_run_dir(
             fallback = run_dir / "tc-api-caps.json"
             if fallback.is_file():
                 cap_path = fallback
-    if cap_path.is_file():
+    if not cap_path.is_file():
+        return blocked(
+            "TC_API_CAPABILITIES_MISSING：api-capabilities.json 不存在，"
+            "请先运行 discover-api。"
+        )
+    try:
         capabilities = read_json(cap_path)
-    else:
-        capabilities = discover_api_capabilities(manifest, snapshot, environment)
+    except (ReviewError, OSError, ValueError) as exc:
+        return blocked(f"TC_API_CAPABILITIES_INVALID：{exc}")
+    snapshot = find_sekeuitest_snapshot(manifest)
+    if snapshot is None:
+        return blocked(
+            "SEKEUITEST_SNAPSHOT_MISSING: 未找到 sekeuitest 文档仓库快照"
+        )
+    db_config = Path(
+        test_db_config or Path("~/.config/recircle/test-db.json").expanduser()
+    )
+    try:
+        environment = load_tc_environment(snapshot, db_config, profile=profile)
+    except (TcEnvironmentError, OSError, ValueError) as exc:
+        return blocked(f"TC_ENVIRONMENT_INVALID：{exc}")
+    try:
+        fresh_capabilities = discover_api_capabilities(
+            manifest,
+            snapshot,
+            environment,
+        )
+    except Exception as exc:
+        return blocked(
+            "TC_API_CAPABILITIES_STALE：无法重新发现 API 能力："
+            f"{type(exc).__name__}: {exc}"
+        )
+    capability_errors = verify_capability_manifest(
+        capabilities,
+        fresh_capabilities,
+    )
+    if capability_errors:
+        return blocked("；".join(capability_errors))
     return execute_tc_plan(
         run_dir,
         manifest,
@@ -3369,7 +3519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"TC {result['status']} progress={result['progress']['completed']}/"
             f"{result['progress']['total']}"
         )
-    return 0 if result["status"] in {"COMPLETED", "PARTIAL"} else 1
+    return 0 if result["status"] in {"COMPLETED", "PARTIAL", "SKIPPED_BY_USER"} else 1
 
 
 if __name__ == "__main__":
