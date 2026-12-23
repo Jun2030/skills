@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Cumora v5 report-data.json",
+  "title": "Cumora v6 report-data.json",
   "type": "object",
   "additionalProperties": false,
-  "required": ["meta", "documents", "sourceDocuments", "issues"],
+  "required": ["meta", "documents", "sourceDocuments", "issues", "execution", "utData", "tcData"],
   "properties": {
     "meta": {
       "type": "object",
@@ -150,9 +150,520 @@
     "issues": {
       "type": "array",
       "items": { "$ref": "#/$defs/issue" }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ut", "tc"],
+      "properties": {
+        "ut": { "$ref": "#/$defs/executionExtension" },
+        "tc": { "$ref": "#/$defs/executionExtension" }
+      }
+    },
+    "utData": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/utData" }
+      ]
+    },
+    "tcData": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/tcData" }
+      ]
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "ut": { "properties": { "requested": { "const": false } } }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "utData": { "type": "null" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "ut": { "properties": { "status": { "const": "COMPLETED" } } }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "utData": { "$ref": "#/$defs/utData" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "ut": {
+                "properties": {
+                  "status": {
+                    "enum": ["PARTIAL", "FAILED", "BLOCKED", "SKIPPED_BY_USER"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "utData": { "type": "null" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "tc": { "properties": { "requested": { "const": false } } }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "tcData": { "type": "null" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "tc": { "properties": { "status": { "const": "COMPLETED" } } }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "tcData": { "$ref": "#/$defs/tcData" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "tc": {
+                "properties": {
+                  "status": {
+                    "enum": ["PARTIAL", "FAILED", "BLOCKED", "SKIPPED_BY_USER"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "tcData": { "type": "null" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "ut": {
+                "required": ["evidence"],
+                "properties": {
+                  "evidence": { "required": ["evidencePath"] }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "ut": {
+                "properties": {
+                  "evidence": {
+                    "properties": {
+                      "evidencePath": {
+                        "pattern": "^\\.data/evidence/ut/.+"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "tc": {
+                "required": ["evidence"],
+                "properties": {
+                  "evidence": { "required": ["evidencePath"] }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution": {
+            "properties": {
+              "tc": {
+                "properties": {
+                  "evidence": {
+                    "properties": {
+                      "evidencePath": {
+                        "pattern": "^\\.data/evidence/tc/.+"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
+    "executionExtension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested", "requestSource", "status"],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "requested": { "const": false } },
+            "required": ["requested"]
+          },
+          "then": {
+            "properties": { "status": { "const": "SKIPPED_BY_USER" } },
+            "not": { "required": ["evidence"] }
+          }
+        },
+        {
+          "if": {
+            "properties": { "requested": { "const": true } },
+            "required": ["requested"]
+          },
+          "then": {
+            "properties": { "status": { "not": { "const": "SKIPPED_BY_USER" } } }
+          }
+        },
+        {
+          "if": { "required": ["evidence"] },
+          "then": {
+            "properties": {
+              "status": { "enum": ["PARTIAL", "FAILED", "BLOCKED"] }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "requested": { "type": "boolean" },
+        "requestSource": { "type": "string", "minLength": 1 },
+        "status": {
+          "enum": ["COMPLETED", "PARTIAL", "FAILED", "BLOCKED", "SKIPPED_BY_USER"]
+        },
+        "message": { "type": "string" },
+        "progress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["completed", "total"],
+          "properties": {
+            "completed": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["summary"],
+          "properties": {
+            "summary": { "type": "string", "minLength": 1, "maxLength": 800 },
+            "evidencePath": {
+              "type": "string",
+              "pattern": "^\\.data/evidence/(ut|tc)/.+"
+            }
+          }
+        }
+      }
+    },
+    "rateOrNull": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "number", "minimum": 0, "maximum": 100 }
+      ]
+    },
+    "coverageCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lineCovered",
+        "lineTotal",
+        "lineRate",
+        "branchCovered",
+        "branchTotal",
+        "branchRate"
+      ],
+      "properties": {
+        "lineCovered": { "type": "integer", "minimum": 0 },
+        "lineTotal": { "type": "integer", "minimum": 0 },
+        "lineRate": { "$ref": "#/$defs/rateOrNull" },
+        "branchCovered": { "type": "integer", "minimum": 0 },
+        "branchTotal": { "type": "integer", "minimum": 0 },
+        "branchRate": { "$ref": "#/$defs/rateOrNull" }
+      }
+    },
+    "utTestCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "passed", "failed", "duration"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "duration": { "type": "string", "pattern": "^(?:[0-9]+:)?[0-5]?[0-9]:[0-5][0-9]$" }
+      }
+    },
+    "utModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "sublabel",
+        "status",
+        "record",
+        "evidencePath",
+        "actual",
+        "tests",
+        "failures"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "sublabel": { "type": "string" },
+        "status": { "const": "COMPLETED" },
+        "record": { "type": "string", "minLength": 1 },
+        "evidencePath": {
+          "type": "string",
+          "pattern": "^\\.data/evidence/ut/.+"
+        },
+        "actual": { "$ref": "#/$defs/coverageCounts" },
+        "tests": { "$ref": "#/$defs/utTestCounts" },
+        "failures": { "type": "string" }
+      }
+    },
+    "utHistoryRef": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["run", "finishedAt", "scopeKey", "main", "modules"],
+          "properties": {
+            "run": { "type": "string", "minLength": 1 },
+            "finishedAt": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$"
+            },
+            "scopeKey": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "main": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lineRate", "branchRate"],
+              "properties": {
+                "lineRate": { "$ref": "#/$defs/rateOrNull" },
+                "branchRate": { "$ref": "#/$defs/rateOrNull" }
+              }
+            },
+            "modules": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["actualLineRate", "actualBranchRate"],
+                "properties": {
+                  "actualLineRate": { "$ref": "#/$defs/rateOrNull" },
+                  "actualBranchRate": { "$ref": "#/$defs/rateOrNull" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "utData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "finishedAt",
+        "scopeKey",
+        "comparison",
+        "aggregate",
+        "modules"
+      ],
+      "properties": {
+        "runId": { "type": "string", "minLength": 1 },
+        "finishedAt": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$"
+        },
+        "scopeKey": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "comparison": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["baseline", "previous"],
+              "properties": {
+                "baseline": { "$ref": "#/$defs/utHistoryRef" },
+                "previous": { "$ref": "#/$defs/utHistoryRef" }
+              }
+            }
+          ]
+        },
+        "aggregate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lineCovered",
+            "lineTotal",
+            "lineRate",
+            "branchCovered",
+            "branchTotal",
+            "branchRate",
+            "testsTotal",
+            "testsPassed",
+            "testsFailed",
+            "duration"
+          ],
+          "properties": {
+            "lineCovered": { "type": "integer", "minimum": 0 },
+            "lineTotal": { "type": "integer", "minimum": 0 },
+            "lineRate": { "$ref": "#/$defs/rateOrNull" },
+            "branchCovered": { "type": "integer", "minimum": 0 },
+            "branchTotal": { "type": "integer", "minimum": 0 },
+            "branchRate": { "$ref": "#/$defs/rateOrNull" },
+            "testsTotal": { "type": "integer", "minimum": 0 },
+            "testsPassed": { "type": "integer", "minimum": 0 },
+            "testsFailed": { "type": "integer", "minimum": 0 },
+            "duration": {
+              "type": "string",
+              "pattern": "^(?:[0-9]+:)?[0-5]?[0-9]:[0-5][0-9]$"
+            }
+          }
+        },
+        "modules": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/utModule" }
+        }
+      }
+    },
+    "tcDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "path", "caseCount"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "caseCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tcCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "priority",
+        "title",
+        "requirements",
+        "data",
+        "status",
+        "duration",
+        "evidence"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^TC-[0-9]{3,}$" },
+        "priority": {
+          "enum": ["P0", "P1", "P2", "P3"],
+          "description": "P3 is retained for historical report compatibility; new stage-four documents allow P0-P2 only."
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^[0-9]+$" }
+        },
+        "data": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["passed", "failed", "blocked", "not_run"] },
+        "duration": { "type": "string", "minLength": 1 },
+        "evidence": { "type": "string", "minLength": 1 },
+        "note": { "type": "string" }
+      }
+    },
+    "tcData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage4Docs",
+        "plannedCases",
+        "stage4Documents",
+        "totalCases",
+        "passed",
+        "failed",
+        "blocked",
+        "notRun",
+        "apiCapabilities",
+        "createdObjects",
+        "retainedObjects",
+        "directWrites",
+        "readOnlyAssertions",
+        "screenshots",
+        "browserLogs",
+        "session",
+        "objectPrefix",
+        "evidencePath",
+        "cases"
+      ],
+      "properties": {
+        "stage4Docs": { "type": "integer", "minimum": 1 },
+        "plannedCases": { "type": "integer", "minimum": 0 },
+        "stage4Documents": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/tcDocument" }
+        },
+        "totalCases": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "blocked": { "type": "integer", "minimum": 0 },
+        "notRun": { "type": "integer", "minimum": 0 },
+        "apiCapabilities": { "type": "integer", "minimum": 0 },
+        "createdObjects": { "type": "integer", "minimum": 0 },
+        "retainedObjects": { "type": "integer", "minimum": 0 },
+        "directWrites": { "const": 0 },
+        "readOnlyAssertions": { "type": "integer", "minimum": 0 },
+        "screenshots": { "type": "integer", "minimum": 0 },
+        "browserLogs": { "type": "integer", "minimum": 0 },
+        "session": { "type": "string", "minLength": 1 },
+        "objectPrefix": { "type": "string", "pattern": "^RV6-[A-Za-z0-9._-]+-$" },
+        "evidencePath": {
+          "type": "string",
+          "pattern": "^\\.data/evidence/tc/.+"
+        },
+        "cases": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tcCase" }
+        }
+      }
+    },
     "evidence": {
       "type": "object",
       "additionalProperties": false,

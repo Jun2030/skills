@@ -1,9 +1,9 @@
 <!doctype html>
-<!-- Cumora v5 标准审查报告模板：固定布局与渲染逻辑；将 report-data 脚本中的占位内容替换为 JSON.stringify(reportData) 即可生成独立报告。 -->
+<!-- Cumora v6 标准审查报告模板：沿用既有固定布局，增加 UT 覆盖率与 TC 真实执行章节。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=1440">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI审查报告</title>
 <style>
 :root{
@@ -45,7 +45,7 @@
 html{scroll-behavior:smooth}
 body{
   margin:0;
-  min-width:1440px;
+  min-width:0;
   padding:28px 0 44px;
   background:
     radial-gradient(circle at 12% -6%,rgba(255,255,255,.72),transparent 34%),
@@ -75,6 +75,7 @@ strong,b{font-weight:680}
 }
 .paper{
   width:1440px;
+  max-width:100%;
   margin:0 auto;
   overflow:hidden;
   border:1px solid #d4ddd7;
@@ -2190,6 +2191,7 @@ dialog.detail-dialog::backdrop{
   button,.explorer-controls,.floating-tip{display:none!important}
   .chart-panel,.stage-card,.issue-card{break-inside:avoid}
 }
+/* __V6_CSS__ */
 </style>
 </head>
 <body>
@@ -2213,7 +2215,7 @@ dialog.detail-dialog::backdrop{
           <span class="section-index" aria-hidden="true">01</span>
           <h2>审查概览</h2>
         </div>
-        <p>文档质量与代码质量评审的数据汇总，支持单需求与多需求自动适配。</p>
+        <p>文档质量、代码质量与执行结果的数据汇总，支持单需求与多需求自动适配。</p>
       </div>
       <div class="summary-band" id="summaryBand"></div>
       <div class="charts-layout">
@@ -2236,6 +2238,33 @@ dialog.detail-dialog::backdrop{
           <div class="area-matrix" id="areaBars"></div>
         </article>
       </div>
+      <div class="charts-layout v6-exec-charts" id="executionCharts" hidden>
+        <article class="chart-panel" id="utChartPanel">
+          <div class="panel-head">
+            <h3>UT覆盖率</h3>
+            <span class="panel-note" id="utChartNote"></span>
+          </div>
+          <div class="v6-coverage-chart" id="utChartBody"></div>
+          <div class="chart-footer">
+            <div class="v6-chart-legend" id="utChartLegend"></div>
+            <span class="chart-footnote">悬停查看覆盖率明细</span>
+          </div>
+        </article>
+        <article class="chart-panel" id="tcChartPanel">
+          <div class="panel-head">
+            <h3>TC通过率</h3>
+            <span class="panel-note" id="tcChartNote"></span>
+          </div>
+          <div class="v6-tc-chart" id="tcChartBody"></div>
+          <div class="chart-footer">
+            <div class="v6-chart-legend" id="tcChartLegend">
+              <span class="v6-chart-legend-item"><i></i>通过</span>
+              <span class="v6-chart-legend-item fail"><i></i>失败</span>
+            </div>
+            <span class="chart-footnote">悬停查看状态与优先级明细</span>
+          </div>
+        </article>
+      </div>
     </section>
 
     <section class="section" id="issues">
@@ -2249,10 +2278,32 @@ dialog.detail-dialog::backdrop{
       <article class="explorer" id="issueExplorer"></article>
     </section>
 
-    <section class="section" id="scope">
+    <section class="section" id="ut">
       <div class="section-heading">
         <div class="section-heading-left">
           <span class="section-index" aria-hidden="true">03</span>
+          <h2>UT 覆盖率</h2>
+        </div>
+        <p>核心展示需求变更覆盖率；整模块覆盖率与执行记录汇总如下。</p>
+      </div>
+      <div id="utContent"></div>
+    </section>
+
+    <section class="section" id="tc">
+      <div class="section-heading">
+        <div class="section-heading-left">
+          <span class="section-index" aria-hidden="true">04</span>
+          <h2>TC 真实执行</h2>
+        </div>
+        <p>阶段四全部用例由 ego-browser 执行；测试对象仅经 API 创建并保留。</p>
+      </div>
+      <div id="tcContent"></div>
+    </section>
+
+    <section class="section" id="scope">
+      <div class="section-heading">
+        <div class="section-heading-left">
+          <span class="section-index" aria-hidden="true">05</span>
           <h2>评审范围</h2>
         </div>
         <p>文档评审覆盖源需求与阶段一至四，代码评审按四个视角汇总。</p>
@@ -2291,7 +2342,7 @@ dialog.detail-dialog::backdrop{
   </main>
 
   <footer class="footer">
-    <span>Cumora 需求审查 · v5 固定报告模板</span>
+    <span>Cumora 需求审查 · v6 固定报告模板</span>
     <span id="footerNote">本报告仅呈现审查数据，最终处置由人工判断。</span>
   </footer>
 </div>
@@ -3460,6 +3511,9 @@ renderOverview();
 initIssueExplorer();
 renderScope();
 initTooltips();
+</script>
+<script>
+/* __V6_JS__ */
 </script>
 </body>
 </html>

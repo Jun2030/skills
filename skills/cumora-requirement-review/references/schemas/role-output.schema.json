@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Cumora v5 role output",
+  "title": "Cumora v6 role output",
   "description": "Each role writes agents/<role>.json with checkedScope and issues. Report IDs are assigned or kept by Nova when merging into merged-issues.json.",
   "type": "object",
   "required": ["role", "checkedScope", "issues"],

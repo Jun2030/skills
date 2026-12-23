@@ -1,0 +1,275 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cumora v6 tc-actions.json",
+  "description": "Nova 为阶段四全部用例编写的声明式动作；prepare-tc-plan 会将其与阶段四文档合并编译为 tc-plan.json。本 schema 约束结构与动作字段组合；动作语义由计划编译与受控执行器校验，数据库断言另由 review_tc_env.validate_readonly_sql 校验只读规则。",
+  "type": "object",
+  "required": ["schemaVersion", "cases"],
+  "properties": {
+    "schemaVersion": { "const": "6.0" },
+    "cases": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "case": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^TC-[0-9]{3,}$" },
+        "blockedReason": { "type": "string" },
+        "fixtures": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fixture" }
+        },
+        "browser": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/browserAction" }
+        },
+        "apiAssertions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/apiAssertion" }
+        },
+        "dbAssertions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/dbAssertion" }
+        },
+        "dataSummary": { "type": "string" }
+      },
+      "anyOf": [
+        {
+          "required": ["browser"],
+          "properties": { "browser": { "minItems": 1 } }
+        },
+        {
+          "required": ["blockedReason"],
+          "properties": { "blockedReason": { "minLength": 1 } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "fixture": {
+      "type": "object",
+      "description": "只能引用 API 能力清单中 allowed=true 的创建接口；解析后必须包含本次 objectKey。",
+      "properties": {
+        "capability": { "type": "string", "minLength": 1 },
+        "capabilityId": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "method": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "pattern": "^/api/" },
+        "alias": { "type": "string", "minLength": 1 },
+        "body": { "type": "object" },
+        "query": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "anyOf": [
+            { "required": ["capability"] },
+            { "required": ["capabilityId"] },
+            { "required": ["id"] },
+            { "required": ["method", "path"] }
+          ]
+        },
+        {
+          "anyOf": [
+            {
+              "required": ["body"],
+              "properties": { "body": { "minProperties": 1 } }
+            },
+            {
+              "required": ["query"],
+              "properties": { "query": { "minProperties": 1 } }
+            }
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "browserAction": {
+      "type": "object",
+      "description": "target/selector 使用 ego-browser 支持的元素选择语法；assertText.target 仅允许 CSS selector，省略时检查 body。结构上按 type 约束必填字段组合，动作域语义由 prepare-tc-plan / execute-tc 校验。",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": [
+            "goto",
+            "fill",
+            "click",
+            "select",
+            "wait",
+            "press",
+            "snapshot",
+            "screenshot",
+            "assertText",
+            "assertSelector"
+          ]
+        },
+        "target": { "type": "string", "minLength": 1 },
+        "selector": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "origin": { "enum": ["web", "app"] },
+        "value": {},
+        "label": { "type": "string" },
+        "values": { "type": "array" },
+        "ms": { "type": "number", "minimum": 0 },
+        "state": {
+          "enum": ["visible", "hidden", "attached", "detached"]
+        },
+        "key": { "type": "string", "minLength": 1 },
+        "scope": { "enum": ["viewport", "full_page"] },
+        "fullPage": { "type": "boolean" },
+        "name": { "type": "string", "minLength": 1 },
+        "text": { "type": "string", "minLength": 1 },
+        "expected": { "type": "string", "minLength": 1 },
+        "contains": { "type": "string", "minLength": 1 },
+        "equals": { "type": "string" },
+        "notContains": { "type": "string", "minLength": 1 },
+        "timeout": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "goto" } }, "required": ["type"] },
+          "then": {
+            "anyOf": [
+              { "required": ["url"] },
+              { "required": ["path"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "fill" } }, "required": ["type"] },
+          "then": {
+            "allOf": [
+              {
+                "anyOf": [
+                  { "required": ["target"] },
+                  { "required": ["selector"] }
+                ]
+              },
+              { "required": ["value"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "click" } }, "required": ["type"] },
+          "then": {
+            "anyOf": [
+              { "required": ["target"] },
+              { "required": ["selector"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "select" } }, "required": ["type"] },
+          "then": {
+            "allOf": [
+              {
+                "anyOf": [
+                  { "required": ["target"] },
+                  { "required": ["selector"] }
+                ]
+              },
+              {
+                "anyOf": [
+                  { "required": ["value"] },
+                  { "required": ["label"] },
+                  { "required": ["values"] }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "wait" } }, "required": ["type"] },
+          "then": {
+            "anyOf": [
+              { "required": ["ms"] },
+              { "required": ["url"] },
+              { "required": ["target"] },
+              { "required": ["selector"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "press" } }, "required": ["type"] },
+          "then": { "required": ["key"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "assertText" } }, "required": ["type"] },
+          "then": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["expected"] },
+              { "required": ["contains"] },
+              { "required": ["equals"] },
+              { "required": ["notContains"] }
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "assertSelector" } }, "required": ["type"] },
+          "then": {
+            "anyOf": [
+              { "required": ["target"] },
+              { "required": ["selector"] }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "apiAssertion": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "type": "string", "pattern": "^/api/" },
+        "query": { "type": "object" },
+        "expectStatus": {
+          "oneOf": [
+            { "type": "integer" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer" }
+            }
+          ]
+        },
+        "expectJson": {},
+        "expectContains": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "dbAssertion": {
+      "type": "object",
+      "description": "只读数据库断言；schema 仅约束基本结构与 SELECT 前缀，完整只读语义由 review_tc_env.validate_readonly_sql 校验。",
+      "required": ["sql"],
+      "properties": {
+        "sql": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^\\s*[Ss][Ee][Ll][Ee][Cc][Tt]\\b",
+          "description": "结构上要求以 SELECT 开头；单条 SELECT、禁止注释、写操作、DDL、UNION、锁读、系统库查询与自动补 LIMIT 20 等语义由 review_tc_env.validate_readonly_sql 校验。"
+        },
+        "expectRowCount": { "type": "integer", "minimum": 0 },
+        "expectRows": { "type": "integer", "minimum": 0 },
+        "expectMinRows": { "type": "integer", "minimum": 0 },
+        "expectMaxRows": { "type": "integer", "minimum": 0 },
+        "expectFirst": { "type": "object" },
+        "expectContains": { "type": "object" },
+        "expectEmpty": { "type": "boolean" }
+      },
+      "anyOf": [
+        { "required": ["expectRowCount"] },
+        { "required": ["expectRows"] },
+        { "required": ["expectMinRows"] },
+        { "required": ["expectMaxRows"] },
+        { "required": ["expectFirst"] },
+        { "required": ["expectContains"] },
+        { "required": ["expectEmpty"] }
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Cumora v5 change-set.json",
+  "title": "Cumora v6 change-set.json",
   "type": "object",
   "required": [
     "schema_version",

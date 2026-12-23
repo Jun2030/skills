@@ -1,12 +1,14 @@
 # {{requirement_key}} AI审查报告
 
 > Cumora · 需求评审{{#if report_tag}} · {{report_tag}}{{/if}}
+> 本文件记录 v6 固定 Markdown 结构与字段；实际 Markdown 由 `review_report.py` 从同一份 `report-data.json` 确定性生成。
 
 | 项目 | 内容 |
 | --- | --- |
 | 端 / 模块 | {{scope_summary}} |
 | 评审时间 | {{review_time}} |
 | 覆盖范围 | {{document_count}} 份文档 · {{changed_repo_count}} 仓库 · {{commit_count}} 提交 · {{file_count}} 文件 |
+| 执行组合 | {{execution_combo}} |
 
 ## 01 审查概览
 
@@ -17,8 +19,8 @@
 | 需求数量 | **{{requirement_count}} 个** | {{requirement_ids_note}} |
 | 评审问题 | **{{issue_count}} 项** | 文档质量 {{doc_issue_count}} 项 · 代码质量 {{code_issue_count}} 项 |
 | 需人工决策 | **{{needs_decision_count}} 项** | 需确认业务口径、归属或数据策略 |
-| 评审文档 | **{{document_count}} 份** | {{stage_count}} 个阶段 · {{stage_document_count}} 份阶段文档 + {{source_document_count}} 份源需求 |
-| 代码范围 | **{{changed_repo_count}}/{{total_repo_count}} 仓有变更** | {{commit_count}} 个提交 · {{file_count}} 个文件 |
+| UT覆盖率 | **{{ut_summary}}** | {{ut_note}} |
+| TC通过率 | **{{tc_summary}}** | {{tc_note}} |
 
 ### 严重度分布
 
@@ -92,7 +94,66 @@
 
 {{/each}}
 
-## 03 评审范围
+## 03 UT 覆盖率
+
+### 核心指标 · 需求变更
+
+| 指标 | 当前 | 较基线 | 较上次 | 覆盖明细 |
+| --- | ---: | ---: | ---: | --- |
+| 行覆盖率 | {{line_rate}} | {{baseline_line_delta}} | {{previous_line_delta}} | {{line_covered}} / {{line_total}} 行被覆盖 |
+| 分支覆盖率 | {{branch_rate}} | {{baseline_branch_delta}} | {{previous_branch_delta}} | {{branch_covered}} / {{branch_total}} 分支被覆盖 |
+
+> 较基线是指这批需求对比首次跑完的覆盖率。
+> 较上次是指这批需求对比上次跑完的覆盖率。
+> 无历史数据或统计范围不一致时，对应对比项留空，不生成占位百分比。
+
+### 执行范围与结果
+
+- **模块数**：{{ut_module_count}} 个
+- **单测数**：{{ut_tests_total}} 项
+- **失败数**：{{ut_tests_failed}} 项
+- **总耗时**：{{ut_duration}}
+
+| 模块 / 仓库 | 执行记录 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+{{#each ut_modules}}
+| {{name}} / {{sublabel}} | {{record}} · {{evidence_path}} | {{line_rate}} | {{branch_rate}} | {{tests_total}} | {{tests_passed}} / {{tests_failed}} | {{duration}} | 已完成 |
+{{/each}}
+
+{{#if ut_failure_summary}}
+单测失败 {{ut_tests_failed}} 项：{{ut_failure_summary}}。
+{{/if}}
+
+> 当 `execution.ut.status` 为 `SKIPPED_BY_USER`、`PARTIAL`、`FAILED` 或 `BLOCKED` 时，本节只展示状态、请求来源、原因、进度与已保留证据摘要（如有），不生成指标、空图或 `0%`。
+
+## 04 TC 真实执行
+
+### 执行范围与结果
+
+阶段四文档全部用例由 `ego-browser` 真实执行；测试对象仅经业务 API 创建并保留。
+
+| 项目 | 结果 |
+| --- | --- |
+| 阶段四文档 | {{stage4_docs}} 份 · {{planned_cases}} 条用例 |
+| 用例总数 | {{total_cases}} 条（无优先级筛选） |
+| TC 通过率 | **{{tc_pass_rate}}** · {{tc_passed}} 通过 / {{tc_failed}} 失败{{tc_extra_statuses}} |
+| API 造数 | {{api_capabilities}} 个 API · 创建 {{created_objects}} 个对象 · 保留 {{retained_objects}} · 移除 {{removed_objects}} · 直接写库 0 次 |
+| 执行证据 | {{screenshots}} 张截图 · {{browser_logs}} 份浏览器日志 · {{read_only_assertions}} 次只读断言 |
+| TaskSpace 会话 | `{{session}}` |
+| 测试数据前缀 | `{{object_prefix}}` |
+| 证据目录 | `{{evidence_path}}` |
+
+### 用例执行明细
+
+| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+{{#each tc_cases}}
+| {{id}} | {{requirements_joined}} | {{priority}} | {{title}}；{{result_note}} | {{owner_label}} | {{data}} | {{status_label}} | {{evidence}} · {{duration}} |
+{{/each}}
+
+> 当 `execution.tc.status` 为 `SKIPPED_BY_USER`、`PARTIAL`、`FAILED` 或 `BLOCKED` 时，本节只展示状态、请求来源、原因、进度与已保留证据摘要（如有），不生成通过率、空图或伪造明细。阶段四规范不合格时保留 `DOC_SCHEMA_INVALID` 与具体错误，且只阻断 TC。
+
+## 05 评审范围
 
 文档评审覆盖源需求与阶段一至四，代码评审按四个视角汇总。
 
@@ -169,6 +230,6 @@
 
 ---
 
-Cumora 需求审查 · v5 固定报告模板
+Cumora 需求审查 · v6 固定报告模板
 
 本报告仅呈现审查数据，最终处置由人工判断。

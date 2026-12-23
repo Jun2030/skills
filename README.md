@@ -5,7 +5,7 @@
 | Skill | 用途 | 类型 |
 |---|---|---|
 | [`cumora-sandbox-verifier`](skills/cumora-sandbox-verifier/) | 发现本地 agent CLI，诊断、修复并验收 Windows Cumora 沙盒与主机能力 | Platform-Specific Skill |
-| [`cumora-requirement-review`](skills/cumora-requirement-review/) | 按 v4 规范组织 Nova/Atlas/Bram/Iris 审查 5 仓需求代码、文档、测试用例与覆盖率，生成面向人的报告并提交到 sekeuitest/test（默认不启用 OCR） | Platform-Specific Skill |
+| [`cumora-requirement-review`](skills/cumora-requirement-review/) | 按 v6 规范组织 Nova/Atlas/Bram/Iris 审查需求文档与业务代码，默认采集 UT 行/分支覆盖率并执行阶段四全部 TC 用例，以固定模板生成报告并提交到 sekeuitest/test | Platform-Specific Skill |
 | [`simple-html-report`](skills/simple-html-report/) | 生成 story-estimator 同款主题风格的 PC 静态 HTML 汇报 | Portable Skill |
 | [`simple-html-report-v2`](skills/simple-html-report-v2/) | 生成南昌城市科技主题的项目、业务、方案与管理汇报 HTML/PPT | Portable Skill |
 | [`simple-htmlppt-l`](skills/simple-htmlppt-l/) | 从题目/文章/大纲生成纯静态 HTML 演示文稿，具备三级容量拦截、14 套风格与 36 版式，仅需 Python 与浏览器 | Portable Skill |
@@ -58,9 +58,9 @@ $cumora-sandbox-verifier
 
 ## `cumora-requirement-review`
 
-按 v4 需求审查规范执行：Nova 先对 5 仓做远端核验并创建 detached 快照，生成唯一 change-set，索引阶段文档与 TC 用例，冻结 AC 基线，再分派 Atlas/Bram/Iris 审查代码、链路、模块兼容与产品体验；覆盖 UT 与逐组件核验部署版本的 TC。默认不启用 OCR，Atlas 直接基于 change-set 与代码上下文审查。
+按 v6 需求审查规范执行：Nova 先核验远端并创建 detached 只读快照，固定 change-set、源需求与阶段一至阶段四文档范围，再分派 Atlas/Bram/Iris 完成文档质量与代码质量审查。`/review` 默认同时运行 UT 覆盖率采集与阶段四全部 TC 用例的真实执行；`--no-ut`、`--no-tc` 可独立关闭对应增量，报告固定显示“用户选择未执行”，不生成 `0%` 或空图。
 
-所有门禁由脚本校验：关键 AC 需具名真人确认、P0/P1 需独立复核、TC 部署版本需与快照匹配、`review-coverage.json` 需有检查回执，最后按 R1–R4 生成结论先行的 Markdown/HTML 报告并提交到 `sekeuitest/test`，Cumora 文档区每个需求组只维护一份主 MD。
+UT 对受影响模块运行完整单测，输出需求变更主口径的行/分支覆盖率、整模块行/分支覆盖率、单测结果与证据；TC 以阶段四文档为唯一来源，将全部用例编译为声明式计划后在隔离的 `ego-browser` TaskSpace 中执行。测试对象只能通过业务 API 创建并可保留，直接写库必须为 0；测试库配置只用于环境识别与只读断言。Nova 收口后由固定脚本校验并渲染五章节 HTML/Markdown，HTML 与数据发布到 `sekeuitest/test`，Cumora 文档区每个需求组只维护一份主 MD。
 
 安装（需对 Nova、Atlas、Bram、Iris 的 Agent home 分别执行；以 Nova 为例）：
 
@@ -72,9 +72,11 @@ $cumora-sandbox-verifier
 
 ```text
 /review 4187
+/review 4187 --no-ut
+/review 4187 --no-tc
 ```
 
-Skill 不会监听群消息；自动触发需要额外配置 Cumora 唤醒或本地 dispatcher。首次使用先跑 `doctor`，按实际环境补齐 `tc.deployments`、测试数据版本与 `review.config.json`。
+Skill 不会监听群消息；自动触发需要额外配置 Cumora 唤醒或本地 dispatcher。首次使用先跑 `doctor`，按实际环境配置 `review.config.json`，并确认 `%USERPROFILE%\.config\recircle\test-db.json` 为只读测试库配置；凭据不得写入仓库、报告或日志。
 
 ## `simple-html-report`
 

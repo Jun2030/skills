@@ -1,7 +1,7 @@
 interface:
   display_name: "Cumora Requirement Review"
-  short_description: "按 v5 规范执行需求文档质量与代码质量审查，固定模板生成 HTML/Markdown 报告并归档到 sekeuitest/test"
-  default_prompt: "使用 $cumora-requirement-review 按 v5 规范对需求 4187 执行完整审查：核验快照、定位阶段一至四及源需求、分派四个角色、校验并渲染固定报告，先做 publish dry-run。"
+  short_description: "按 v6 规范执行需求审查、UT 行/分支覆盖率采集与阶段四 TC 真实执行，并用固定模板生成报告"
+  default_prompt: "使用 $cumora-requirement-review 按 v6 规范对需求 4187 执行完整审查：核验快照、分派四角色审查，默认运行 UT 覆盖率与阶段四全部 TC 用例，校验并渲染固定报告，先做 publish dry-run。"
 
 policy:
   allow_implicit_invocation: true

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared primitives for the Cumora requirement-review skill (spec v5)."""
+"""Shared primitives for the Cumora requirement-review skill (spec v6)."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_DIR = SKILL_ROOT / "references" / "schemas"
 TEMPLATE_DIR = SKILL_ROOT / "references" / "templates"
 DEFAULT_CONFIG = SKILL_ROOT / "config" / "review.config.example.json"
-SPEC_VERSION = "5.0"
-SCHEMA_VERSION = "5.0"
+SPEC_VERSION = "6.0"
+SCHEMA_VERSION = "6.0"
 
 STAGES = [
     "阶段一-需求澄清",
@@ -143,6 +143,52 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def windows_batch_command_line(
+    executable: str,
+    args: Sequence[Any],
+    *,
+    comspec: str | None = None,
+) -> str:
+    inner = subprocess.list2cmdline([executable, *[str(item) for item in args]])
+    shell = comspec or os.environ.get("COMSPEC", "cmd.exe")
+    prefix = subprocess.list2cmdline([shell, "/d", "/s", "/c"])
+    return f'{prefix} "{inner}"'
+
+
+def command_for_subprocess(args: Sequence[Any]) -> list[str] | str:
+    command = [str(item) for item in args]
+    if not command:
+        raise ReviewError("command args must not be empty")
+    resolved_executable = command[0]
+    if not Path(resolved_executable).is_absolute() and not re.search(
+        r"[\\/]", resolved_executable
+    ):
+        resolved = shutil.which(resolved_executable)
+        if resolved:
+            command[0] = resolved
+            resolved_executable = resolved
+    if os.name == "nt" and resolved_executable.lower().endswith((".cmd", ".bat")):
+        return windows_batch_command_line(resolved_executable, command[1:])
+    if os.name == "nt" and resolved_executable.lower().endswith(".ps1"):
+        shell = (
+            shutil.which("pwsh")
+            or shutil.which("powershell")
+            or "powershell.exe"
+        )
+        return [
+            shell,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            resolved_executable,
+            *command[1:],
+        ]
+    return command
+
+
 def run(
     args: Sequence[Any],
     cwd: Path | None = None,
@@ -150,16 +196,7 @@ def run(
     check: bool = False,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    command = [str(item) for item in args]
-    resolved_executable = command[0]
-    if not Path(resolved_executable).is_absolute() and not re.search(r"[\\/]", resolved_executable):
-        resolved = shutil.which(resolved_executable)
-        if resolved:
-            command[0] = resolved
-            resolved_executable = resolved
-    if os.name == "nt" and resolved_executable.lower().endswith((".cmd", ".bat")):
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
-        command = [comspec, "/d", "/s", "/c", resolved_executable, *command[1:]]
+    command = command_for_subprocess(args)
     try:
         result = subprocess.run(
             command,
@@ -173,12 +210,15 @@ def run(
             env=env,
         )
     except FileNotFoundError as exc:
-        raise ReviewError(f"command not found: {command[0]}") from exc
+        display = command if isinstance(command, str) else command[0]
+        raise ReviewError(f"command not found: {display}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ReviewError(f"command timed out after {timeout}s: {' '.join(command)}") from exc
+        display = command if isinstance(command, str) else " ".join(command)
+        raise ReviewError(f"command timed out after {timeout}s: {display}") from exc
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
-        raise ReviewError(f"command failed ({result.returncode}): {' '.join(command)}\n{detail}")
+        display = command if isinstance(command, str) else " ".join(command)
+        raise ReviewError(f"command failed ({result.returncode}): {display}\n{detail}")
     return result
 
 
@@ -231,6 +271,53 @@ def resolve_path(value: str, base: Path) -> Path:
     if not path.is_absolute():
         path = base / path
     return path.resolve()
+
+
+def _is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def resolve_snapshot_relative_path(
+    snapshot: Path,
+    relative_path: Any,
+    *,
+    label: str = "path",
+) -> Path:
+    """Resolve a strict relative path that stays inside a snapshot tree."""
+
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise ValueError(f"{label} must be a non-empty relative path")
+    raw = relative_path.strip()
+    if "\x00" in raw or "\\" in raw or "//" in raw:
+        raise ValueError(f"{label} contains unsafe characters")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError(f"{label} must be relative to snapshot root")
+    parts = raw.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"{label} contains invalid path segments")
+    root = Path(snapshot).resolve()
+    candidate = root.joinpath(*parts)
+    current = root
+    for part in parts:
+        current = current / part
+        if _is_link_like(current):
+            raise ValueError(f"{label} traverses a link")
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"{label} escapes snapshot root")
+    return resolved
 
 
 def _load_yaml_or_json(path: Path) -> Any:
@@ -438,7 +525,8 @@ def ls_remote_sha(repo: Path, branch: str) -> str:
 
 
 def verify_remote_test_ref(repo: Path, branch: str = "test") -> dict[str, Any]:
-    if not (repo / ".git").is_dir():
+    inside_ok, inside_detail = git_ok(repo, "rev-parse", "--is-inside-work-tree")
+    if not inside_ok or inside_detail.strip().lower() != "true":
         raise ReviewError(f"not a git repo: {repo}")
     remote = git(repo, "remote", "get-url", "origin", check=False)
     if not remote:

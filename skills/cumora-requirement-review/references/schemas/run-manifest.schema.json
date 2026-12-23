@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Cumora v5 run-manifest.json",
+  "title": "Cumora v6 run-manifest.json",
   "type": "object",
   "required": ["run_id", "spec_version", "scope", "repos", "paths"],
   "properties": {
     "run_id": { "type": "string" },
     "schema_version": { "type": "string" },
-    "spec_version": { "const": "5.0" },
+    "spec_version": { "const": "6.0" },
     "status": { "type": "string" },
     "timezone": { "type": "string" },
     "scope": {
@@ -50,6 +50,76 @@
     },
     "documents": { "type": "array" },
     "source_documents": { "type": "array" },
+    "execution": {
+      "type": "object",
+      "required": ["ut", "tc"],
+      "properties": {
+        "ut": {
+          "type": "object",
+          "required": ["requested", "requestSource"],
+          "properties": {
+            "requested": { "type": "boolean" },
+            "requestSource": { "type": "string" },
+            "status": {
+              "enum": [
+                "PENDING",
+                "COMPLETED",
+                "PARTIAL",
+                "FAILED",
+                "BLOCKED",
+                "SKIPPED_BY_USER"
+              ]
+            },
+            "message": { "type": "string" },
+            "progress": { "type": "object" },
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["summary"],
+              "properties": {
+                "summary": { "type": "string", "minLength": 1, "maxLength": 800 },
+                "evidencePath": {
+                  "type": "string",
+                  "pattern": "^\\.data/evidence/ut/.+"
+                }
+              }
+            }
+          }
+        },
+        "tc": {
+          "type": "object",
+          "required": ["requested", "requestSource"],
+          "properties": {
+            "requested": { "type": "boolean" },
+            "requestSource": { "type": "string" },
+            "status": {
+              "enum": [
+                "PENDING",
+                "COMPLETED",
+                "PARTIAL",
+                "FAILED",
+                "BLOCKED",
+                "SKIPPED_BY_USER"
+              ]
+            },
+            "message": { "type": "string" },
+            "progress": { "type": "object" },
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["summary"],
+              "properties": {
+                "summary": { "type": "string", "minLength": 1, "maxLength": 800 },
+                "evidencePath": {
+                  "type": "string",
+                  "pattern": "^\\.data/evidence/tc/.+"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "paths": { "type": "object" },
     "render": { "type": "object" },
     "publish": { "type": "object" }

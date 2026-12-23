@@ -1,0 +1,885 @@
+const REPORT_V6 = {
+  requirementKey: DATA.meta.requirementKey,
+  execution: DATA.execution,
+  utData: DATA.utData,
+  tcData: DATA.tcData
+};
+const V6_COMPARE_TIPS = {
+  baseline: '较基线是指这批需求对比首次跑完的覆盖率。',
+  previous: '较上次是指这批需求对比上次跑完的覆盖率。'
+};
+const V6_COVERAGE_SCOPE_TIP = '仅统计本次需求新增或修改的可执行代码行与分支。';
+const V6_STATE_META = {
+  COMPLETED: {label: '已完成', tone: 'done', summaryTone: 'done'},
+  SKIPPED_BY_USER: {label: '用户选择未执行', tone: 'skipped', summaryTone: 'skipped'},
+  PARTIAL: {label: '部分完成', tone: 'partial', summaryTone: 'partial'},
+  FAILED: {label: '执行失败', tone: 'failed', summaryTone: 'failed'},
+  BLOCKED: {label: '执行阻断', tone: 'blocked', summaryTone: 'blocked'}
+};
+const V6_TC_STATUS = {
+  passed: {label: '通过', tone: 'pass', key: 'passed'},
+  failed: {label: '失败', tone: 'fail', key: 'failed'},
+  blocked: {label: '阻塞', tone: 'blocked', key: 'blocked'},
+  not_run: {label: '未执行', tone: 'unexecuted', key: 'notRun'},
+  other: {label: '待确认', tone: 'other', key: 'other'}
+};
+const tcExplorerStateV6 = {
+  status: 'all',
+  query: '',
+  requirement: 'ALL',
+  priority: 'ALL'
+};
+
+function scenarioV6(){
+  return REPORT_V6.execution || {
+    ut: {requested: false, requestSource: 'unknown', status: 'SKIPPED_BY_USER'},
+    tc: {requested: false, requestSource: 'unknown', status: 'SKIPPED_BY_USER'}
+  };
+}
+function resolvedComparisonV6(){
+  const history = REPORT_V6.utData?.comparison || null;
+  if (!history) return {baseline: null, previous: null};
+  const currentScope = REPORT_V6.utData?.scopeKey;
+  const matchScope = item => item && (!item.scopeKey || item.scopeKey === currentScope) ? item : null;
+  return {
+    baseline: matchScope(history.baseline),
+    previous: matchScope(history.previous)
+  };
+}
+function hasRateV6(value){
+  return typeof value === 'number' && Number.isFinite(value);
+}
+function rateFromCountsV6(covered, total){
+  const numerator = Number(covered);
+  const denominator = Number(total);
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) return null;
+  return Number((numerator / denominator * 100).toFixed(1));
+}
+function deltaValueV6(current, base){
+  if (!hasRateV6(current) || !hasRateV6(base)) return null;
+  return Number((Number(current) - Number(base)).toFixed(1));
+}
+function deltaTextV6(current, base){
+  const value = deltaValueV6(current, base);
+  if (value === null) return '';
+  return `${value > 0 ? '+' : ''}${value.toFixed(1)}%`;
+}
+function deltaClassV6(current, base){
+  const value = deltaValueV6(current, base);
+  if (value === null) return 'flat';
+  return value > 0 ? '' : value < 0 ? 'down' : 'flat';
+}
+function comparisonTipV6(kind){
+  const base = V6_COMPARE_TIPS[kind];
+  const ref = resolvedComparisonV6()[kind];
+  const parts = [ref?.run, ref?.finishedAt].filter(Boolean);
+  if (!parts.length) return base;
+  return `${base}\n${kind === 'baseline' ? '首次记录' : '上次记录'}：${parts.join(' · ')}`;
+}
+function deltaBadgeV6(current, base, kind){
+  if (!hasRateV6(current) || !hasRateV6(base)) return '';
+  const label = kind === 'baseline' ? '较基线' : '较上次';
+  return `<span class="v6-delta-badge ${deltaClassV6(current, base)}">${label} ${deltaTextV6(current, base)}${helpIcon(comparisonTipV6(kind))}</span>`;
+}
+function deltaInlineV6(current, base, kind){
+  if (!hasRateV6(current) || !hasRateV6(base)) return '';
+  const label = kind === 'baseline' ? '较基线' : '较上次';
+  return `<span class="v6-delta-inline ${deltaClassV6(current, base)}">${label} ${deltaTextV6(current, base)}</span>`;
+}
+function comparisonHistoryMetaV6(metricKey){
+  const state = resolvedComparisonV6();
+  const items = [];
+  if (hasRateV6(state.baseline?.main?.[metricKey])) items.push(`首次跑完 ${Number(state.baseline.main[metricKey]).toFixed(1)}%`);
+  if (hasRateV6(state.previous?.main?.[metricKey])) items.push(`上次跑完 ${Number(state.previous.main[metricKey]).toFixed(1)}%`);
+  return items.length ? `<div class="v6-core-metric-history"><span>${items.join(' · ')}</span></div>` : '';
+}
+function stateMetaV6(extension){
+  const status = extension?.status || (extension?.requested ? 'FAILED' : 'SKIPPED_BY_USER');
+  if (
+    status === 'SKIPPED_BY_USER'
+    && extension?.requestSource === 'config:enabledByDefault=false'
+  ) {
+    return {label: '配置默认未执行', tone: 'skipped', summaryTone: 'skipped'};
+  }
+  return V6_STATE_META[status] || {label: '状态待确认', tone: 'failed', summaryTone: 'failed'};
+}
+function extensionIsCompletedV6(extension){
+  return Boolean(extension?.requested && extension.status === 'COMPLETED');
+}
+function extensionIsSkippedV6(extension){
+  return !extension?.requested || extension?.status === 'SKIPPED_BY_USER';
+}
+function statusPillV6(statusOrTone, label){
+  const toneMap = {done: 'done', skipped: 'skipped', partial: 'partial', failed: 'failed', blocked: 'blocked'};
+  const tone = toneMap[statusOrTone] || statusOrTone || 'skipped';
+  return `<span class="v6-pill ${tone}">${esc(label)}</span>`;
+}
+function caseMetaV6(status){
+  return V6_TC_STATUS[status] || V6_TC_STATUS.other;
+}
+function tcSummaryV6(tc){
+  const summary = {
+    total: Array.isArray(tc?.cases) ? tc.cases.length : 0,
+    passed: 0,
+    failed: 0,
+    blocked: 0,
+    notRun: 0,
+    other: 0,
+    byPriority: {}
+  };
+  ['P0', 'P1', 'P2', 'P3'].forEach(key => {
+    summary.byPriority[key] = {total: 0, passed: 0, failed: 0, blocked: 0, notRun: 0, other: 0};
+  });
+  const cases = Array.isArray(tc?.cases) ? tc.cases : [];
+  cases.forEach(item => {
+    const meta = caseMetaV6(item.status);
+    summary[meta.key] += 1;
+    const priority = summary.byPriority[item.priority];
+    if (!priority) return;
+    priority.total += 1;
+    priority[meta.key] += 1;
+  });
+  summary.rate = summary.total > 0 ? Number((summary.passed / summary.total * 100).toFixed(1)) : null;
+  return summary;
+}
+function utAggregateViewV6(){
+  const data = REPORT_V6.utData || {};
+  const aggregate = data.aggregate || {};
+  const modules = Array.isArray(data.modules) ? data.modules : [];
+  const hasModules = modules.length > 0;
+  const testsTotal = hasModules ? modules.reduce((sum, module) => sum + Number(module?.tests?.total || 0), 0) : Number(aggregate.testsTotal || 0);
+  const testsFailed = hasModules ? modules.reduce((sum, module) => sum + Number(module?.tests?.failed || 0), 0) : Number(aggregate.testsFailed || 0);
+  return {
+    ...aggregate,
+    lineRate: rateFromCountsV6(aggregate.lineCovered, aggregate.lineTotal),
+    branchRate: rateFromCountsV6(aggregate.branchCovered, aggregate.branchTotal),
+    testsTotal,
+    testsFailed,
+    testsPassed: Math.max(0, testsTotal - testsFailed)
+  };
+}
+function executionComboV6(scenario){
+  const parts = ['审查'];
+  if (scenario.ut.requested) parts.push('UT');
+  if (scenario.tc.requested) parts.push('TC');
+  return parts.join(' / ');
+}
+function enhanceHeaderV6(scenario){
+  const generatedTag = `V6 · ${executionComboV6(scenario)}`;
+  DATA.meta.reportTag = DATA.meta.reportTag || generatedTag;
+  renderHeader();
+  const ledger = document.getElementById('metaLedger');
+  ledger.classList.add('v6-meta-cols');
+  const scopeItem = ledger.querySelector('.scope-meta-item') || ledger.querySelector('.meta-item');
+  if (scopeItem) scopeItem.classList.add('scope-meta-item');
+  const item = document.createElement('div');
+  item.className = 'meta-item execution-combo';
+  item.innerHTML = `<span>执行组合</span><b>${esc(executionComboV6(scenario))}</b>`;
+  ledger.appendChild(item);
+}
+function enhanceSummaryV6(scenario){
+  const cells = document.querySelectorAll('#summaryBand .summary-cell');
+  if (cells.length < 5) return;
+  const utCell = cells[3];
+  const tcCell = cells[4];
+  const renderCell = (cell, label, extension, kind) => {
+    const meta = stateMetaV6(extension);
+    const tone = meta.summaryTone;
+    const completed = extensionIsCompletedV6(extension);
+    const skipped = extensionIsSkippedV6(extension);
+    cell.className = `summary-cell execution-cell ${completed ? '' : tone === 'failed' ? 'execution-failed' : 'execution-skipped'}`;
+    if (completed && kind === 'ut' && REPORT_V6.utData) {
+      const aggregate = utAggregateViewV6();
+      const modules = REPORT_V6.utData.modules || [];
+      if (hasRateV6(aggregate.lineRate)) {
+        const branchText = hasRateV6(aggregate.branchRate) ? `分支 ${aggregate.branchRate.toFixed(1)}% · ` : '分支无可统计代码 · ';
+        cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
+          <div class="summary-value">${aggregate.lineRate.toFixed(1)}<small>% · 行</small></div>
+          <span class="summary-note">${branchText}${modules.length} 个模块执行完成</span>`;
+      } else {
+        cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
+          <div class="summary-value v6-skipped-value">—<small>无可统计代码</small></div>
+          <span class="summary-note">本次需求变更中未识别到可统计代码行</span>`;
+      }
+      return;
+    }
+    if (completed && kind === 'tc' && REPORT_V6.tcData) {
+      const summary = tcSummaryV6(REPORT_V6.tcData);
+      if (hasRateV6(summary.rate)) {
+        const extra = [
+          summary.blocked ? `${summary.blocked} 阻塞` : '',
+          summary.notRun ? `${summary.notRun} 未执行` : '',
+          summary.other ? `${summary.other} 待确认` : ''
+        ].filter(Boolean);
+        cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
+          <div class="summary-value">${summary.rate.toFixed(1)}<small>% · 通过率</small></div>
+          <span class="summary-note">${summary.total} 条用例 · ${summary.passed} 通过 · ${summary.failed} 失败${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`;
+      } else {
+        cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
+          <div class="summary-value v6-skipped-value">—<small>无可执行用例</small></div>
+          <span class="summary-note">阶段四文档未提供可执行用例</span>`;
+      }
+      return;
+    }
+    const flag = kind === 'ut' ? '--no-ut' : '--no-tc';
+    const scopeText = kind === 'ut' ? '覆盖率数据与图表' : '执行数据与图表';
+    const configSkipped = extension?.requestSource === 'config:enabledByDefault=false';
+    const commandSkipped = extension?.requestSource?.startsWith('command:');
+    const commandFlag = commandSkipped
+      ? extension.requestSource.slice('command:'.length)
+      : flag;
+    const configKey = `${kind === 'ut' ? 'execution.ut' : 'execution.tc'}.enabledByDefault=false`;
+    const note = skipped
+      ? (configSkipped
+        ? `配置默认未执行（${configKey}），不生成${scopeText}`
+        : commandSkipped
+        ? `已通过 ${commandFlag} 跳过，不生成${scopeText}`
+        : `本次未请求执行，不生成${scopeText}`)
+      : (extension?.message || (extension?.status === 'PARTIAL' && extension?.progress ? `已完成 ${extension.progress.completed}/${extension.progress.total}，未形成完整指标` : '本次已请求执行，但执行未正常完成'));
+    const valueText = skipped ? '未生成' : '未形成指标';
+    cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
+      <div class="summary-value v6-skipped-value">—<small>${esc(valueText)}</small></div>
+      <span class="summary-note">${esc(note)}</span>`;
+  };
+  renderCell(utCell, 'UT覆盖率', scenario.ut, 'ut');
+  renderCell(tcCell, 'TC通过率', scenario.tc, 'tc');
+}
+function renderExecutionChartsV6(scenario){
+  const host = document.getElementById('executionCharts');
+  const utPanel = document.getElementById('utChartPanel');
+  const tcPanel = document.getElementById('tcChartPanel');
+  const tcSummary = tcSummaryV6(REPORT_V6.tcData);
+  const showUt = extensionIsCompletedV6(scenario.ut) && Boolean(REPORT_V6.utData);
+  const showTc = extensionIsCompletedV6(scenario.tc) && Boolean(REPORT_V6.tcData) && tcSummary.total > 0;
+  utPanel.hidden = !showUt;
+  tcPanel.hidden = !showTc;
+  const count = Number(showUt) + Number(showTc);
+  host.hidden = count === 0;
+  host.classList.toggle('single', count === 1);
+  if (showUt) renderUTChartV6();
+  if (showTc) renderTCChartV6();
+}
+function renderUTChartV6(){
+  const host = document.getElementById('utChartBody');
+  if (!host) return;
+  const aggregate = utAggregateViewV6();
+  const comparison = resolvedComparisonV6();
+  const metrics = [
+    {
+      key: 'lineRate',
+      label: '行覆盖率',
+      current: aggregate.lineRate,
+      covered: aggregate.lineCovered,
+      total: aggregate.lineTotal,
+      unit: '行',
+      baseline: comparison.baseline?.main?.lineRate,
+      previous: comparison.previous?.main?.lineRate,
+      cls: ''
+    },
+    {
+      key: 'branchRate',
+      label: '分支覆盖率',
+      current: aggregate.branchRate,
+      covered: aggregate.branchCovered,
+      total: aggregate.branchTotal,
+      unit: '分支',
+      baseline: comparison.baseline?.main?.branchRate,
+      previous: comparison.previous?.main?.branchRate,
+      cls: 'branch'
+    }
+  ];
+  host.innerHTML = metrics.map(item => {
+    const current = item.current;
+    const tipLines = [hasRateV6(current) ? `${item.label} ${current.toFixed(1)}%` : `${item.label}：无可统计${item.unit}`];
+    if (hasRateV6(current) && hasRateV6(item.baseline)) tipLines.push(`首次跑完 ${item.baseline.toFixed(1)}% · 较基线 ${deltaTextV6(current, item.baseline)}`);
+    if (hasRateV6(current) && hasRateV6(item.previous)) tipLines.push(`上次跑完 ${item.previous.toFixed(1)}% · 较上次 ${deltaTextV6(current, item.previous)}`);
+    tipLines.push(`${Number(item.covered || 0)} / ${Number(item.total || 0)} ${item.unit}被覆盖`);
+    const tip = tipLines.join('\n');
+    const markers = [
+      hasRateV6(current) && hasRateV6(item.baseline) ? `<span class="v6-cov-marker baseline" style="left:${Math.min(100, Math.max(0, item.baseline))}%"></span>` : '',
+      hasRateV6(current) && hasRateV6(item.previous) ? `<span class="v6-cov-marker previous" style="left:${Math.min(100, Math.max(0, item.previous))}%"></span>` : ''
+    ].join('');
+    return `<div class="v6-cov-row ${item.cls}" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
+      <div class="v6-cov-label"><b>${esc(item.label)}</b><span>核心指标 · 需求变更 ${helpIcon(V6_COVERAGE_SCOPE_TIP)}</span></div>
+      <div class="v6-cov-track-wrap">
+        <div class="v6-cov-track"><i class="v6-cov-fill" style="width:${hasRateV6(current) ? current : 0}%"></i>${markers}</div>
+        <div class="v6-cov-caption">${hasRateV6(current) ? `${item.covered} / ${item.total} ${esc(item.unit)}被覆盖` : `无可统计${esc(item.unit)}`}</div>
+      </div>
+      <div class="v6-cov-value">${hasRateV6(current) ? `${current.toFixed(1)}%` : '—'}</div>
+    </div>`;
+  }).join('');
+  const legend = document.getElementById('utChartLegend');
+  if (legend) {
+    const items = ['<span class="v6-chart-legend-item"><i></i>当前</span>'];
+    if (hasRateV6(comparison.baseline?.main?.lineRate)) items.push('<span class="v6-chart-legend-item baseline"><i></i>首次跑完</span>');
+    if (hasRateV6(comparison.previous?.main?.lineRate)) items.push('<span class="v6-chart-legend-item previous"><i></i>上次跑完</span>');
+    legend.innerHTML = items.join('');
+  }
+  const note = document.getElementById('utChartNote');
+  if (note) note.textContent = `${(REPORT_V6.utData.modules || []).length} 个模块 · 需求变更口径`;
+}
+function renderTCChartV6(){
+  const host = document.getElementById('tcChartBody');
+  if (!host) return;
+  const summary = tcSummaryV6(REPORT_V6.tcData);
+  if (!hasRateV6(summary.rate)) {
+    host.innerHTML = '';
+    return;
+  }
+  const rate = summary.rate;
+  const radius = 48;
+  const circumference = 2 * Math.PI * radius;
+  const colors = {P0: '#963848', P1: '#b85c36', P2: '#9a7626', P3: '#607d78'};
+  const statusOrder = ['passed', 'failed', 'blocked', 'notRun'];
+  let offsetLength = 0;
+  const segments = statusOrder.map(key => {
+    const count = summary[key] || 0;
+    if (!count) return '';
+    const meta = key === 'notRun' ? V6_TC_STATUS.not_run : V6_TC_STATUS[key];
+    const length = circumference * count / summary.total;
+    const priorityText = ['P0', 'P1', 'P2', 'P3'].map(req => `${req} ${summary.byPriority[req][key]}`).join(' · ');
+    const tip = `${meta.label} · ${count} 条\n占全部用例 ${(count / summary.total * 100).toFixed(1)}%\n${priorityText}`;
+    const segment = `<circle class="v6-donut-seg ${meta.tone}" cx="62" cy="62" r="${radius}" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}" stroke-dasharray="${length.toFixed(2)} ${(circumference - length).toFixed(2)}" stroke-dashoffset="${(-offsetLength).toFixed(2)}"></circle>`;
+    offsetLength += length;
+    return segment;
+  }).join('');
+  const visibleStatuses = ['passed', 'failed', 'blocked', 'notRun'].filter((key, index) =>
+    index < 2 || (summary[key] || 0) > 0
+  );
+  host.innerHTML = `
+    <div class="v6-donut-wrap">
+      <svg class="v6-donut" viewBox="0 0 124 124" aria-label="TC 通过率 ${rate.toFixed(1)}%">
+        <circle class="v6-donut-track" cx="62" cy="62" r="${radius}"></circle>
+        ${segments}
+      </svg>
+      <div class="v6-donut-center"><b>${rate.toFixed(1)}%</b><span>TC通过率</span></div>
+    </div>
+    <div class="v6-tc-breakdown">
+      <div class="v6-tc-status-row">
+        ${visibleStatuses.map(key => {
+          const meta = key === 'notRun' ? V6_TC_STATUS.not_run : V6_TC_STATUS[key];
+          const count = summary[key] || 0;
+          const priorityText = ['P0', 'P1', 'P2', 'P3'].map(req => `${req} ${summary.byPriority[req][key]}`).join(' · ');
+          const tip = `${meta.label} · ${count} 条\n占全部用例 ${summary.total ? (count / summary.total * 100).toFixed(1) : '0.0'}%\n${priorityText}`;
+          return `<div class="v6-tc-status ${meta.tone === 'unexecuted' ? 'unexecuted' : meta.tone}" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}"><span>${esc(meta.label)}</span><b>${count}</b></div>`;
+        }).join('')}
+      </div>
+      <div class="v6-priority-grid">
+        ${['P0','P1','P2','P3'].map(key => {
+          const item = summary.byPriority[key];
+          const parts = [`${item.passed} 通过`, `${item.failed} 失败`];
+          if (item.blocked) parts.push(`${item.blocked} 阻塞`);
+          if (item.notRun) parts.push(`${item.notRun} 未执行`);
+          if (item.other) parts.push(`${item.other} 待确认`);
+          const tip = `${key} · ${item.total} 条\n${parts.join(' · ')}`;
+          const problemParts = [
+            item.failed ? `${item.failed} 失败` : '',
+            item.blocked ? `${item.blocked} 阻塞` : '',
+            item.notRun ? `${item.notRun} 未执行` : '',
+            item.other ? `${item.other} 待确认` : ''
+          ].filter(Boolean);
+          return `<div class="v6-priority-item" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
+            <span class="pri-label"><i style="background:${colors[key]}"></i>${key}</span>
+            <b>${item.passed}/${item.total}</b>
+            <small>${problemParts.length ? problemParts.join(' · ') : '全部通过'}</small>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+  const legend = document.getElementById('tcChartLegend');
+  if (legend) {
+    legend.innerHTML = ['passed', 'failed', 'blocked', 'notRun'].filter((key, index) =>
+      index < 2 || (summary[key] || 0) > 0
+    ).map(key => {
+      const meta = key === 'notRun' ? V6_TC_STATUS.not_run : V6_TC_STATUS[key];
+      const cls = key === 'passed' ? '' : ` ${meta.tone}`;
+      return `<span class="v6-chart-legend-item${cls}"><i></i>${esc(meta.label)}</span>`;
+    }).join('');
+  }
+  const note = document.getElementById('tcChartNote');
+  if (note) note.textContent = `${summary.total} 条全部用例 · ${summary.passed} 通过 · ${summary.failed} 失败`;
+}
+function renderExtensionStatePanelV6(kind, extension){
+  const isUt = kind === 'ut';
+  const skipped = extensionIsSkippedV6(extension);
+  const meta = stateMetaV6(extension);
+  const configSkipped = extension?.requestSource === 'config:enabledByDefault=false';
+  const flag = configSkipped
+    ? `${isUt ? 'execution.ut' : 'execution.tc'}.enabledByDefault=false`
+    : extension?.requestSource?.startsWith('command:')
+    ? extension.requestSource.slice('command:'.length)
+    : (isUt ? '--no-ut' : '--no-tc');
+  const rawState = [
+    `requested=${Boolean(extension?.requested)}`,
+    `source=${extension?.requestSource || 'unknown'}`,
+    `status=${extension?.status || 'unknown'}`,
+    skipped ? (configSkipped ? 'reason=config_opt_out' : 'reason=user_opt_out') : ''
+  ].filter(Boolean).join(' · ');
+  const title = skipped
+    ? (isUt ? '未执行 UT 覆盖率' : '未执行 TC 真实执行')
+    : (isUt ? 'UT 覆盖率未完成' : 'TC 真实执行未完成');
+  const progressText = extension?.progress
+    ? `已完成 ${Number(extension.progress.completed || 0)} / ${Number(extension.progress.total || 0)}`
+    : '';
+  const fallbackMessage = extension?.status === 'BLOCKED'
+    ? '执行前置未满足，未进入执行。'
+    : extension?.status === 'PARTIAL'
+      ? (progressText ? `${progressText}，本次执行未完整结束。` : '本次执行仅完成部分步骤，未形成完整指标。')
+      : '本次已请求执行，但执行过程异常结束；不展示未经验证的指标。';
+  const message = skipped
+    ? (configSkipped
+      ? (isUt
+        ? '本次运行配置将 execution.ut.enabledByDefault 设为 false，未请求执行。不生成空图表，也不把覆盖率写成 0%。'
+        : '本次运行配置将 execution.tc.enabledByDefault 设为 false，未请求执行。不启动浏览器链路，也不生成执行数据与图表。')
+      : (isUt
+        ? `本次触发通过 ${flag} 显式关闭 UT 扩展，状态为“用户选择未执行”。不生成空图表，也不把覆盖率写成 0%。`
+        : `本次触发通过 ${flag} 显式关闭 TC 扩展，状态为“用户选择未执行”。不启动浏览器链路，也不生成执行数据与图表。`))
+    : (extension?.message || fallbackMessage);
+  const facts = skipped
+    ? (configSkipped
+      ? [`请求来源：配置 ${flag}`, isUt ? '覆盖率指标：不生成' : '浏览器执行：不启动']
+      : (isUt
+        ? ['关闭参数：' + flag, '覆盖率指标：不生成']
+        : ['关闭参数：' + flag, '浏览器执行：不启动']))
+    : [
+      `触发方式：${extension?.requestSource?.startsWith('command:') ? `命令参数 ${flag}` : '默认执行'}`,
+      '执行结果：未形成完整指标',
+      progressText,
+      extension?.evidence?.summary ? `已保留证据：${extension.evidence.summary}` : '',
+      extension?.evidence?.evidencePath ? `证据目录：${extension.evidence.evidencePath}` : ''
+    ].filter(Boolean);
+  const rules = skipped
+    ? (isUt
+      ? ['不扫描仓库覆盖率工具，不编译或执行单元测试', '不采集行覆盖率、分支覆盖率与执行记录', '四角色审查与已请求的 TC 真实执行继续运行']
+      : ['不执行阶段四“执行准入”校验与计划编译', '不发现 API 能力、不创建测试数据、不启动 ego-browser', '阶段四文档仍在审查范围内；若 UT 已请求，覆盖率继续执行'])
+    : ['保留已产生的执行记录、日志与错误摘要', '不为未完整执行的结果生成覆盖率或通过率结论', '其他已请求扩展与四角色审查继续运行'];
+  return `
+    <div class="v6-skip-panel ${skipped ? '' : 'v6-error-panel'}">
+      <div class="v6-skip-main">
+        <div class="v6-skip-icon">${skipped ? '∅' : '!'}</div>
+        <div>
+          <div class="v6-skip-title-row"><h3>${title}</h3>${statusPillV6(meta.tone, meta.label)}</div>
+          <p>${esc(message)}</p>
+          <div class="v6-skip-facts" title="${esc(rawState)}">
+            ${facts.map(item => `<span class="v6-request-fact">${esc(item)}</span>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="v6-skip-rules">
+        <h4>${skipped ? '本次不执行的步骤' : '本次执行保留与限制'}</h4>
+        <ul>${rules.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+      </div>
+    </div>`;
+}
+function moduleStatusMetaV6(module){
+  const meta = V6_STATE_META[module.status] || {label: '状态待确认', tone: 'failed'};
+  const toneClass = meta.tone === 'done' ? 'pass' : meta.tone === 'failed' ? 'fail' : meta.tone;
+  return {label: meta.label, toneClass};
+}
+function renderUTV6(scenario){
+  const root = document.getElementById('utContent');
+  const data = REPORT_V6.utData;
+  if (!extensionIsCompletedV6(scenario.ut) || !data){
+    root.innerHTML = renderExtensionStatePanelV6('ut', scenario.ut);
+    return;
+  }
+  const agg = utAggregateViewV6();
+  const modules = Array.isArray(data.modules) ? data.modules : [];
+  const comparison = resolvedComparisonV6();
+  const failedModules = modules.filter(module => Number(module?.tests?.failed || 0) > 0);
+  const completedModules = modules.filter(module => module.status === 'COMPLETED').length;
+  const moduleRows = modules.map(module => {
+    const baselineModule = comparison.baseline?.modules?.[module.name];
+    const previousModule = comparison.previous?.modules?.[module.name];
+    const lineRate = rateFromCountsV6(module.actual?.lineCovered, module.actual?.lineTotal);
+    const branchRate = rateFromCountsV6(module.actual?.branchCovered, module.actual?.branchTotal);
+    const lineDeltas = [
+      deltaInlineV6(lineRate, baselineModule?.actualLineRate, 'baseline'),
+      deltaInlineV6(lineRate, previousModule?.actualLineRate, 'previous')
+    ].filter(Boolean);
+    const branchDeltas = [
+      deltaInlineV6(branchRate, baselineModule?.actualBranchRate, 'baseline'),
+      deltaInlineV6(branchRate, previousModule?.actualBranchRate, 'previous')
+    ].filter(Boolean);
+    const testsTotal = Number(module.tests?.total || 0);
+    const testsFailed = Number(module.tests?.failed || 0);
+    const testsPassed = Math.max(0, testsTotal - testsFailed);
+    const moduleStatus = moduleStatusMetaV6(module);
+    return `<tr>
+      <td><b>${esc(module.name)}</b><span class="v6-case-note">${esc(module.sublabel)}</span></td>
+      <td><span class="v6-proof-record">${esc(module.record)}</span><span class="v6-case-note">${esc(module.evidencePath)}</span></td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(lineRate) ? `${lineRate.toFixed(1)}%` : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.lineCovered || 0)}/${Number(module.actual?.lineTotal || 0)}</span>${lineDeltas.length ? `<br>${lineDeltas.join(' · ')}` : ''}</td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(branchRate) ? `${branchRate.toFixed(1)}%` : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.branchCovered || 0)}/${Number(module.actual?.branchTotal || 0)}</span>${branchDeltas.length ? `<br>${branchDeltas.join(' · ')}` : ''}</td>
+      <td>${testsTotal.toLocaleString()}</td>
+      <td>${testsPassed.toLocaleString()} / <b style="${testsFailed ? 'color:var(--p0)' : ''}">${testsFailed}</b></td>
+      <td>${esc(module.tests?.duration || '—')}</td>
+      <td><span class="tc-status ${moduleStatus.toneClass}"><i></i>${esc(moduleStatus.label)}</span></td>
+    </tr>`;
+  }).join('');
+  const coreCard = (params) => {
+    const current = params.rate;
+    const available = hasRateV6(current);
+    return `<article class="v6-core-metric-card ${params.branch ? 'branch' : ''}">
+      <div class="v6-core-metric-top">
+        <div class="v6-core-metric-label">${params.label}<small>核心指标 · 需求变更 ${helpIcon(V6_COVERAGE_SCOPE_TIP)}</small></div>
+        ${statusPillV6(available ? 'done' : 'skipped', available ? '已采集' : '无可统计代码')}
+      </div>
+      <div class="v6-core-metric-value-row">
+        <div class="v6-core-metric-value">${available ? `${current.toFixed(1)}%` : '—'}</div>
+        ${available ? deltaBadgeV6(current, params.baseline, 'baseline') : ''}
+        ${available ? deltaBadgeV6(current, params.previous, 'previous') : ''}
+      </div>
+      ${available ? comparisonHistoryMetaV6(params.metricKey) : ''}
+      <div class="v6-core-metric-track"><i style="width:${available ? current : 0}%"></i></div>
+      <div class="v6-core-metric-fraction">${available ? `${params.covered} / ${params.total} ${params.unit}被覆盖` : `无可统计${params.unit}`}</div>
+    </article>`;
+  };
+  root.innerHTML = `
+    <div class="v6-core-coverage-grid">
+      ${coreCard({
+        label: '行覆盖率',
+        metricKey: 'lineRate',
+        rate: agg.lineRate,
+        baseline: comparison.baseline?.main?.lineRate,
+        previous: comparison.previous?.main?.lineRate,
+        covered: Number(agg.lineCovered || 0),
+        total: Number(agg.lineTotal || 0),
+        unit: '行',
+        branch: false
+      })}
+      ${coreCard({
+        label: '分支覆盖率',
+        metricKey: 'branchRate',
+        rate: agg.branchRate,
+        baseline: comparison.baseline?.main?.branchRate,
+        previous: comparison.previous?.main?.branchRate,
+        covered: Number(agg.branchCovered || 0),
+        total: Number(agg.branchTotal || 0),
+        unit: '分支',
+        branch: true
+      })}
+    </div>
+    <section class="v6-scope-proof">
+      <div class="v6-scope-proof-head">
+        <div><h3>执行范围与结果</h3><p>受影响模块的执行记录、单测结果与整模块覆盖率。</p></div>
+        <span class="v6-pill ${completedModules === modules.length ? 'done' : 'partial'}">${completedModules} / ${modules.length} 个模块执行完成</span>
+      </div>
+      <div class="v6-proof-summary">
+        <div class="v6-proof-stat"><span>模块数</span><b>${modules.length}<small>个</small></b></div>
+        <div class="v6-proof-stat"><span>单测数</span><b>${agg.testsTotal.toLocaleString()}<small>项</small></b></div>
+        <div class="v6-proof-stat"><span>失败数</span><b>${agg.testsFailed}<small>项</small></b></div>
+        <div class="v6-proof-stat"><span>总耗时</span><b>${esc(agg.duration || '—')}</b></div>
+      </div>
+      <table class="data-table v6-execution-table">
+        <thead><tr><th>模块 / 仓库</th><th>执行记录</th><th>整模块 · 行覆盖率</th><th>整模块 · 分支覆盖率</th><th>单测</th><th>通过 / 失败</th><th>耗时</th><th>状态${helpIcon('执行状态表示测试命令是否完成；单测结果看“通过 / 失败”列。')}</th></tr></thead>
+        <tbody>${moduleRows}</tbody>
+      </table>
+      ${failedModules.length ? `<div class="v6-failure-note"><b>单测失败 ${agg.testsFailed} 项</b>：${failedModules.map(module => esc(module.failures)).filter(Boolean).join('；')}。</div>` : ''}
+    </section>`;
+}
+function renderPipelineV6(){
+  const d = REPORT_V6.tcData;
+  const summary = tcSummaryV6(d);
+  const created = Number(d.createdObjects || 0);
+  const retained = Number(d.retainedObjects ?? created);
+  const removed = Math.max(0, created - retained);
+  const extraFailures = [
+    summary.blocked ? `${summary.blocked} 阻塞` : '',
+    summary.notRun ? `${summary.notRun} 未执行` : ''
+  ].filter(Boolean);
+  return `<div class="v6-pipeline">
+    <div class="v6-pipeline-step"><div class="v6-step-no">01 · 规范校验</div><h4>${d.stage4Docs} 份阶段四文档通过</h4><p>9 列 · TC-NNN · 版本日志 · ${summary.total} 条用例</p></div>
+    <div class="v6-pipeline-step"><div class="v6-step-no">02 · 编译执行计划</div><h4>${summary.total} 条全部用例</h4><p>阶段四文档用例全量编译，不再按优先级筛选</p></div>
+    <div class="v6-pipeline-step"><div class="v6-step-no">03 · API 造数</div><h4>${d.apiCapabilities} 个 API · ${created} 个对象</h4><p>测试业务对象仅通过 API 创建 · 保留 ${retained} · 移除 ${removed} · 直接写库 ${d.directWrites} 次</p></div>
+    <div class="v6-pipeline-step"><div class="v6-step-no">04 · ego-browser</div><h4>${summary.total} 条真实执行</h4><p>可见 TaskSpace · ${summary.passed} 通过 / ${summary.failed} 失败${extraFailures.length ? ` / ${extraFailures.join(' / ')}` : ''}</p></div>
+  </div>`;
+}
+function caseStatusLabelV6(status){
+  return caseMetaV6(status).label;
+}
+function canonicalTcStatusV6(status){
+  return V6_TC_STATUS[status] ? status : 'other';
+}
+function tcCaseOwnersV6(item){
+  const ownerMap = DATA.meta.requirementOwners || {};
+  const owners = [...new Set(item.requirements.map(req => ownerMap[req] || '未指定'))];
+  return {
+    label: owners.join(' / '),
+    detail: item.requirements.map(req => `${req} ${ownerMap[req] || '未指定'}`).join(' · ')
+  };
+}
+function tcCaseMatchesV6(item){
+  const state = tcExplorerStateV6;
+  if (state.status !== 'all' && canonicalTcStatusV6(item.status) !== state.status) return false;
+  if (state.priority !== 'ALL' && item.priority !== state.priority) return false;
+  if (state.requirement === 'multi' && item.requirements.length < 2) return false;
+  if (state.requirement !== 'ALL' && state.requirement !== 'multi' && !item.requirements.includes(state.requirement)) return false;
+  const query = state.query.trim().toLowerCase();
+  if (!query) return true;
+  const owner = tcCaseOwnersV6(item);
+  const haystack = [
+    item.id,
+    item.priority,
+    item.title,
+    item.note || '',
+    item.data,
+    item.evidence,
+    item.duration,
+    item.requirements.join(' '),
+    owner.label,
+    owner.detail,
+    caseStatusLabelV6(item.status)
+  ].join(' ').toLowerCase();
+  return haystack.includes(query);
+}
+function renderCaseRowsV6(){
+  const cases = (REPORT_V6.tcData.cases || []).filter(tcCaseMatchesV6);
+  return cases.map(item => {
+    const owner = tcCaseOwnersV6(item);
+    const status = caseMetaV6(item.status);
+    const defaultNote = status.key === 'passed'
+      ? '实际结果与阶段四预期一致'
+      : status.key === 'blocked'
+        ? '执行前置未满足，未形成有效断言'
+        : status.key === 'notRun'
+          ? '本次未进入执行'
+          : status.key === 'other'
+            ? '执行状态待确认'
+            : '实际结果与阶段四预期不一致';
+    const resultNote = item.note || defaultNote;
+    const noteClass = status.tone === 'pass' ? '' : ` ${status.tone === 'other' ? 'blocked' : status.tone}`;
+    return `<tr data-tc-case-id="${esc(item.id)}">
+      <td><span class="issue-id">${esc(item.id)}</span></td>
+      <td>${reqChips(item.requirements)}</td>
+      <td>${sevBadge(item.priority)}</td>
+      <td>
+        <div class="issue-main">
+          <div class="issue-title-cell tc-case-title" title="${esc(item.title)}">${esc(item.title)}</div>
+          <div class="tc-result-note${noteClass}" title="${esc(resultNote)}">${esc(resultNote)}</div>
+        </div>
+      </td>
+      <td><div class="owner-cell tc-owner-cell" title="${esc(owner.detail)}">${esc(owner.label)}</div></td>
+      <td title="${esc(item.data)}">${esc(item.data)}</td>
+      <td><span class="tc-status ${status.tone}"><i></i>${esc(status.label)}</span></td>
+      <td>${esc(item.evidence || '—')}${item.duration ? `<span class="tc-evidence-meta">${esc(item.duration)}</span>` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+function applyTcTableHeightV6(){
+  const wrap = document.querySelector('.tc-table-scroll');
+  if (!wrap) return;
+  const table = wrap.querySelector('table');
+  const head = table?.tHead?.getBoundingClientRect().height || 0;
+  const rows = [...(table?.tBodies?.[0]?.rows || [])];
+  if (rows.length <= 10){
+    wrap.style.maxHeight = 'none';
+    return;
+  }
+  const visibleBodyHeight = rows.slice(0, 10).reduce((sum, row) => sum + row.getBoundingClientRect().height, 0);
+  wrap.style.maxHeight = `${Math.ceil(head + visibleBodyHeight)}px`;
+}
+function renderTcExplorerResultV6(){
+  const explorer = document.getElementById('tcExplorer');
+  if (!explorer) return;
+  const allCases = REPORT_V6.tcData.cases || [];
+  const cases = allCases.filter(tcCaseMatchesV6);
+  const searchEl = explorer.querySelector('[data-tc-role="search"]');
+  const requirementEl = explorer.querySelector('[data-tc-role="requirement"]');
+  const countEl = explorer.querySelector('[data-tc-role="count"]');
+  const bodyEl = explorer.querySelector('[data-tc-role="body"]');
+  if (searchEl && searchEl.value !== tcExplorerStateV6.query) searchEl.value = tcExplorerStateV6.query;
+  if (requirementEl) requirementEl.value = tcExplorerStateV6.requirement;
+  countEl.textContent = `显示 ${cases.length} / ${allCases.length} 条`;
+  explorer.querySelectorAll('[data-case-status]').forEach(btn => {
+    const active = btn.dataset.caseStatus === tcExplorerStateV6.status;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  explorer.querySelectorAll('[data-case-priority]').forEach(btn => {
+    const active = btn.dataset.casePriority === tcExplorerStateV6.priority;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  if (!cases.length){
+    bodyEl.innerHTML = `<div class="empty-state"><strong>没有符合当前筛选条件的用例</strong><span>请调整关键词、执行状态、需求或优先级条件。</span></div>`;
+    return;
+  }
+  bodyEl.innerHTML = `
+    <div class="table-scroll tc-table-scroll">
+      <table class="data-table issues-table tc-cases-table">
+        <colgroup>
+          <col class="col-case">
+          <col class="col-req">
+          <col class="col-priority">
+          <col class="col-title">
+          <col class="col-owner">
+          <col class="col-data">
+          <col class="col-status">
+          <col class="col-evidence">
+        </colgroup>
+        <thead>
+          <tr>
+            <th>用例</th>
+            <th>需求</th>
+            <th>优先级</th>
+            <th>场景与结果说明</th>
+            <th><span class="th-inner">负责人${helpIcon(OWNER_TIP)}</span></th>
+            <th>测试数据</th>
+            <th><span class="th-inner">状态${helpIcon('用例结果状态：区分通过、失败、阻塞与未执行。')}</span></th>
+            <th>证据</th>
+          </tr>
+        </thead>
+        <tbody>${renderCaseRowsV6()}</tbody>
+      </table>
+    </div>`;
+  requestAnimationFrame(applyTcTableHeightV6);
+}
+function bindTcExplorerV6(){
+  const explorer = document.getElementById('tcExplorer');
+  if (!explorer) return;
+  explorer.querySelectorAll('[data-case-status]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      tcExplorerStateV6.status = btn.dataset.caseStatus;
+      renderTcExplorerResultV6();
+    });
+  });
+  const searchEl = explorer.querySelector('[data-tc-role="search"]');
+  const requirementEl = explorer.querySelector('[data-tc-role="requirement"]');
+  if (searchEl){
+    searchEl.addEventListener('input', event => {
+      tcExplorerStateV6.query = event.target.value;
+      renderTcExplorerResultV6();
+    });
+  }
+  if (requirementEl){
+    requirementEl.addEventListener('change', event => {
+      tcExplorerStateV6.requirement = event.target.value;
+      renderTcExplorerResultV6();
+    });
+  }
+  explorer.querySelectorAll('[data-case-priority]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      tcExplorerStateV6.priority = btn.dataset.casePriority;
+      renderTcExplorerResultV6();
+    });
+  });
+  const resetEl = explorer.querySelector('[data-tc-role="reset"]');
+  if (resetEl){
+    resetEl.addEventListener('click', () => {
+      tcExplorerStateV6.status = 'all';
+      tcExplorerStateV6.query = '';
+      tcExplorerStateV6.requirement = 'ALL';
+      tcExplorerStateV6.priority = 'ALL';
+      renderTcExplorerResultV6();
+    });
+  }
+}
+function renderTCV6(scenario){
+  const root = document.getElementById('tcContent');
+  const d = REPORT_V6.tcData;
+  if (!extensionIsCompletedV6(scenario.tc) || !d){
+    root.innerHTML = renderExtensionStatePanelV6('tc', scenario.tc);
+    return;
+  }
+  const summary = tcSummaryV6(d);
+  if (!summary.total){
+    root.innerHTML = `
+      <div class="v6-skip-panel">
+        <div class="v6-skip-main">
+          <div class="v6-skip-icon">∅</div>
+          <div>
+            <div class="v6-skip-title-row"><h3>无可执行用例</h3>${statusPillV6('done', '已完成')}</div>
+            <p>阶段四文档已通过规范校验，但未发现可执行用例；本次不生成 TC 通过率、图表或明细。</p>
+            <div class="v6-skip-facts">
+              <span class="v6-request-fact">阶段四文档：${Number(d.stage4Docs || 0)} 份</span>
+              <span class="v6-request-fact">可执行用例：0 条</span>
+            </div>
+          </div>
+        </div>
+        <div class="v6-skip-rules">
+          <h4>本次执行保留与限制</h4>
+          <ul>
+            <li>保留阶段四文档校验记录</li>
+            <li>不计算通过率，也不生成空图表或 0%</li>
+            <li>需补充可执行用例后重新执行 TC 扩展</li>
+          </ul>
+        </div>
+      </div>`;
+    return;
+  }
+  const created = Number(d.createdObjects || 0);
+  const retained = Number(d.retainedObjects ?? created);
+  const removed = Math.max(0, created - retained);
+  const extraStatuses = [
+    summary.blocked ? `${summary.blocked}<small> 阻塞</small>` : '',
+    summary.notRun ? `${summary.notRun}<small> 未执行</small>` : '',
+    summary.other ? `${summary.other}<small> 待确认</small>` : ''
+  ].filter(Boolean);
+  const statusTabs = [
+    {key: 'all', label: '全部', count: summary.total},
+    {key: 'passed', label: '通过', count: summary.passed},
+    {key: 'failed', label: '失败', count: summary.failed},
+    {key: 'blocked', label: '阻塞', count: summary.blocked},
+    {key: 'not_run', label: '未执行', count: summary.notRun}
+  ];
+  root.innerHTML = `
+    ${renderPipelineV6()}
+    <div class="v6-metric-grid">
+      <div class="v6-metric-card"><div class="label">用例总数</div><div class="metric">${summary.total}<small>条</small></div><div class="sub">阶段四文档全部用例 · 无优先级筛选</div></div>
+      <div class="v6-metric-card"><div class="label">逐项执行状态</div><div class="metric">${summary.passed}<small>通过</small> · ${summary.failed}<small>失败</small>${extraStatuses.length ? ` · ${extraStatuses.join(' · ')}` : ''}</div><div class="sub">按用例逐条保留真实执行结果</div></div>
+      <div class="v6-metric-card"><div class="label">API 创建数据</div><div class="metric">${created}<small>个对象</small></div><div class="sub">${d.apiCapabilities} 个 API · 保留 ${retained} · 移除 ${removed} · 直接写库 ${d.directWrites} 次</div></div>
+      <div class="v6-metric-card"><div class="label">执行证据</div><div class="metric">${d.screenshots}<small>张截图</small></div><div class="sub">${d.browserLogs} 份浏览器日志 · ${d.readOnlyAssertions} 次只读断言</div></div>
+    </div>
+    <div class="v6-tc-archive" aria-label="TC 执行档案">
+      <span class="v6-tc-archive-item"><b>TaskSpace 会话</b><code>${esc(d.session || '未记录')}</code></span>
+      <span class="v6-tc-archive-item"><b>测试数据前缀</b><code>${esc(d.objectPrefix || '未记录')}</code></span>
+      <span class="v6-tc-archive-item"><b>证据目录</b><code title="${esc(d.evidencePath || '未记录')}">${esc(d.evidencePath || '未记录')}</code></span>
+      <span class="v6-tc-archive-item"><b>造数约束</b>业务对象仅由 API 创建；只读账号与会话仅作前置</span>
+    </div>
+    <div class="subhead v6-tc-list-head">
+      <h3>用例执行明细</h3>
+      <span>通过 ${summary.rate.toFixed(1)}% · 按执行状态、需求与优先级筛选</span>
+    </div>
+    <article class="explorer v6-tc-explorer" id="tcExplorer">
+      <div class="explorer-head">
+        <div class="region-tabs" role="tablist" aria-label="按用例执行状态筛选">
+          ${statusTabs.map((tab, index) => `<button type="button" class="region-tab" role="tab" data-case-status="${tab.key}" aria-selected="${index === 0}"><span>${tab.label}</span><span class="tab-count">${tab.count}</span></button>`).join('')}
+        </div>
+        <div class="explorer-head-right">
+          <span class="result-count" data-tc-role="count"></span>
+        </div>
+      </div>
+      <div class="explorer-controls">
+        <div class="search-box">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="9" r="5.5"></circle><path d="M13.5 13.5 17 17" stroke-linecap="round"></path></svg>
+          <input class="search-input" type="search" data-tc-role="search" placeholder="搜索用例、说明、数据、负责人…" aria-label="搜索用例执行明细">
+        </div>
+        <select class="filter-select" data-tc-role="requirement" aria-label="按需求筛选">
+          <option value="ALL">全部需求</option>
+          ${DATA.meta.requirements.map(req => `<option value="${esc(req.id)}">${esc(req.id)}</option>`).join('')}
+          <option value="multi">跨需求</option>
+        </select>
+        <div class="toggle-group" role="group" aria-label="按优先级筛选">
+          <span class="toggle-label">优先级</span>
+          ${['ALL','P0','P1','P2','P3'].map(value => `<button type="button" class="toggle-btn" data-case-priority="${value}" aria-pressed="${value === 'ALL'}">${value === 'ALL' ? '全部' : value}</button>`).join('')}
+        </div>
+        <button type="button" class="text-btn" data-tc-role="reset">重置筛选</button>
+      </div>
+      <div class="issues-body">
+        <div data-tc-role="body"></div>
+      </div>
+    </article>`;
+  bindTcExplorerV6();
+  renderTcExplorerResultV6();
+}
+function renderAllV6(){
+  const scenario = scenarioV6();
+  enhanceHeaderV6(scenario);
+  renderOverview();
+  enhanceSummaryV6(scenario);
+  renderExecutionChartsV6(scenario);
+  renderUTV6(scenario);
+  renderTCV6(scenario);
+  document.title = `${REPORT_V6.requirementKey} AI审查报告`;
+}
+renderAllV6();

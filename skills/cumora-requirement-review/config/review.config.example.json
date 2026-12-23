@@ -35,12 +35,36 @@
   ],
   "publish": {
     "branch": "test",
-    "require_yes": true
+    "require_yes": true,
+    "evidence": {
+      "enabled": true,
+      "maxFileBytes": 5242880,
+      "maxTotalBytes": 31457280
+    }
+  },
+  "execution": {
+    "ut": {
+      "enabledByDefault": true,
+      "coverage": ["line", "branch"],
+      "timeoutSeconds": 1800
+    },
+    "tc": {
+      "enabledByDefault": true,
+      "engine": "ego-browser",
+      "profile": "v1_test",
+      "browserProfileId": "",
+      "stage4Spec": "docs/_meta/STAGE4_TEST_CASE_SPEC.md",
+      "fixturePolicy": "api_only",
+      "retainCreatedData": true,
+      "runAllCases": true,
+      "caseTimeoutSeconds": 300,
+      "testDbConfig": "~/.config/recircle/test-db.json"
+    }
   },
   "agents": [
-    { "role": "Nova", "model": "", "prompt_version": "v5" },
-    { "role": "Atlas", "model": "", "prompt_version": "v5" },
-    { "role": "Bram", "model": "", "prompt_version": "v5" },
-    { "role": "Iris", "model": "", "prompt_version": "v5" }
+    { "role": "Nova", "model": "", "prompt_version": "v6" },
+    { "role": "Atlas", "model": "", "prompt_version": "v6" },
+    { "role": "Bram", "model": "", "prompt_version": "v6" },
+    { "role": "Iris", "model": "", "prompt_version": "v6" }
   ]
 }

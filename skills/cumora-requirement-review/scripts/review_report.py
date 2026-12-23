@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v5 report data validation and deterministic HTML/Markdown rendering."""
+"""v6 report data validation and deterministic HTML/Markdown rendering."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from review_common import (
     STAGES,
     TEMPLATE_DIR,
     ReviewError,
+    canonical_hash,
     read_json,
 )
 
@@ -32,7 +33,15 @@ from review_common import (
 SEVERITY_NAMES = {"P0": "严重", "P1": "较高", "P2": "一般", "P3": "建议"}
 SEVERITY_RANK = SEVERITY_ORDER
 AREA_LABEL = {"doc": "文档质量", "code": "代码质量"}
-FIXED_TOP_KEYS = {"meta", "documents", "sourceDocuments", "issues"}
+FIXED_TOP_KEYS = {
+    "meta",
+    "documents",
+    "sourceDocuments",
+    "issues",
+    "execution",
+    "utData",
+    "tcData",
+}
 FIXED_META_KEYS = {
     "requirementKey",
     "requirements",
@@ -104,7 +113,8 @@ FORBIDDEN_ISSUE_KEYS = {
 }
 SENSITIVE_PATTERNS = [
     re.compile(
-        r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)"
+        r"(?i)[\"']?\b(?:password|passwd|pwd|secret|api[_-]?key|"
+        r"access[_-]?token|refresh[_-]?token|token|cookie|authorization)\b[\"']?"
         r"\s*[:=]\s*[\"']?[A-Za-z0-9._\-+/=]{8,}"
     ),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{12,}"),
@@ -113,6 +123,38 @@ SENSITIVE_PATTERNS = [
     ),
     re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
 ]
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(?i)(?:^|[._-])(?:password|passwd|pwd|secret|token|access[_-]?token|"
+    r"refresh[_-]?token|api[_-]?key|cookie|authorization|phone)(?:$|[._-])"
+)
+
+V6_EXECUTION_STATES = {
+    "COMPLETED",
+    "PARTIAL",
+    "FAILED",
+    "BLOCKED",
+    "SKIPPED_BY_USER",
+}
+V6_TC_STATUSES = {"passed", "failed", "blocked", "not_run"}
+V6_EXTENSION_KEYS = {
+    "requested",
+    "requestSource",
+    "status",
+    "message",
+    "progress",
+    "evidence",
+}
+V6_TC_CASE_KEYS = {
+    "id",
+    "priority",
+    "title",
+    "requirements",
+    "data",
+    "status",
+    "duration",
+    "evidence",
+    "note",
+}
 
 
 def _is_int(value: Any) -> bool:
@@ -127,6 +169,62 @@ def _js_pct(part: int, total: int) -> str:
     if not total:
         return "0%"
     return f"{int(math.floor(part / total * 100 + 0.5))}%"
+
+
+def _is_rate(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and 0 <= float(value) <= 100
+    )
+
+
+def _validate_rate(
+    errors: list[str],
+    path: str,
+    value: Any,
+    covered: Any,
+    total: Any,
+    *,
+    allow_null_when_empty: bool = True,
+) -> None:
+    if not _is_int(covered) or covered < 0:
+        errors.append(f"{path}: covered count must be a non-negative integer")
+        return
+    if not _is_int(total) or total < 0:
+        errors.append(f"{path}: total count must be a non-negative integer")
+        return
+    if covered > total:
+        errors.append(f"{path}: covered count cannot exceed total")
+    if total == 0:
+        if allow_null_when_empty and value is not None:
+            errors.append(f"{path}: rate must be null when total is 0")
+        elif not allow_null_when_empty and not _is_rate(value):
+            errors.append(f"{path}: rate must be 0-100 when total is 0")
+        return
+    if not _is_rate(value):
+        errors.append(f"{path}: rate must be a number between 0 and 100")
+        return
+    expected = covered / total * 100
+    if abs(float(value) - expected) > 0.051:
+        errors.append(
+            f"{path}: rate {value} does not match {covered}/{total} ({expected:.3f})"
+        )
+
+
+def _duration_seconds(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2})", value.strip())
+    if not match:
+        return None
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return hours * 3600 + minutes * 60 + seconds
 
 
 def _sort_requirements(values: Any) -> list[str]:
@@ -171,6 +269,33 @@ def _derive_scope_groups(documents: list[dict[str, Any]]) -> list[dict[str, Any]
         if module_name and module_name not in group["modules"]:
             group["modules"].append(module_name)
     return groups
+
+
+def compute_ut_scope_key(
+    requirement_key_value: str,
+    documents: list[dict[str, Any]],
+    module_names: list[str],
+) -> str:
+    paths = sorted(
+        {
+            str(doc.get("path") or "").replace("\\", "/")
+            for doc in documents
+            if isinstance(doc, dict) and str(doc.get("path") or "").strip()
+        }
+    )
+    return canonical_hash(
+        {
+            "requirementKey": requirement_key_value,
+            "scopeGroups": _derive_scope_groups([{"path": path} for path in paths]),
+            "modules": sorted(
+                {
+                    str(name).strip()
+                    for name in module_names
+                    if str(name).strip()
+                }
+            ),
+        }
+    )
 
 
 def _scope_bucket(scope_groups: list[dict[str, Any]]) -> tuple[str, str]:
@@ -313,6 +438,63 @@ def _normalize_issue_for_build(issue: dict[str, Any], counter: dict[str, int]) -
     return item
 
 
+def _normalize_execution_for_report(
+    source: dict[str, Any] | None,
+    *,
+    ut_data: dict[str, Any] | None,
+    tc_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+    source = source if isinstance(source, dict) else {}
+    result: dict[str, Any] = {}
+    for kind, data_value in (("ut", ut_data), ("tc", tc_data)):
+        raw = source.get(kind)
+        raw = raw if isinstance(raw, dict) else {}
+        requested = raw.get("requested")
+        if not isinstance(requested, bool):
+            requested = True
+        request_source = str(raw.get("requestSource") or ("default" if requested else "unspecified"))
+        status = raw.get("status")
+        message = raw.get("message")
+        progress = raw.get("progress")
+        if not requested:
+            status = "SKIPPED_BY_USER"
+            data_value = None
+        elif data_value is not None and status in (None, "", "PENDING", "COMPLETED"):
+            status = "COMPLETED"
+        elif status not in V6_EXECUTION_STATES or status == "SKIPPED_BY_USER":
+            status = "BLOCKED"
+            if not _is_nonempty_str(message):
+                message = "本次已请求执行，但未提供完整结果；不生成指标或空图。"
+        extension: dict[str, Any] = {
+            "requested": requested,
+            "requestSource": request_source,
+            "status": status,
+        }
+        if isinstance(message, str) and message.strip():
+            extension["message"] = message.strip()
+        if isinstance(progress, dict) and _is_int(progress.get("completed")) and _is_int(
+            progress.get("total")
+        ):
+            extension["progress"] = {
+                "completed": int(progress["completed"]),
+                "total": int(progress["total"]),
+            }
+        evidence = raw.get("evidence")
+        if (
+            status in {"PARTIAL", "FAILED", "BLOCKED"}
+            and isinstance(evidence, dict)
+            and _is_nonempty_str(evidence.get("summary"))
+        ):
+            normalized_evidence: dict[str, Any] = {
+                "summary": str(evidence["summary"]).strip()[:800]
+            }
+            if _is_nonempty_str(evidence.get("evidencePath")):
+                normalized_evidence["evidencePath"] = str(evidence["evidencePath"])
+            extension["evidence"] = normalized_evidence
+        result[kind] = extension
+    return result
+
+
 def build_report_data(
     manifest: dict[str, Any],
     change_set: dict[str, Any],
@@ -322,6 +504,9 @@ def build_report_data(
     review_time: str,
     report_tag: str | None = None,
     footer_note: str | None = None,
+    execution: dict[str, Any] | None = None,
+    ut_data: dict[str, Any] | None = None,
+    tc_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     requirements = [str(item) for item in manifest_requirements_local(manifest)]
     counter = {"doc": 0, "code": 0}
@@ -402,11 +587,24 @@ def build_report_data(
         meta["reportTag"] = report_tag
     if footer_note:
         meta["footerNote"] = footer_note
+    execution_source = execution if isinstance(execution, dict) else manifest.get("execution")
+    normalized_execution = _normalize_execution_for_report(
+        execution_source if isinstance(execution_source, dict) else None,
+        ut_data=ut_data,
+        tc_data=tc_data,
+    )
+    if normalized_execution["ut"]["status"] != "COMPLETED":
+        ut_data = None
+    if normalized_execution["tc"]["status"] != "COMPLETED":
+        tc_data = None
     return {
         "meta": meta,
         "documents": documents,
         "sourceDocuments": source_documents,
         "issues": issues,
+        "execution": normalized_execution,
+        "utData": ut_data,
+        "tcData": tc_data,
     }
 
 
@@ -434,7 +632,565 @@ def _scan_sensitive(value: Any, path: str, errors: list[str]) -> None:
             _scan_sensitive(item, f"{path}[{index}]", errors)
     elif isinstance(value, dict):
         for key, item in value.items():
-            _scan_sensitive(item, f"{path}.{key}", errors)
+            child_path = f"{path}.{key}"
+            if (
+                SENSITIVE_KEY_PATTERN.search(str(key))
+                and item not in (None, "", [], {})
+            ):
+                errors.append(
+                    f"{child_path}: sensitive field names are not allowed in report data"
+                )
+            _scan_sensitive(item, child_path, errors)
+
+
+def _validate_execution_extension(
+    extension: Any,
+    path: str,
+    errors: list[str],
+    *,
+    data_value: Any,
+    data_path: str,
+) -> None:
+    if not isinstance(extension, dict):
+        errors.append(f"{path}: must be an object")
+        return
+    extra = sorted(set(extension) - V6_EXTENSION_KEYS)
+    if extra:
+        errors.append(f"{path}: unexpected fields: {', '.join(extra)}")
+    requested = extension.get("requested")
+    if not isinstance(requested, bool):
+        errors.append(f"{path}.requested: must be boolean")
+        requested = False
+    if not _is_nonempty_str(extension.get("requestSource")):
+        errors.append(f"{path}.requestSource: must be a non-empty string")
+    status = extension.get("status")
+    if status not in V6_EXECUTION_STATES:
+        errors.append(f"{path}.status: must be one of {sorted(V6_EXECUTION_STATES)}")
+    if "message" in extension and not isinstance(extension.get("message"), str):
+        errors.append(f"{path}.message: must be a string when present")
+    if "progress" in extension:
+        progress = extension.get("progress")
+        if not isinstance(progress, dict):
+            errors.append(f"{path}.progress: must be an object when present")
+        else:
+            extra_progress = sorted(set(progress) - {"completed", "total"})
+            if extra_progress:
+                errors.append(
+                    f"{path}.progress: unexpected fields: {', '.join(extra_progress)}"
+                )
+            completed = progress.get("completed")
+            total = progress.get("total")
+            if not _is_int(completed) or completed < 0:
+                errors.append(f"{path}.progress.completed: must be a non-negative integer")
+            if not _is_int(total) or total < 0:
+                errors.append(f"{path}.progress.total: must be a non-negative integer")
+            if (
+                _is_int(completed)
+                and _is_int(total)
+                and completed > total
+            ):
+                errors.append(f"{path}.progress: completed cannot exceed total")
+    if "evidence" in extension:
+        evidence = extension.get("evidence")
+        if not isinstance(evidence, dict):
+            errors.append(f"{path}.evidence: must be an object when present")
+        else:
+            extra_evidence = sorted(set(evidence) - {"summary", "evidencePath"})
+            if extra_evidence:
+                errors.append(
+                    f"{path}.evidence: unexpected fields: {', '.join(extra_evidence)}"
+                )
+            summary = evidence.get("summary")
+            if not _is_nonempty_str(summary) or len(str(summary)) > 800:
+                errors.append(
+                    f"{path}.evidence.summary: must be a non-empty string up to 800 characters"
+                )
+            if "evidencePath" in evidence:
+                evidence_path = evidence.get("evidencePath")
+                kind = path.rsplit(".", 1)[-1]
+                expected_prefix = f".data/evidence/{kind}/"
+                if (
+                    not _is_nonempty_str(evidence_path)
+                    or not _check_relative_path(str(evidence_path))
+                    or not str(evidence_path).replace("\\", "/").startswith(expected_prefix)
+                ):
+                    errors.append(
+                        f"{path}.evidence.evidencePath: must be under {expected_prefix}"
+                    )
+        if status not in {"PARTIAL", "FAILED", "BLOCKED"}:
+            errors.append(
+                f"{path}.evidence: only PARTIAL, FAILED or BLOCKED may carry evidence"
+            )
+    if not requested and status != "SKIPPED_BY_USER":
+        errors.append(f"{path}.status: unrequested execution must be SKIPPED_BY_USER")
+    if requested and status == "SKIPPED_BY_USER":
+        errors.append(f"{path}.status: requested execution cannot be SKIPPED_BY_USER")
+    if status == "COMPLETED" and data_value is None:
+        errors.append(f"{path}.status: COMPLETED requires {data_path}")
+    if status != "COMPLETED" and data_value is not None:
+        errors.append(f"{path}.status: only COMPLETED may carry {data_path}")
+
+
+def _validate_ut_reference(
+    reference: Any,
+    path: str,
+    errors: list[str],
+    *,
+    expected_scope_key: Any,
+    module_names: set[str],
+) -> None:
+    if reference is None:
+        return
+    if not isinstance(reference, dict):
+        errors.append(f"{path}: must be an object or null")
+        return
+    if set(reference) != {"run", "finishedAt", "scopeKey", "main", "modules"}:
+        errors.append(
+            f"{path}: fields must be run, finishedAt, scopeKey, main, modules"
+        )
+    if not _is_nonempty_str(reference.get("run")):
+        errors.append(f"{path}.run: must be a non-empty string")
+    if not isinstance(reference.get("finishedAt"), str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", str(reference.get("finishedAt") or "")
+    ):
+        errors.append(f"{path}.finishedAt: must match YYYY-MM-DD HH:mm")
+    if reference.get("scopeKey") != expected_scope_key:
+        errors.append(f"{path}.scopeKey: must match the current statistical scope")
+    main = reference.get("main")
+    if not isinstance(main, dict) or set(main) != {"lineRate", "branchRate"}:
+        errors.append(f"{path}.main: fields must be lineRate, branchRate")
+    else:
+        for key in ("lineRate", "branchRate"):
+            value = main.get(key)
+            if value is not None and not _is_rate(value):
+                errors.append(f"{path}.main.{key}: must be null or a number between 0 and 100")
+    modules = reference.get("modules")
+    if not isinstance(modules, dict) or set(modules) != module_names:
+        errors.append(f"{path}.modules: keys must match current UT modules")
+    else:
+        for name, rates in modules.items():
+            if not isinstance(rates, dict) or set(rates) != {
+                "actualLineRate",
+                "actualBranchRate",
+            }:
+                errors.append(
+                    f"{path}.modules.{name}: fields must be actualLineRate, actualBranchRate"
+                )
+                continue
+            for key in ("actualLineRate", "actualBranchRate"):
+                value = rates.get(key)
+                if value is not None and not _is_rate(value):
+                    errors.append(
+                        f"{path}.modules.{name}.{key}: must be null or a number between 0 and 100"
+                    )
+
+
+def _validate_ut_data(
+    data: Any,
+    errors: list[str],
+) -> None:
+    if not isinstance(data, dict):
+        errors.append("utData: must be an object when UT execution is COMPLETED")
+        return
+    expected_keys = {
+        "runId",
+        "finishedAt",
+        "scopeKey",
+        "comparison",
+        "aggregate",
+        "modules",
+    }
+    if set(data) != expected_keys:
+        errors.append(
+            "utData: fields must be runId, finishedAt, scopeKey, comparison, aggregate, modules"
+        )
+    if not _is_nonempty_str(data.get("runId")):
+        errors.append("utData.runId: must be a non-empty string")
+    if not isinstance(data.get("finishedAt"), str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", str(data.get("finishedAt") or "")
+    ):
+        errors.append("utData.finishedAt: must match YYYY-MM-DD HH:mm")
+    scope_key = data.get("scopeKey")
+    if not isinstance(scope_key, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", scope_key):
+        errors.append("utData.scopeKey: must be a sha256 canonical scope hash")
+
+    modules = data.get("modules")
+    if not isinstance(modules, list) or not modules:
+        errors.append("utData.modules: must be a non-empty array")
+        modules = []
+    module_names: set[str] = set()
+    test_totals = {"total": 0, "passed": 0, "failed": 0}
+    duration_total = 0
+    duration_ok = True
+    for index, module in enumerate(modules):
+        prefix = f"utData.modules[{index}]"
+        if not isinstance(module, dict):
+            errors.append(f"{prefix}: must be an object")
+            duration_ok = False
+            continue
+        allowed = {
+            "name",
+            "sublabel",
+            "status",
+            "record",
+            "evidencePath",
+            "actual",
+            "tests",
+            "failures",
+        }
+        if set(module) != allowed:
+            errors.append(
+                f"{prefix}: fields must be name, sublabel, status, record, "
+                "evidencePath, actual, tests, failures"
+            )
+        name = module.get("name")
+        module_identity_valid = False
+        if not _is_nonempty_str(name):
+            errors.append(f"{prefix}.name: must be a non-empty string")
+        elif name in module_names:
+            errors.append(f"utData.modules: duplicate module {name}")
+        else:
+            module_names.add(str(name))
+            module_identity_valid = True
+        if not isinstance(module.get("sublabel"), str):
+            errors.append(f"{prefix}.sublabel: must be a string")
+        if module.get("status") != "COMPLETED":
+            errors.append(f"{prefix}.status: COMPLETED UT data may only contain COMPLETED modules")
+        for field in ("record", "failures"):
+            if not isinstance(module.get(field), str):
+                errors.append(f"{prefix}.{field}: must be a string")
+        if not _is_nonempty_str(module.get("record")):
+            errors.append(f"{prefix}.record: must be a non-empty string")
+        evidence_path = module.get("evidencePath")
+        if (
+            not _is_nonempty_str(evidence_path)
+            or not _check_relative_path(str(evidence_path))
+            or not str(evidence_path).replace("\\", "/").startswith(".data/evidence/ut/")
+        ):
+            errors.append(f"{prefix}.evidencePath: must be under .data/evidence/ut/")
+
+        actual = module.get("actual")
+        if not isinstance(actual, dict) or set(actual) != {
+            "lineCovered",
+            "lineTotal",
+            "lineRate",
+            "branchCovered",
+            "branchTotal",
+            "branchRate",
+        }:
+            errors.append(
+                f"{prefix}.actual: fields must be line/branch covered, total and rate"
+            )
+        else:
+            _validate_rate(
+                errors,
+                f"{prefix}.actual.line",
+                actual.get("lineRate"),
+                actual.get("lineCovered"),
+                actual.get("lineTotal"),
+            )
+            _validate_rate(
+                errors,
+                f"{prefix}.actual.branch",
+                actual.get("branchRate"),
+                actual.get("branchCovered"),
+                actual.get("branchTotal"),
+            )
+
+        tests = module.get("tests")
+        if not isinstance(tests, dict) or set(tests) != {
+            "total",
+            "passed",
+            "failed",
+            "duration",
+        }:
+            errors.append(f"{prefix}.tests: fields must be total, passed, failed, duration")
+            duration_ok = False
+        else:
+            total = tests.get("total")
+            passed = tests.get("passed")
+            failed = tests.get("failed")
+            for key, value in (("total", total), ("passed", passed), ("failed", failed)):
+                if not _is_int(value) or value < 0:
+                    errors.append(f"{prefix}.tests.{key}: must be a non-negative integer")
+            if _is_int(total) and _is_int(passed) and _is_int(failed):
+                if passed + failed != total:
+                    errors.append(f"{prefix}.tests: passed + failed must equal total")
+                if module_identity_valid:
+                    test_totals["total"] += total
+                    test_totals["passed"] += passed
+                    test_totals["failed"] += failed
+            seconds = _duration_seconds(tests.get("duration"))
+            if seconds is None:
+                errors.append(f"{prefix}.tests.duration: must match MM:SS or HH:MM:SS")
+                duration_ok = False
+            else:
+                duration_total += seconds
+
+    aggregate = data.get("aggregate")
+    aggregate_duration = None
+    if not isinstance(aggregate, dict) or set(aggregate) != {
+        "lineCovered",
+        "lineTotal",
+        "lineRate",
+        "branchCovered",
+        "branchTotal",
+        "branchRate",
+        "testsTotal",
+        "testsPassed",
+        "testsFailed",
+        "duration",
+    }:
+        errors.append(
+            "utData.aggregate: fields must be line/branch coverage, test totals and duration"
+        )
+    else:
+        _validate_rate(
+            errors,
+            "utData.aggregate.line",
+            aggregate.get("lineRate"),
+            aggregate.get("lineCovered"),
+            aggregate.get("lineTotal"),
+        )
+        _validate_rate(
+            errors,
+            "utData.aggregate.branch",
+            aggregate.get("branchRate"),
+            aggregate.get("branchCovered"),
+            aggregate.get("branchTotal"),
+        )
+        for key, expected in (
+            ("testsTotal", test_totals["total"]),
+            ("testsPassed", test_totals["passed"]),
+            ("testsFailed", test_totals["failed"]),
+        ):
+            value = aggregate.get(key)
+            if not _is_int(value) or value < 0:
+                errors.append(f"utData.aggregate.{key}: must be a non-negative integer")
+            elif value != expected:
+                errors.append(
+                    f"utData.aggregate.{key}: must equal module total {expected}"
+                )
+        aggregate_duration = _duration_seconds(aggregate.get("duration"))
+        if aggregate_duration is None:
+            errors.append("utData.aggregate.duration: must match MM:SS or HH:MM:SS")
+        elif duration_ok and aggregate_duration != duration_total:
+            errors.append(
+                "utData.aggregate.duration: must equal the sum of module durations"
+            )
+
+    comparison = data.get("comparison")
+    if comparison is not None:
+        if not isinstance(comparison, dict) or set(comparison) != {"baseline", "previous"}:
+            errors.append("utData.comparison: fields must be baseline, previous")
+        else:
+            for key in ("baseline", "previous"):
+                _validate_ut_reference(
+                    comparison.get(key),
+                    f"utData.comparison.{key}",
+                    errors,
+                    expected_scope_key=scope_key,
+                    module_names=module_names,
+                )
+
+
+def _validate_tc_data(
+    data: Any,
+    errors: list[str],
+    req_set: set[str],
+) -> None:
+    if not isinstance(data, dict):
+        errors.append("tcData: must be an object when TC execution is COMPLETED")
+        return
+    expected_keys = {
+        "stage4Docs",
+        "plannedCases",
+        "stage4Documents",
+        "totalCases",
+        "passed",
+        "failed",
+        "blocked",
+        "notRun",
+        "apiCapabilities",
+        "createdObjects",
+        "retainedObjects",
+        "directWrites",
+        "readOnlyAssertions",
+        "screenshots",
+        "browserLogs",
+        "session",
+        "objectPrefix",
+        "evidencePath",
+        "cases",
+    }
+    if set(data) != expected_keys:
+        errors.append(
+            "tcData: fields must match the v6 TC execution contract"
+        )
+    for field in (
+        "stage4Docs",
+        "plannedCases",
+        "totalCases",
+        "passed",
+        "failed",
+        "blocked",
+        "notRun",
+        "apiCapabilities",
+        "createdObjects",
+        "retainedObjects",
+        "directWrites",
+        "readOnlyAssertions",
+        "screenshots",
+        "browserLogs",
+    ):
+        value = data.get(field)
+        if not _is_int(value) or value < 0:
+            errors.append(f"tcData.{field}: must be a non-negative integer")
+    if not _is_nonempty_str(data.get("session")):
+        errors.append("tcData.session: must be a non-empty string")
+    prefix = data.get("objectPrefix")
+    if not isinstance(prefix, str) or not re.fullmatch(r"RV6-[A-Za-z0-9._-]+-$", prefix):
+        errors.append("tcData.objectPrefix: must match RV6-<run-id>-")
+    evidence_path = data.get("evidencePath")
+    if (
+        not _is_nonempty_str(evidence_path)
+        or not _check_relative_path(str(evidence_path))
+        or not str(evidence_path).replace("\\", "/").startswith(".data/evidence/tc/")
+    ):
+        errors.append("tcData.evidencePath: must be under .data/evidence/tc/")
+    if data.get("directWrites") != 0:
+        errors.append("tcData.directWrites: must be 0; test data may only be created through APIs")
+    if (
+        _is_int(data.get("createdObjects"))
+        and _is_int(data.get("retainedObjects"))
+        and data["retainedObjects"] > data["createdObjects"]
+    ):
+        errors.append("tcData.retainedObjects: cannot exceed createdObjects")
+
+    docs = data.get("stage4Documents")
+    docs_total = 0
+    if not isinstance(docs, list) or not docs:
+        errors.append("tcData.stage4Documents: must be a non-empty array")
+        docs = []
+    else:
+        seen_paths: set[str] = set()
+        for index, doc in enumerate(docs):
+            doc_prefix = f"tcData.stage4Documents[{index}]"
+            if not isinstance(doc, dict) or set(doc) != {"name", "path", "caseCount"}:
+                errors.append(f"{doc_prefix}: fields must be name, path, caseCount")
+                continue
+            if not _is_nonempty_str(doc.get("name")):
+                errors.append(f"{doc_prefix}.name: must be a non-empty string")
+            path = doc.get("path")
+            if not _is_nonempty_str(path) or not _check_relative_path(str(path)):
+                errors.append(f"{doc_prefix}.path: must be a relative repository path")
+            elif path in seen_paths:
+                errors.append(f"{doc_prefix}.path: duplicate stage4 document")
+            else:
+                seen_paths.add(str(path))
+            count = doc.get("caseCount")
+            if not _is_int(count) or count < 0:
+                errors.append(f"{doc_prefix}.caseCount: must be a non-negative integer")
+            else:
+                docs_total += count
+    if _is_int(data.get("stage4Docs")) and data.get("stage4Docs") != len(docs):
+        errors.append("tcData.stage4Docs: must equal stage4Documents length")
+    if _is_int(data.get("plannedCases")) and data.get("plannedCases") != docs_total:
+        errors.append("tcData.plannedCases: must equal the sum of stage4 document case counts")
+    if (
+        _is_int(data.get("totalCases"))
+        and _is_int(data.get("plannedCases"))
+        and data.get("totalCases") != data.get("plannedCases")
+    ):
+        errors.append("tcData.totalCases: must equal plannedCases; all stage4 cases must execute")
+
+    cases = data.get("cases")
+    if not isinstance(cases, list):
+        errors.append("tcData.cases: must be an array")
+        cases = []
+    if _is_int(data.get("totalCases")) and len(cases) != data.get("totalCases"):
+        errors.append("tcData.cases: length must equal totalCases")
+    status_counts = {status: 0 for status in V6_TC_STATUSES}
+    seen_ids: set[str] = set()
+    for index, case in enumerate(cases):
+        prefix = f"tcData.cases[{index}]"
+        if not isinstance(case, dict):
+            errors.append(f"{prefix}: must be an object")
+            continue
+        required = V6_TC_CASE_KEYS - {"note"}
+        missing = sorted(required - set(case))
+        extra = sorted(set(case) - V6_TC_CASE_KEYS)
+        if missing:
+            errors.append(f"{prefix}: missing fields: {', '.join(missing)}")
+        if extra:
+            errors.append(f"{prefix}: unexpected fields: {', '.join(extra)}")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not re.fullmatch(r"TC-\d{3,}", case_id):
+            errors.append(f"{prefix}.id: must match TC-NNN")
+        elif case_id in seen_ids:
+            errors.append(f"{prefix}.id: duplicate {case_id}")
+        else:
+            seen_ids.add(case_id)
+        if case.get("priority") not in {"P0", "P1", "P2", "P3"}:
+            errors.append(f"{prefix}.priority: must be P0-P3")
+        for field in ("title", "data", "duration", "evidence"):
+            if not _is_nonempty_str(case.get(field)):
+                errors.append(f"{prefix}.{field}: must be a non-empty string")
+        if "note" in case and not isinstance(case.get("note"), str):
+            errors.append(f"{prefix}.note: must be a string when present")
+        requirements = case.get("requirements")
+        if not isinstance(requirements, list) or not requirements:
+            errors.append(f"{prefix}.requirements: must be a non-empty array")
+        else:
+            normalized = _sort_requirements(requirements)
+            if list(requirements) != normalized:
+                errors.append(f"{prefix}.requirements: must be deduplicated ascending strings")
+            if not set(normalized).issubset(req_set):
+                errors.append(f"{prefix}.requirements: contains unknown requirement")
+        status = case.get("status")
+        if status not in V6_TC_STATUSES:
+            errors.append(f"{prefix}.status: must be one of {sorted(V6_TC_STATUSES)}")
+        else:
+            status_counts[status] += 1
+    for field, key in (
+        ("passed", "passed"),
+        ("failed", "failed"),
+        ("blocked", "blocked"),
+        ("notRun", "not_run"),
+    ):
+        if _is_int(data.get(field)) and data.get(field) != status_counts[key]:
+            errors.append(f"tcData.{field}: must equal case count {status_counts[key]}")
+    count_sum = sum(status_counts.values())
+    if _is_int(data.get("totalCases")) and count_sum != data.get("totalCases"):
+        errors.append("tcData: passed + failed + blocked + notRun must equal totalCases")
+
+
+def _validate_v6_extensions(data: dict[str, Any], errors: list[str], req_set: set[str]) -> None:
+    execution = data.get("execution")
+    if not isinstance(execution, dict):
+        errors.append("execution: must be an object")
+        execution = {}
+    extra_execution = sorted(set(execution) - {"ut", "tc"})
+    if extra_execution:
+        errors.append(f"execution: unexpected fields: {', '.join(extra_execution)}")
+    _validate_execution_extension(
+        execution.get("ut"),
+        "execution.ut",
+        errors,
+        data_value=data.get("utData"),
+        data_path="utData",
+    )
+    _validate_execution_extension(
+        execution.get("tc"),
+        "execution.tc",
+        errors,
+        data_value=data.get("tcData"),
+        data_path="tcData",
+    )
+    if data.get("utData") is not None:
+        _validate_ut_data(data.get("utData"), errors)
+    if data.get("tcData") is not None:
+        _validate_tc_data(data.get("tcData"), errors, req_set)
 
 
 def validate_report_data(
@@ -540,7 +1296,7 @@ def validate_report_data(
     if not _is_int(meta.get("files")) or meta.get("files") < 0:
         errors.append("meta.files: must be non-negative integer")
     if meta.get("scopeNote") != SCOPE_NOTE:
-        errors.append("meta.scopeNote: must equal the fixed v5 scope note")
+        errors.append("meta.scopeNote: must equal the fixed scope note")
     if "reportTag" in meta and not isinstance(meta.get("reportTag"), str):
         errors.append("meta.reportTag: must be string when present")
     if "footerNote" in meta and not isinstance(meta.get("footerNote"), str):
@@ -790,12 +1546,12 @@ def validate_report_data(
                     errors.append(f"{prefix}.relatedPerspectives: must not include main perspective")
                 if any(item not in PERSPECTIVES for item in related):
                     errors.append(f"{prefix}.relatedPerspectives: contains invalid perspective")
-        _scan_sensitive(issue, prefix, errors)
-
+    _validate_v6_extensions(data, errors, req_set)
     if not errors:
         _validate_against_run_context(
             data, errors, manifest=manifest, change_set=change_set, docs_index=docs_index
         )
+    _scan_sensitive(data, "report-data", errors)
     return errors
 
 
@@ -813,6 +1569,30 @@ def _validate_against_run_context(
         manifest_reqs = manifest_requirements_local(manifest)
         if req_ids != manifest_reqs:
             errors.append("meta.requirements: does not match run manifest requirements")
+        manifest_execution = manifest.get("execution")
+        if isinstance(manifest_execution, dict):
+            report_execution = data.get("execution") or {}
+            for kind in ("ut", "tc"):
+                expected = manifest_execution.get(kind)
+                actual = report_execution.get(kind) if isinstance(report_execution, dict) else None
+                if not isinstance(expected, dict) or not isinstance(actual, dict):
+                    continue
+                if actual.get("requested") != expected.get("requested"):
+                    errors.append(
+                        f"execution.{kind}.requested: does not match run manifest"
+                    )
+                if actual.get("requestSource") != expected.get("requestSource"):
+                    errors.append(
+                        f"execution.{kind}.requestSource: does not match run manifest"
+                    )
+                expected_status = expected.get("status")
+                if (
+                    expected_status not in (None, "", "PENDING")
+                    and actual.get("status") != expected_status
+                ):
+                    errors.append(
+                        f"execution.{kind}.status: does not match run manifest"
+                    )
         manifest_repos = {
             str(repo.get("name")): str(repo.get("snapshot_sha") or "")
             for repo in manifest.get("repos") or []
@@ -824,6 +1604,11 @@ def _validate_against_run_context(
                 errors.append(f"meta.repos: {repo['name']!r} is not in run manifest")
             elif repo["sha"] and not expected_sha.startswith(repo["sha"]):
                 errors.append(f"meta.repos: {repo['name']} sha does not match snapshot")
+        ut_data = data.get("utData")
+        if isinstance(ut_data, dict):
+            expected_run = str(manifest.get("run_id") or "")
+            if expected_run and ut_data.get("runId") != expected_run:
+                errors.append("utData.runId: does not match run manifest run_id")
 
     if change_set is not None:
         change_reqs = _sort_requirements(change_set.get("requirements") or [])
@@ -887,6 +1672,22 @@ def _validate_against_run_context(
         expected_sources.sort(key=lambda item: str(item["path"]))
         if data["sourceDocuments"] != expected_sources:
             errors.append("sourceDocuments: does not match docs-index source documents")
+        ut_data = data.get("utData")
+        if isinstance(ut_data, dict):
+            modules = [
+                str(module.get("name"))
+                for module in ut_data.get("modules") or []
+                if isinstance(module, dict) and module.get("name")
+            ]
+            expected_scope_key = compute_ut_scope_key(
+                str(meta.get("requirementKey") or ""),
+                docs_index.get("documents") or [],
+                modules,
+            )
+            if ut_data.get("scopeKey") != expected_scope_key:
+                errors.append(
+                    "utData.scopeKey: does not match the statistical scope computed from docs-index and modules"
+                )
 
 
 def build_ai_prompt(issue: dict[str, Any]) -> str:
@@ -971,6 +1772,279 @@ def render_scope_summary(data: dict[str, Any]) -> str:
     return _scope_summary(data["meta"].get("scopeGroups") or [])
 
 
+def _rate_text(value: Any) -> str:
+    return f"{float(value):.1f}%" if _is_rate(value) else "—"
+
+
+def _delta_text(current: Any, base: Any) -> str:
+    if not _is_rate(current) or not _is_rate(base):
+        return "—"
+    delta = float(current) - float(base)
+    return f"{delta:+.1f}%"
+
+
+def _execution_status_label(status: Any) -> str:
+    return {
+        "COMPLETED": "已完成",
+        "SKIPPED_BY_USER": "用户选择未执行",
+        "PARTIAL": "部分完成",
+        "FAILED": "执行失败",
+        "BLOCKED": "执行阻断",
+    }.get(str(status or ""), "状态待确认")
+
+
+def _execution_combo(execution: dict[str, Any]) -> str:
+    parts = ["审查"]
+    if bool((execution.get("ut") or {}).get("requested")):
+        parts.append("UT")
+    if bool((execution.get("tc") or {}).get("requested")):
+        parts.append("TC")
+    return " / ".join(parts)
+
+
+def _markdown_extension_state(kind: str, execution: dict[str, Any]) -> list[str]:
+    is_ut = kind == "ut"
+    title = "UT 覆盖率" if is_ut else "TC 真实执行"
+    status = _execution_status_label(execution.get("status"))
+    lines = [
+        f"本次未形成{title}指标，状态：**{status}**。",
+        "",
+        "| 项目 | 内容 |",
+        "| --- | --- |",
+        f"| 执行状态 | {status} |",
+        f"| 是否请求 | {'是' if execution.get('requested') else '否'} |",
+        f"| 请求来源 | {_table_cell(execution.get('requestSource') or '—')} |",
+    ]
+    progress = execution.get("progress")
+    if isinstance(progress, dict):
+        lines.append(
+            f"| 执行进度 | {progress.get('completed', 0)} / {progress.get('total', 0)} |"
+        )
+    if execution.get("message"):
+        lines.append(f"| 说明 | {_table_cell(execution['message'])} |")
+    evidence = execution.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("summary"):
+        lines.append(f"| 已保留证据 | {_table_cell(evidence['summary'])} |")
+        if evidence.get("evidencePath"):
+            lines.append(f"| 证据目录 | `{_table_cell(evidence['evidencePath'])}` |")
+    lines.append("")
+    if execution.get("status") == "SKIPPED_BY_USER":
+        source = str(execution.get("requestSource") or "")
+        if source == "config:enabledByDefault=false":
+            config_key = "execution.ut" if is_ut else "execution.tc"
+            lines.append(
+                f"本次运行配置将 `{config_key}.enabledByDefault` 设为 `false`，未请求执行。"
+            )
+        elif source.startswith("command:"):
+            flag = source.removeprefix("command:")
+            lines.append(f"本次触发通过 `{flag}` 显式关闭该增量能力。")
+        else:
+            lines.append("本次运行未请求该增量能力。")
+    else:
+        lines.append("本次已请求执行，但未形成完整、可验证的指标；不生成空图，也不写成 0%。")
+    lines.append("")
+    return lines
+
+
+def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
+    lines = ["## 03 UT 覆盖率", ""]
+    execution = data["execution"]["ut"]
+    ut = data.get("utData")
+    if execution["status"] != "COMPLETED" or not isinstance(ut, dict):
+        lines.extend(_markdown_extension_state("ut", execution))
+        return lines
+
+    aggregate = ut["aggregate"]
+    comparison = ut.get("comparison") if isinstance(ut.get("comparison"), dict) else {}
+    baseline = comparison.get("baseline") if isinstance(comparison.get("baseline"), dict) else {}
+    previous = comparison.get("previous") if isinstance(comparison.get("previous"), dict) else {}
+    lines.extend(
+        [
+            "### 核心指标 · 需求变更",
+            "",
+            "| 指标 | 当前 | 较基线 | 较上次 | 覆盖明细 |",
+            "| --- | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for label, prefix, unit in (
+        ("行覆盖率", "line", "行"),
+        ("分支覆盖率", "branch", "分支"),
+    ):
+        current_rate = aggregate.get(f"{prefix}Rate")
+        base_rate = (baseline.get("main") or {}).get(f"{prefix}Rate")
+        previous_rate = (previous.get("main") or {}).get(f"{prefix}Rate")
+        lines.append(
+            f"| {label} | {_rate_text(current_rate)} | "
+            f"{_delta_text(current_rate, base_rate)} | "
+            f"{_delta_text(current_rate, previous_rate)} | "
+            f"{aggregate.get(f'{prefix}Covered', 0)} / "
+            f"{aggregate.get(f'{prefix}Total', 0)} {unit}被覆盖 |"
+        )
+    lines.append("")
+    if baseline or previous:
+        lines.extend(
+            [
+                "> 较基线是指这批需求对比首次跑完的覆盖率。",
+                "> 较上次是指这批需求对比上次跑完的覆盖率。",
+                "",
+            ]
+        )
+
+    modules = ut["modules"]
+    lines.extend(
+        [
+            "### 执行范围与结果",
+            "",
+            "受影响模块的执行记录、单测结果与整模块覆盖率。",
+            "",
+            f"- **模块数**：{len(modules)} 个",
+            f"- **单测数**：{aggregate['testsTotal']} 项",
+            f"- **失败数**：{aggregate['testsFailed']} 项",
+            f"- **总耗时**：{aggregate['duration']}",
+            "",
+            "| 模块 / 仓库 | 执行记录 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+        ]
+    )
+    for module in modules:
+        actual = module["actual"]
+        tests = module["tests"]
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _table_cell(
+                        f"{module['name']} / {module.get('sublabel') or '—'}"
+                    ),
+                    _table_cell(
+                        f"{module['record']} · {module['evidencePath']}"
+                    ),
+                    _rate_text(actual.get("lineRate")),
+                    _rate_text(actual.get("branchRate")),
+                    str(tests["total"]),
+                    f"{tests['passed']} / {tests['failed']}",
+                    _table_cell(tests["duration"]),
+                    "已完成",
+                ]
+            )
+            + " |"
+        )
+    lines.append("")
+    failed = [str(module.get("failures") or "").strip() for module in modules if module["tests"]["failed"]]
+    failed = [item for item in failed if item]
+    if aggregate["testsFailed"]:
+        detail = "；".join(failed)
+        suffix = f"：{detail}" if detail else ""
+        lines.append(
+            f"单测失败 {aggregate['testsFailed']} 项{suffix}。"
+        )
+        lines.append("")
+    return lines
+
+
+def _tc_case_owner_label(case: dict[str, Any], meta: dict[str, Any]) -> str:
+    owner_map = meta.get("requirementOwners") or {}
+    owners: list[str] = []
+    for requirement in case["requirements"]:
+        value = str(owner_map.get(requirement) or "未指定")
+        if value not in owners:
+            owners.append(value)
+    return " / ".join(owners)
+
+
+def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
+    lines = ["## 04 TC 真实执行", ""]
+    execution = data["execution"]["tc"]
+    tc = data.get("tcData")
+    if execution["status"] != "COMPLETED" or not isinstance(tc, dict):
+        lines.extend(_markdown_extension_state("tc", execution))
+        return lines
+    if tc["totalCases"] == 0:
+        lines.extend(
+            [
+                "本次未发现可执行用例，状态：**已完成**。",
+                "",
+                f"阶段四文档 {tc['stage4Docs']} 份均通过规范校验，但用例数为 0；"
+                "本次不生成通过率、图表或明细。",
+                "",
+            ]
+        )
+        return lines
+
+    meta = data["meta"]
+    rate = tc["passed"] / tc["totalCases"] * 100
+    created = tc["createdObjects"]
+    retained = tc["retainedObjects"]
+    removed = max(0, created - retained)
+    extra = [
+        f"{tc['blocked']} 阻塞" if tc["blocked"] else "",
+        f"{tc['notRun']} 未执行" if tc["notRun"] else "",
+    ]
+    extra = [item for item in extra if item]
+    lines.extend(
+        [
+            "### 执行范围与结果",
+            "",
+            "阶段四文档全部用例由 ego-browser 真实执行；测试对象仅经业务 API 创建并保留。",
+            "",
+            "| 项目 | 结果 |",
+            "| --- | --- |",
+            f"| 阶段四文档 | {tc['stage4Docs']} 份 · {tc['plannedCases']} 条用例 |",
+            f"| 用例总数 | {tc['totalCases']} 条（无优先级筛选） |",
+            f"| TC 通过率 | **{rate:.1f}%** · {tc['passed']} 通过 / {tc['failed']} 失败"
+            + (f" / {' / '.join(extra)}" if extra else "")
+            + " |",
+            f"| API 造数 | {tc['apiCapabilities']} 个 API · 创建 {created} 个对象 · "
+            f"保留 {retained} · 移除 {removed} · 直接写库 {tc['directWrites']} 次 |",
+            f"| 执行证据 | {tc['screenshots']} 张截图 · {tc['browserLogs']} 份浏览器日志 · "
+            f"{tc['readOnlyAssertions']} 次只读断言 |",
+            f"| TaskSpace 会话 | `{_table_cell(tc['session'])}` |",
+            f"| 测试数据前缀 | `{_table_cell(tc['objectPrefix'])}` |",
+            f"| 证据目录 | `{_table_cell(tc['evidencePath'])}` |",
+            "",
+            "### 用例执行明细",
+            "",
+            "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    status_label = {
+        "passed": "通过",
+        "failed": "失败",
+        "blocked": "阻塞",
+        "not_run": "未执行",
+    }
+    default_notes = {
+        "passed": "实际结果与阶段四预期一致",
+        "failed": "实际结果与阶段四预期不一致",
+        "blocked": "执行前置未满足，未形成有效断言",
+        "not_run": "本次未进入执行",
+    }
+    for case in tc["cases"]:
+        status = case["status"]
+        note = case.get("note") or default_notes[status]
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _table_cell(case["id"]),
+                    _table_cell(" / ".join(case["requirements"])),
+                    _table_cell(case["priority"]),
+                    _table_cell(f"{case['title']}；{note}"),
+                    _table_cell(_tc_case_owner_label(case, meta)),
+                    _table_cell(case["data"]),
+                    status_label[status],
+                    _table_cell(
+                        f"{case['evidence']} · {case['duration']}"
+                    ),
+                ]
+            )
+            + " |"
+        )
+    lines.append("")
+    return lines
+
+
 def render_markdown(data: dict[str, Any]) -> str:
     meta = data["meta"]
     requirements = meta["requirements"]
@@ -986,10 +2060,42 @@ def render_markdown(data: dict[str, Any]) -> str:
     stages_present = [
         stage for stage in STAGES if any(doc["stage"] == stage for doc in documents)
     ]
+    ut_execution = data["execution"]["ut"]
+    tc_execution = data["execution"]["tc"]
+    if ut_execution["status"] == "COMPLETED" and isinstance(data.get("utData"), dict):
+        ut_aggregate = data["utData"]["aggregate"]
+        ut_summary = (
+            f"行 {_rate_text(ut_aggregate.get('lineRate'))} · "
+            f"分支 {_rate_text(ut_aggregate.get('branchRate'))}"
+        )
+        ut_note = (
+            f"{len(data['utData']['modules'])} 个模块 · "
+            f"{ut_aggregate['testsTotal']} 项单测 · {ut_aggregate['testsFailed']} 项失败 · "
+            f"{ut_aggregate['duration']}"
+        )
+    else:
+        ut_summary = "未生成指标"
+        ut_note = _execution_status_label(ut_execution["status"])
+    if tc_execution["status"] == "COMPLETED" and isinstance(data.get("tcData"), dict):
+        tc = data["tcData"]
+        if tc["totalCases"]:
+            tc_rate = tc["passed"] / tc["totalCases"] * 100
+            tc_summary = f"{tc_rate:.1f}%"
+            tc_note = (
+                f"{tc['totalCases']} 条用例 · {tc['passed']} 通过 · "
+                f"{tc['failed']} 失败"
+            )
+        else:
+            tc_summary = "无可执行用例"
+            tc_note = f"{tc['stage4Docs']} 份阶段四文档 · 0 条用例"
+    else:
+        tc_summary = "未生成指标"
+        tc_note = _execution_status_label(tc_execution["status"])
     lines: list[str] = []
     lines.append(f"# {meta['requirementKey']} AI审查报告")
     lines.append("")
-    tag = meta.get("reportTag") or ""
+    execution_combo = _execution_combo(data["execution"])
+    tag = meta.get("reportTag") or f"V6 · {execution_combo}"
     lines.append("> Cumora · 需求评审" + (f" · {tag}" if tag else ""))
     lines.append("")
     lines.append("| 项目 | 内容 |")
@@ -1000,6 +2106,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| 覆盖范围 | {total_doc_count} 份文档 · {changed_repos} 仓库 · "
         f"{meta['commits']} 提交 · {meta['files']} 文件 |"
     )
+    lines.append(f"| 执行组合 | {execution_combo} |")
     lines.append("")
     lines.append("## 01 审查概览")
     lines.append("")
@@ -1017,12 +2124,10 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| 需人工决策 | **{decision_count} 项** | 需确认业务口径、归属或数据策略 |"
     )
     lines.append(
-        f"| 评审文档 | **{total_doc_count} 份** | {len(stages_present)} 个阶段 · "
-        f"{len(documents)} 份阶段文档 + {len(source_documents)} 份源需求 |"
+        f"| UT覆盖率 | **{_table_cell(ut_summary)}** | {_table_cell(ut_note)} |"
     )
     lines.append(
-        f"| 代码范围 | **{changed_repos}/{len(meta['repos'])} 仓有变更** | "
-        f"{meta['commits']} 个提交 · {meta['files']} 个文件 |"
+        f"| TC通过率 | **{_table_cell(tc_summary)}** | {_table_cell(tc_note)} |"
     )
     lines.append("")
     lines.append("### 严重度分布")
@@ -1158,7 +2263,9 @@ def render_markdown(data: dict[str, Any]) -> str:
             lines.append("")
             for issue in group:
                 lines.extend(_markdown_issue_detail(issue, meta))
-    lines.append("## 03 评审范围")
+    lines.extend(_markdown_ut_section(data))
+    lines.extend(_markdown_tc_section(data))
+    lines.append("## 05 评审范围")
     lines.append("")
     lines.append("文档评审覆盖源需求与阶段一至四，代码评审按四个视角汇总。")
     lines.append("")
@@ -1314,7 +2421,7 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("Cumora 需求审查 · v5 固定报告模板")
+    lines.append("Cumora 需求审查 · v6 固定报告模板")
     lines.append("")
     lines.append(meta.get("footerNote") or "本报告仅呈现审查数据，最终处置由人工判断。")
     return "\n".join(lines).rstrip() + "\n"
@@ -1370,14 +2477,34 @@ def _markdown_issue_detail(issue: dict[str, Any], meta: dict[str, Any]) -> list[
 
 def render_html(data: dict[str, Any]) -> str:
     template_path = TEMPLATE_DIR / "report.template.html"
-    if not template_path.is_file():
-        raise ReviewError(f"HTML template not found: {template_path}")
+    css_path = TEMPLATE_DIR / "report.v6.css"
+    js_path = TEMPLATE_DIR / "report.v6.js"
+    for asset in (template_path, css_path, js_path):
+        if not asset.is_file():
+            raise ReviewError(f"HTML template asset not found: {asset}")
     template = template_path.read_text(encoding="utf-8")
     marker = "__REPORT_DATA__"
     if template.count(marker) != 1:
         raise ReviewError("HTML template must contain exactly one __REPORT_DATA__ placeholder")
+    for asset_marker in ("/* __V6_CSS__ */", "/* __V6_JS__ */"):
+        if template.count(asset_marker) != 1:
+            raise ReviewError(
+                f"HTML template must contain exactly one {asset_marker} placeholder"
+            )
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
-    return template.replace(marker, payload)
+    html = template
+    html = html.replace(
+        "/* __V6_CSS__ */",
+        css_path.read_text(encoding="utf-8").strip(),
+        1,
+    )
+    html = html.replace(
+        "/* __V6_JS__ */",
+        js_path.read_text(encoding="utf-8").strip(),
+        1,
+    )
+    html = html.replace(marker, payload, 1)
+    return html
 
 
 def validate_and_render_report(

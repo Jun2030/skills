@@ -1,0 +1,2494 @@
+from __future__ import annotations
+
+import copy
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import review_report as report  # noqa: E402
+import review_stage4 as stage4  # noqa: E402
+import review_tc_env as tc_env  # noqa: E402
+import review_tc_runner as tc_runner  # noqa: E402
+
+
+RUN_ID = "20261222-163654-abcdef0"
+DOC_PATH = "docs/web_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"
+API_PATH = "/api/warehouse/add"
+
+
+def process_alive(pid: int) -> bool:
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stage4_document_text(cases: list[dict[str, str]]) -> str:
+    rows: list[str] = []
+    for case in cases:
+        cells = [
+            case.get("id", "TC-001"),
+            case.get("feature", "仓储管理"),
+            case.get("requirements", "4187"),
+            case.get("title", "正常创建后列表可见"),
+            case.get("priority", "P0"),
+            case.get("precondition", "1. 已登录测试环境"),
+            case.get("testData", "仓库：测试仓"),
+            case.get("steps", "1. 打开仓库页面<br>2. 点击新增"),
+            case.get("expected", "1. 页面提示创建成功<br>2. 列表可见"),
+        ]
+        rows.append("| " + " | ".join(cells) + " |")
+    lines = [
+        "---",
+        "requirements:",
+        "  - 4187",
+        "---",
+        "# 阶段四-测试用例文档",
+        "",
+        "## 版本变更日志",
+        "",
+        "| 文档版本 | 更新时间 | 变更内容 | 新增 | 修改 | 删除 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| V1.0.0 | 2026-12-22 10:00 | 初版 | {len(cases)} | 0 | 0 |",
+        "",
+        "## 用例清单",
+        "",
+        "| 用例编号 | 功能模块 | 所属需求 | 用例标题 | 优先级 | 前置条件 | 测试数据 | 操作步骤 | 预期结果 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        *rows,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def make_manifest(run_dir: Path, snapshot: Path) -> dict:
+    return {
+        "run_id": RUN_ID,
+        "schema_version": "6.0",
+        "spec_version": "6.0",
+        "timezone": "Asia/Shanghai",
+        "scope": {"requirements": ["4187"], "requirement_key": "4187"},
+        "execution": {
+            "ut": {"requested": False, "requestSource": "command:--no-ut"},
+            "tc": {"requested": True, "requestSource": "default"},
+        },
+        "repos": [
+            {
+                "name": "sekeuitest",
+                "kind": "documentation",
+                "snapshot_sha": "1" * 40,
+                "snapshot_path": str(snapshot),
+                "is_document_repo": True,
+            },
+            {
+                "name": "recircle-platform",
+                "kind": "backend",
+                "snapshot_sha": "2" * 40,
+                "snapshot_path": str(snapshot.parent / "recircle-platform"),
+                "is_document_repo": False,
+            },
+        ],
+        "paths": {"run_dir": str(run_dir)},
+    }
+
+
+def make_environment(root: Path) -> tc_env.TcEnvironment:
+    snapshot = root / "sekeuitest"
+    config_dir = snapshot / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "v1_test.yml").write_text(
+        "\n".join(
+            [
+                "v1web:",
+                "  base_url: https://test.example.com",
+                "  company_name: 示例公司",
+                "v1app:",
+                "  base_url: https://apptest.example.com",
+                "user:",
+                '  user_phone: "fake-phone-001"',
+                '  passwd: "user-secret-987"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    db_config = root / "test-db.json"
+    db_config.write_text(
+        json.dumps(
+            {
+                "environment": "test",
+                "driver": "mysql",
+                "readOnlyByDefault": True,
+                "host": "127.0.0.1",
+                "port": 3306,
+                "user": "ro_user",
+                "passwd": "db-secret-321",
+                "database": "test_db",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return tc_env.load_tc_environment(snapshot, db_config)
+
+
+def make_capabilities(
+    *,
+    capability_id: str = f"POST {API_PATH}",
+    fields: tuple[str, ...] = ("name", "code"),
+    query_fields: tuple[str, ...] = (),
+) -> dict:
+    return {
+        "schemaVersion": "6.0",
+        "candidateCount": 2,
+        "allowedCount": 1,
+        "policy": "auto-discovery+deterministic-rules+fail-closed",
+        "environment": {"webOrigin": "https://test.example.com"},
+        "allowed": [
+            {
+                "id": capability_id,
+                "method": "POST",
+                "path": API_PATH,
+                "intent": "create",
+                "allowed": True,
+                "reasons": [],
+                "bodyType": "WarehouseAddRequest",
+                "fields": [{"name": name, "type": "String"} for name in fields],
+                "queryFields": [
+                    {"name": name, "type": "String"} for name in query_fields
+                ],
+                "corroborated": True,
+                "source": {
+                    "repo": "recircle-platform",
+                    "path": "src/main/java/WarehouseController.java",
+                    "line": 12,
+                    "className": "WarehouseController",
+                    "methodName": "add",
+                },
+            }
+        ],
+        "blocked": [
+            {
+                "id": "POST /api/warehouse/delete",
+                "method": "POST",
+                "path": "/api/warehouse/delete",
+                "allowed": False,
+                "reasons": ["DESTRUCTIVE_OR_ACCOUNT_ACTION"],
+            }
+        ],
+    }
+
+
+def build_case_fixture(
+    root: Path,
+    case_rows: list[dict[str, str]],
+    actions_by_id: dict[str, dict],
+) -> tuple[Path, Path, dict, dict, Path, tc_env.TcEnvironment]:
+    snapshot = root / "sekeuitest"
+    run_dir = root / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    doc_file = snapshot / DOC_PATH
+    doc_file.parent.mkdir(parents=True, exist_ok=True)
+    doc_file.write_text(stage4_document_text(case_rows), encoding="utf-8")
+    parsed = stage4.parse_stage4_documents(
+        snapshot,
+        [{"path": DOC_PATH}],
+        ["4187"],
+    )
+    if not parsed["valid"]:
+        raise AssertionError(parsed["errors"])
+    plan = stage4.compile_tc_plan(
+        parsed=parsed,
+        actions_payload={"cases": actions_by_id},
+        run_id=RUN_ID,
+        requirement_key_value="4187",
+        generated_at="2026-12-22 16:36:54",
+        object_prefix=f"RV6-{RUN_ID}-",
+        session_name=f"rv6-{RUN_ID}",
+    )
+    tc_runner.write_json(run_dir / "tc-plan.json", plan)
+    manifest = make_manifest(run_dir, snapshot)
+    environment = make_environment(root)
+    return snapshot, run_dir, plan, manifest, doc_file, environment
+
+
+def make_fake_browser(
+    root: Path,
+    *,
+    secret_blob: str = "",
+) -> list[str]:
+    script = root / "fake_browser.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import sys",
+                "from pathlib import Path",
+                "",
+                f"SECRET_BLOB = {json.dumps(secret_blob, ensure_ascii=False)}",
+                "request = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))",
+                "action = request['action']",
+                "kind = action['type']",
+                "case_id = request['caseId']",
+                "print('fake-browser session=' + request['session'] + ' case=' + case_id)",
+                "print('fake-browser secret=' + SECRET_BLOB)",
+                "if kind == 'fill':",
+                "    print('fill-value=' + str(action.get('value', '')))",
+                "if kind == 'click' and action.get('target') == '#browser-error':",
+                "    print('TC_RUNNER_RESULT ' + json.dumps({'ok': False, 'error': '按钮不可点击'}))",
+                "    raise SystemExit(0)",
+                "if kind == 'click' and action.get('target') == '#crash-process':",
+                "    raise SystemExit(3)",
+                "result = {'ok': True}",
+                "if kind == 'screenshot':",
+                "    path = Path(action['path'])",
+                "    path.parent.mkdir(parents=True, exist_ok=True)",
+                "    path.write_bytes(b'\\x89PNG\\r\\n\\x1a\\nfake-shot')",
+                "    result = {'ok': True, 'path': str(path)}",
+                "elif kind == 'assertSelector' and action.get('target') == 'webOrigin':",
+                "    result = {'ok': True, 'matched': 1}",
+                "elif kind == 'snapshot':",
+                "    result = {'ok': True, 'snapshot': '页面快照 创建成功 ' + SECRET_BLOB}",
+                "elif kind == 'assertText':",
+                "    actual = '页面文本 创建成功'",
+                "    result = {'ok': True, 'actual': actual}",
+                "elif kind == 'assertSelector':",
+                "    if action.get('target') == '#missing':",
+                "        result = {'ok': False, 'error': '元素不存在'}",
+                "    else:",
+                "        result = {'ok': True, 'matched': 1}",
+                "print('TC_RUNNER_RESULT ' + json.dumps(result, ensure_ascii=False))",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return [sys.executable, str(script)]
+
+
+class FakeApi:
+    def __init__(self, *, list_total: int = 1) -> None:
+        self.calls: list[dict] = []
+        self.login_calls = 0
+        self.token = "api-token-xyz"
+        self.menu_url = "/dashboard"
+        self.menu_token = "menu-token-abc"
+        self.list_total = list_total
+
+    def login(self, environment: tc_env.TcEnvironment) -> dict:
+        self.login_calls += 1
+        return {
+            "token": self.token,
+            "menu_url": self.menu_url,
+            "menu_token": self.menu_token,
+        }
+
+    def request(
+        self,
+        environment: tc_env.TcEnvironment,
+        token: str,
+        *,
+        method: str,
+        path: str,
+        body=None,
+        query=None,
+        headers=None,
+        timeout: int = 30,
+    ) -> dict:
+        self.calls.append(
+            {
+                "method": method,
+                "path": path,
+                "body": body,
+                "query": query,
+                "headers": headers,
+                "token": token,
+            }
+        )
+        if method == "POST" and path == API_PATH:
+            return {"status": 200, "json": {"success": True, "data": {"id": "OBJ-1"}}}
+        if method == "GET" and path == "/api/warehouse/list":
+            return {
+                "status": 200,
+                "json": {"success": True, "data": {"total": self.list_total, "items": []}},
+            }
+        return {"status": 404, "json": {"success": False, "message": "not found"}}
+
+
+class FakeDb:
+    def __init__(self, rows: list[dict] | None = None) -> None:
+        self.calls: list[str] = []
+        self.rows = rows if rows is not None else [{"status": "enabled", "name": "x"}]
+
+    def query(self, environment: tc_env.TcEnvironment, sql: str):
+        self.calls.append(sql)
+        return list(self.rows)
+
+
+def assert_tc_schema(test: unittest.TestCase, data: dict) -> None:
+    errors: list[str] = []
+    report._validate_tc_data(data, errors, {"4187"})
+    test.assertEqual(errors, [])
+
+
+class PureHelperTests(unittest.TestCase):
+    def test_template_resolution_and_missing_variable(self) -> None:
+        variables = {
+            "objectKey": "RV6-run-TC-001-1",
+            "env": {"phone": "fake-phone-001", "webOrigin": "https://test.example.com"},
+            "order": {"id": "OBJ-9", "key": "RV6-key"},
+        }
+        resolved = tc_runner.resolve_templates(
+            {
+                "name": "{{objectKey}}",
+                "phone": "{{env.phone}}",
+                "nested": "prefix-{{order.id}}",
+                "exact": "{{order}}",
+                "list": ["{{order.id}}"],
+            },
+            variables,
+        )
+        self.assertEqual(resolved["name"], "RV6-run-TC-001-1")
+        self.assertEqual(resolved["phone"], "fake-phone-001")
+        self.assertEqual(resolved["nested"], "prefix-OBJ-9")
+        self.assertEqual(resolved["exact"], "OBJ-9")
+        self.assertEqual(resolved["list"], ["OBJ-9"])
+        with self.assertRaises(tc_runner.TemplateResolutionError):
+            tc_runner.resolve_templates("{{missing.value}}", variables)
+
+    def test_redaction_and_url_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            environment = make_environment(root)
+            text = (
+                f"phone={environment.user_phone} "
+                f"db={environment.test_db['passwd']} token=api-token-xyz "
+                "Authorization: Bearer abc.def"
+            )
+            redacted = tc_runner.redact_text(
+                environment,
+                text,
+                ["api-token-xyz"],
+            )
+            self.assertNotIn(environment.user_phone, redacted)
+            self.assertNotIn("db-secret-321", redacted)
+            self.assertNotIn("api-token-xyz", redacted)
+            self.assertNotIn("abc.def", redacted)
+            self.assertIn("[REDACTED]", redacted)
+            structured = json.dumps(
+                {
+                    "passwd": "quoted-secret-value",
+                    "nested": {"token": "quoted-token-value"},
+                    "authorization": "Bearer quoted-bearer",
+                    "safe": "keep-visible",
+                }
+            )
+            structured_redacted = tc_runner.redact_text(environment, structured)
+            for secret in (
+                "quoted-secret-value",
+                "quoted-token-value",
+                "quoted-bearer",
+            ):
+                self.assertNotIn(secret, structured_redacted)
+            self.assertIn("keep-visible", structured_redacted)
+
+            url = tc_runner.resolve_browser_url(
+                {"path": "/warehouse"},
+                environment,
+            )
+            self.assertEqual(url, "https://test.example.com/warehouse")
+            app_url = tc_runner.resolve_browser_url(
+                {"path": "/home", "origin": "app"},
+                environment,
+            )
+            self.assertEqual(app_url, "https://apptest.example.com/home")
+            with self.assertRaises(tc_runner.PlanValidationError):
+                tc_runner.resolve_browser_url(
+                    {"url": "https://evil.example.org/steal"},
+                    environment,
+                )
+            with self.assertRaises(tc_runner.PlanValidationError):
+                tc_runner.resolve_browser_url(
+                    {"url": "javascript:alert(1)"},
+                    environment,
+                )
+
+    def test_api_and_db_assertion_evaluation(self) -> None:
+        ok, message = tc_runner.evaluate_api_assertion(
+            {"status": 200, "json": {"success": True, "data": {"total": 2, "items": [{"id": 1}]}}},
+            {"expectStatus": 200, "expectJson": {"success": True, "data": {"total": 2}}},
+        )
+        self.assertTrue(ok, message)
+        ok, message = tc_runner.evaluate_api_assertion(
+            {"status": 500, "json": {}},
+            {"expectStatus": [200, 201]},
+        )
+        self.assertFalse(ok)
+        self.assertIn("状态码", message)
+        ok, message = tc_runner.evaluate_api_assertion(
+            {"status": 200, "json": {"data": {"total": 0}}},
+            {"expectJson": {"data": {"total": 1}}},
+        )
+        self.assertFalse(ok)
+
+        rows = [{"status": "enabled", "name": "x"}]
+        ok, _ = tc_runner.evaluate_db_assertion(
+            rows,
+            {
+                "expectRowCount": 1,
+                "expectFirst": {"status": "enabled"},
+                "expectContains": {"name": "x"},
+            },
+        )
+        self.assertTrue(ok)
+        ok, message = tc_runner.evaluate_db_assertion(
+            rows,
+            {"expectFirst": {"status": "disabled"}},
+        )
+        self.assertFalse(ok)
+        self.assertIn("expectFirst", message)
+
+    def test_capability_normalization_fails_closed(self) -> None:
+        capability_set = tc_runner.normalize_capability_set(make_capabilities())
+        self.assertEqual(capability_set.allowed_count, 1)
+        self.assertIn(f"POST {API_PATH}", capability_set.index)
+        self.assertIn("POST /api/warehouse/delete", capability_set.blocked_ids)
+        index_style = tc_runner.normalize_capability_set(
+            {
+                "POST /api/x/add": {
+                    "id": "POST /api/x/add",
+                    "method": "POST",
+                    "path": "/api/x/add",
+                    "allowed": True,
+                    "fields": [{"name": "name", "type": "String"}],
+                },
+                "POST /api/x/delete": {
+                    "id": "POST /api/x/delete",
+                    "method": "POST",
+                    "path": "/api/x/delete",
+                    "allowed": False,
+                },
+            }
+        )
+        self.assertIn("POST /api/x/add", index_style.index)
+        self.assertIn("POST /api/x/delete", index_style.blocked_ids)
+
+    def test_select_menu_context_uses_longest_prefix_and_nested_children(self) -> None:
+        user_info = {
+            "appList": [
+                {
+                    "menuList": [
+                        {
+                            "menuUrl": "/warehouse",
+                            "menuToken": "root-token",
+                            "childList": [
+                                {
+                                    "menuUrl": "/warehouse/detail/",
+                                    "menuToken": "child-token",
+                                }
+                            ],
+                        },
+                    ]
+                }
+            ]
+        }
+        self.assertEqual(
+            tc_runner.select_menu_context(user_info, "/warehouse/detail/1"),
+            ("/warehouse/detail", "child-token", ""),
+        )
+        self.assertEqual(
+            tc_runner.select_menu_context(user_info, "/warehouse/list"),
+            ("/warehouse", "root-token", ""),
+        )
+        self.assertEqual(
+            tc_runner.select_menu_context(user_info, "/unknown"),
+            ("", "", "MENU_CONTEXT_NOT_FOUND"),
+        )
+        self.assertEqual(
+            tc_runner.select_menu_context(None, "/warehouse"),
+            ("", "", "USER_INFO_MISSING"),
+        )
+
+
+class ExecuteTcPlanTests(unittest.TestCase):
+    def test_full_execution_with_actions_assertions_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "正常创建后列表可见"}]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "alias": "warehouse",
+                            "body": {
+                                "name": "{{objectKey}}",
+                                "code": "{{objectKey}}",
+                            },
+                        }
+                    ],
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse/add"},
+                        {"type": "fill", "selector": "#name", "value": "{{objectKey}}"},
+                        {"type": "fill", "selector": "#phone", "value": "{{env.phone}}"},
+                        {"type": "click", "selector": "button.save"},
+                        {"type": "select", "selector": "select#status", "value": "enabled"},
+                        {"type": "wait", "selector": ".toast", "state": "visible", "timeout": 5000},
+                        {"type": "press", "key": "Enter"},
+                        {"type": "wait", "ms": 1},
+                        {"type": "snapshot"},
+                        {"type": "screenshot", "name": "created"},
+                        {"type": "assertText", "text": "创建成功"},
+                        {"type": "assertSelector", "selector": ".toast"},
+                    ],
+                    "apiAssertions": [
+                        {
+                            "method": "GET",
+                            "path": "/api/warehouse/list",
+                            "query": {"keyword": "{{objectKey}}"},
+                            "expectStatus": 200,
+                            "expectJson": {"success": True, "data": {"total": 1}},
+                        }
+                    ],
+                    "dbAssertions": [
+                        {
+                            "sql": "SELECT status FROM warehouse WHERE name = 'x'",
+                            "expectRowCount": 1,
+                            "expectFirst": {"status": "enabled"},
+                        }
+                    ],
+                    "dataSummary": "API · 1 个仓库",
+                }
+            }
+            snapshot, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            credentials = environment.browser_credentials()
+            user_secret = next(
+                value
+                for key, value in credentials.items()
+                if key not in {"phone", "companyName"}
+            )
+            configured_secret = "".join(("configured", "-", "secret", "-", "value"))
+            secret_blob = " ".join(
+                [
+                    environment.user_phone,
+                    user_secret,
+                    environment.test_db["passwd"],
+                    configured_secret,
+                ]
+            )
+            browser_command = make_fake_browser(root, secret_blob=secret_blob)
+            api = FakeApi()
+            db = FakeDb()
+
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=browser_command,
+                timeout_seconds=30,
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+                db_query_runner=db.query,
+                extra_secrets=[configured_secret],
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["message"], "")
+            self.assertEqual(result["progress"], {"completed": 1, "total": 1})
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["stage4Docs"], 1)
+            self.assertEqual(data["plannedCases"], 1)
+            self.assertEqual(data["totalCases"], 1)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["failed"], 0)
+            self.assertEqual(data["blocked"], 0)
+            self.assertEqual(data["apiCapabilities"], 1)
+            self.assertEqual(data["createdObjects"], 1)
+            self.assertEqual(data["retainedObjects"], 1)
+            self.assertEqual(data["directWrites"], 0)
+            self.assertEqual(data["readOnlyAssertions"], 4)
+            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["browserLogs"], 1)
+            self.assertEqual(data["session"], f"rv6-{RUN_ID}")
+            self.assertEqual(data["objectPrefix"], f"RV6-{RUN_ID}-")
+            self.assertEqual(data["evidencePath"], f".data/evidence/tc/{RUN_ID}/")
+            case = data["cases"][0]
+            self.assertEqual(case["id"], "TC-001")
+            self.assertEqual(case["status"], "passed")
+            self.assertEqual(case["data"], "API · 1 个仓库")
+            self.assertTrue(case["evidence"])
+            self.assertNotIn("note", case)
+
+            self.assertEqual(api.login_calls, 1)
+            fixture_calls = [call for call in api.calls if call["method"] == "POST"]
+            self.assertEqual(len(fixture_calls), 1)
+            self.assertEqual(fixture_calls[0]["path"], API_PATH)
+            for call in api.calls:
+                self.assertEqual(
+                    call["headers"],
+                    {
+                        "X-Menu-Url": api.menu_url,
+                        "X-Menu-Token": api.menu_token,
+                    },
+                )
+            self.assertEqual(
+                fixture_calls[0]["body"],
+                {
+                    "name": f"RV6-{RUN_ID}-TC-001-1",
+                    "code": f"RV6-{RUN_ID}-TC-001-1",
+                },
+            )
+            list_calls = [call for call in api.calls if call["method"] == "GET"]
+            self.assertEqual(list_calls[0]["query"]["keyword"], f"RV6-{RUN_ID}-TC-001-1")
+            self.assertEqual(len(db.calls), 1)
+            self.assertTrue(db.calls[0].startswith("SELECT "))
+            self.assertIn("LIMIT 20", db.calls[0])
+
+            evidence_root = run_dir / "evidence" / "tc" / RUN_ID
+            case_dir = evidence_root / "TC-001"
+            shot = case_dir / "screenshots" / "TC-001-10.png"
+            self.assertTrue(shot.is_file())
+            self.assertGreater(shot.stat().st_size, 0)
+            for name in ("browser.log", "api.log", "db.log"):
+                self.assertTrue((case_dir / name).is_file(), name)
+            browser_log = (case_dir / "browser.log").read_text(encoding="utf-8")
+            self.assertIn("https://test.example.com/warehouse/add", browser_log)
+            self.assertIn("[REDACTED]", browser_log)
+            snapshot_log = (case_dir / "snapshots" / "TC-001-09.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("[REDACTED]", snapshot_log)
+            result_file = run_dir / "tc-result.json"
+            self.assertTrue(result_file.is_file())
+            self.assertEqual(
+                json.loads(result_file.read_text(encoding="utf-8")),
+                result,
+            )
+            persisted = json.dumps(result, ensure_ascii=False)
+            for secret in (
+                environment.user_phone,
+                user_secret,
+                environment.test_db["passwd"],
+                configured_secret,
+                api.token,
+                api.menu_token,
+            ):
+                self.assertNotIn(secret, persisted)
+                self.assertNotIn(secret, browser_log)
+                self.assertNotIn(secret, snapshot_log)
+            for log_file in case_dir.glob("*.log"):
+                text = log_file.read_text(encoding="utf-8")
+                for secret in (
+                    environment.user_phone,
+                    user_secret,
+                    environment.test_db["passwd"],
+                    configured_secret,
+                    api.token,
+                    api.menu_token,
+                ):
+                    self.assertNotIn(secret, text, log_file.name)
+
+    def test_failed_case_continues_and_extension_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "通过用例"},
+                {"id": "TC-002", "title": "断言失败用例", "priority": "P1"},
+            ]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "dataSummary": "无造数",
+                },
+                "TC-002": {
+                    "browser": [
+                        {"type": "screenshot", "name": "before"},
+                        {"type": "assertText", "text": "不会出现的文案"},
+                    ],
+                    "dataSummary": "无造数",
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            browser_command = make_fake_browser(root)
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=browser_command,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["failed"], 1)
+            self.assertEqual(data["blocked"], 0)
+            self.assertEqual(data["totalCases"], 2)
+            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["browserLogs"], 2)
+            self.assertEqual(data["readOnlyAssertions"], 2)
+            self.assertEqual(data["cases"][0]["status"], "passed")
+            self.assertEqual(data["cases"][1]["status"], "failed")
+            self.assertIn("assertText", data["cases"][1]["note"])
+            self.assertTrue(
+                (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "TC-002"
+                    / "screenshots"
+                    / "TC-002-01.png"
+                ).is_file()
+            )
+
+    def test_blocked_reason_case_does_not_run_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "前置不满足"}]
+            actions = {
+                "TC-001": {
+                    "blockedReason": "缺少可用测试账号",
+                    "browser": [],
+                    "dataSummary": "无造数",
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["browserLogs"], 0)
+            self.assertEqual(data["cases"][0]["status"], "blocked")
+            self.assertIn("缺少可用测试账号", data["cases"][0]["note"])
+            self.assertEqual(data["cases"][0]["evidence"], "无执行证据")
+
+    def test_fixture_capability_blocked_and_unknown_field_closed(self) -> None:
+        scenarios = [
+            (
+                {
+                    "fixture": {
+                        "capability": "POST /api/warehouse/forbidden",
+                        "body": {"name": "{{objectKey}}"},
+                    },
+                    "expected_note": "API_CAPABILITY_NOT_ALLOWED",
+                },
+                {
+                    "fixture": {
+                        "capability": f"POST {API_PATH}",
+                        "body": {"name": "{{objectKey}}", "evil": "x"},
+                    },
+                    "expected_note": "FIXTURE_FIELD_NOT_ALLOWED",
+                },
+            ),
+            (
+                {
+                    "fixture": {
+                        "capability": "POST /api/warehouse/delete",
+                        "body": {"name": "{{objectKey}}"},
+                    },
+                    "expected_note": "API_CAPABILITY_BLOCKED",
+                },
+                None,
+            ),
+        ]
+        for pair in scenarios:
+            for scenario in pair:
+                if scenario is None:
+                    continue
+                with self.subTest(note=scenario["expected_note"]), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    cases = [{"id": "TC-001", "title": "造数准入"}]
+                    actions = {
+                        "TC-001": {
+                            "fixtures": [scenario["fixture"]],
+                            "browser": [{"type": "assertText", "text": "创建成功"}],
+                        }
+                    }
+                    _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                        root, cases, actions
+                    )
+                    api = FakeApi()
+                    db = FakeDb()
+                    result = tc_runner.execute_tc_plan(
+                        run_dir,
+                        manifest,
+                        plan,
+                        make_capabilities(),
+                        environment,
+                        browser_command=make_fake_browser(root),
+                        ui_login_fn=api.login,
+                        api_request_fn=api.request,
+                        db_query_runner=db.query,
+                    )
+                    self.assertEqual(result["status"], "COMPLETED")
+                    data = result["data"]
+                    assert_tc_schema(self, data)
+                    self.assertEqual(data["blocked"], 1)
+                    self.assertEqual(data["createdObjects"], 0)
+                    self.assertEqual(data["screenshots"], 0)
+                    self.assertEqual(data["directWrites"], 0)
+                    self.assertIn(scenario["expected_note"], data["cases"][0]["note"])
+                    self.assertEqual(api.login_calls, 0)
+                    self.assertEqual(api.calls, [])
+
+    def test_browser_unavailable_blocks_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "浏览器缺失"}]
+            actions = {"TC-001": {"browser": [{"type": "goto", "path": "/warehouse"}]}}
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=["definitely-missing-ego-browser-command-xyz"],
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("BROWSER_UNAVAILABLE", result["message"])
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["totalCases"], 1)
+            self.assertEqual(data["plannedCases"], 1)
+            self.assertEqual(data["notRun"], 1)
+            self.assertEqual(len(data["cases"]), 1)
+            self.assertEqual(data["cases"][0]["id"], "TC-001")
+            self.assertEqual(data["cases"][0]["status"], "not_run")
+            self.assertEqual(
+                json.loads((run_dir / "tc-result.json").read_text(encoding="utf-8")),
+                result,
+            )
+            self.assertEqual(result["progress"], {"completed": 0, "total": 1})
+            self.assertEqual(api.login_calls, 0)
+            self.assertTrue((run_dir / "tc-result.json").is_file())
+            self.assertFalse(
+                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+            )
+
+    def test_zero_cases_completes_without_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases: list[dict[str, str]] = []
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, {}
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=["definitely-missing-ego-browser-command-xyz"],
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["plannedCases"], 0)
+            self.assertEqual(data["totalCases"], 0)
+            self.assertEqual(data["cases"], [])
+            self.assertEqual(data["directWrites"], 0)
+
+    def test_api_and_db_assertion_mismatch_fail_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "API 断言失败"},
+                {"id": "TC-002", "title": "DB 断言失败", "priority": "P1"},
+            ]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "apiAssertions": [
+                        {
+                            "method": "GET",
+                            "path": "/api/warehouse/list",
+                            "expectJson": {"data": {"total": 99}},
+                        }
+                    ],
+                },
+                "TC-002": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "dbAssertions": [
+                        {
+                            "sql": "SELECT status FROM warehouse",
+                            "expectFirst": {"status": "enabled"},
+                        }
+                    ],
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi(list_total=1)
+            db = FakeDb([{"status": "disabled"}])
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+                db_query_runner=db.query,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 0)
+            self.assertEqual(data["failed"], 2)
+            self.assertIn("API 断言响应 JSON", data["cases"][0]["note"])
+            self.assertIn("DB 断言 expectFirst", data["cases"][1]["note"])
+            self.assertEqual(data["readOnlyAssertions"], 4)
+            self.assertEqual(data["directWrites"], 0)
+
+
+class PlanValidationTests(unittest.TestCase):
+    def test_partial_execution_keeps_evidence_and_marks_remaining_not_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "已完成用例"},
+                {"id": "TC-002", "title": "异常中断用例", "priority": "P1"},
+                {"id": "TC-003", "title": "未进入执行用例", "priority": "P2"},
+            ]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {"name": "{{objectKey}}", "code": "{{objectKey}}"},
+                        }
+                    ],
+                    "browser": [
+                        {"type": "assertText", "text": "创建成功"},
+                        {"type": "screenshot", "name": "tc1"},
+                    ],
+                    "apiAssertions": [
+                        {
+                            "method": "GET",
+                            "path": "/api/warehouse/list",
+                            "expectStatus": 200,
+                        }
+                    ],
+                    "dataSummary": "API · 1 个对象",
+                },
+                "TC-002": {
+                    "browser": [{"type": "goto", "path": "/raise-exception"}],
+                    "dataSummary": "无造数",
+                },
+                "TC-003": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "dataSummary": "无造数",
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            base_adapter = tc_runner.EgoBrowserCommandAdapter(make_fake_browser(root))
+
+            class CrashingAdapter(tc_runner.BrowserCommandAdapter):
+                def probe(self):
+                    return base_adapter.probe()
+
+                def execute(self, action, context):
+                    if context.case_id == "TC-002":
+                        raise RuntimeError("injected executor failure")
+                    return base_adapter.execute(action, context)
+
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_adapter=CrashingAdapter(),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "PARTIAL")
+            self.assertIn("EXECUTOR_ERROR", result["message"])
+            self.assertEqual(result["progress"], {"completed": 1, "total": 3})
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["plannedCases"], 3)
+            self.assertEqual(data["totalCases"], 3)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["failed"], 0)
+            self.assertEqual(data["blocked"], 0)
+            self.assertEqual(data["notRun"], 2)
+            self.assertEqual(data["createdObjects"], 1)
+            self.assertEqual(data["retainedObjects"], 1)
+            self.assertEqual(data["directWrites"], 0)
+            self.assertEqual(data["readOnlyAssertions"], 2)
+            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["browserLogs"], 1)
+            self.assertEqual(
+                [(item["id"], item["status"]) for item in data["cases"]],
+                [
+                    ("TC-001", "passed"),
+                    ("TC-002", "not_run"),
+                    ("TC-003", "not_run"),
+                ],
+            )
+            self.assertEqual(data["cases"][0]["data"], "API · 1 个对象")
+            self.assertEqual(data["cases"][1]["evidence"], "无执行证据")
+            self.assertTrue(
+                (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "TC-001"
+                    / "screenshots"
+                    / "TC-001-02.png"
+                ).is_file()
+            )
+            tc1_dir = run_dir / "evidence" / "tc" / RUN_ID / "TC-001"
+            for name in ("browser.log", "api.log"):
+                self.assertTrue((tc1_dir / name).is_file(), name)
+            self.assertEqual(
+                json.loads((run_dir / "tc-result.json").read_text(encoding="utf-8")),
+                result,
+            )
+
+    def test_login_blocked_keeps_all_planned_cases_not_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "登录阻断一"},
+                {"id": "TC-002", "title": "登录阻断二", "priority": "P1"},
+            ]
+            actions = {
+                "TC-001": {"browser": [{"type": "assertText", "text": "创建成功"}]},
+                "TC-002": {"browser": [{"type": "assertText", "text": "创建成功"}]},
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(
+                login_result={"ok": False, "error": "LOGIN_BLOCKED"}
+            )
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("UI_LOGIN_FAILED", result["message"])
+            self.assertEqual(result["progress"], {"completed": 0, "total": 2})
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["plannedCases"], 2)
+            self.assertEqual(data["totalCases"], 2)
+            self.assertEqual(data["notRun"], 2)
+            self.assertEqual(data["passed"], 0)
+            self.assertEqual(data["failed"], 0)
+            self.assertEqual(data["blocked"], 0)
+            self.assertEqual(data["directWrites"], 0)
+            self.assertEqual(
+                [(item["id"], item["status"]) for item in data["cases"]],
+                [("TC-001", "not_run"), ("TC-002", "not_run")],
+            )
+            self.assertEqual(
+                json.loads((run_dir / "tc-result.json").read_text(encoding="utf-8")),
+                result,
+            )
+
+    def test_ego_action_crash_keeps_completed_case_and_marks_remaining_not_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "已完成用例"},
+                {"id": "TC-002", "title": "崩溃用例", "priority": "P1"},
+            ]
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {"type": "screenshot", "name": "before"},
+                        {"type": "assertSelector", "selector": "webOrigin"},
+                    ]
+                },
+                "TC-002": {
+                    "browser": [{"type": "goto", "path": "/boom"}],
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            base_adapter = tc_runner.EgoBrowserCommandAdapter(
+                make_fake_ego_command(root),
+                profile_id="profile-rv6",
+            )
+
+            class CrashingEgoAdapter(tc_runner.BrowserCommandAdapter):
+                @property
+                def requires_ui_login(self) -> bool:
+                    return False
+
+                def probe(self):
+                    return base_adapter.probe()
+
+                def prepare_execution(self, *, run_id, session, environment, timeout_ms):
+                    return {"profile_id": "profile-rv6", "created_profile": False}
+
+                def execute(self, action, context):
+                    if context.case_id == "TC-002":
+                        raise RuntimeError("injected executor failure")
+                    response = base_adapter.execute(action, context)
+                    if action.get("type") == "screenshot":
+                        shot = Path(action["path"])
+                        shot.parent.mkdir(parents=True, exist_ok=True)
+                        shot.write_bytes(b"\x89PNG\r\n\x1a\nfake-shot")
+                        response["path"] = str(shot)
+                    return response
+
+            runtime = FakeEgoRuntime(
+                profiles=[{"id": "profile-rv6", "name": "rv6-dedicated", "isDefault": False}]
+            )
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_adapter=CrashingEgoAdapter(),
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "PARTIAL")
+            self.assertIn("EXECUTOR_ERROR", result["message"])
+            self.assertEqual(result["progress"], {"completed": 1, "total": 2})
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["notRun"], 1)
+            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["browserLogs"], 1)
+            self.assertEqual(
+                [(item["id"], item["status"]) for item in data["cases"]],
+                [("TC-001", "passed"), ("TC-002", "not_run")],
+            )
+            self.assertTrue(
+                (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "TC-001"
+                    / "screenshots"
+                    / "TC-001-01.png"
+                ).is_file()
+            )
+
+    def test_document_hash_mismatch_blocks_before_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "哈希校验"}]
+            actions = {"TC-001": {"browser": [{"type": "goto", "path": "/warehouse"}]}}
+            _, run_dir, plan, manifest, doc_file, environment = build_case_fixture(
+                root, cases, actions
+            )
+            doc_file.write_text(
+                doc_file.read_text(encoding="utf-8") + "\n",
+                encoding="utf-8",
+            )
+            errors = tc_runner.validate_plan(plan, manifest)
+            self.assertTrue(
+                any("DOC_HASH_MISMATCH" in error for error in errors),
+                errors,
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("DOC_HASH_MISMATCH", result["message"])
+            self.assertIsNone(result["data"])
+            self.assertEqual(api.login_calls, 0)
+
+    def test_source_digest_or_order_mismatch_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "来源校验"}]
+            actions = {"TC-001": {"browser": [{"type": "assertText", "text": "创建成功"}]}}
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            tampered = copy.deepcopy(plan)
+            tampered["cases"][0]["sourceDigest"] = "0" * 64
+            errors = tc_runner.validate_plan(tampered, manifest)
+            self.assertTrue(
+                any("PLAN_SOURCE_MISMATCH" in error for error in errors),
+                errors,
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                tampered,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("PLAN_SOURCE_MISMATCH", result["message"])
+            self.assertIsNone(result["data"])
+
+    def test_invalid_action_and_non_readonly_db_sql_block(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "动作校验"},
+                {"id": "TC-002", "title": "DB 只读校验", "priority": "P1"},
+            ]
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {"type": "evalScript", "script": "document.body.innerHTML=''"}
+                    ]
+                },
+                "TC-002": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "dbAssertions": [
+                        {
+                            "sql": "DELETE FROM warehouse WHERE id = 1",
+                            "expectRowCount": 0,
+                        }
+                    ],
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            db = FakeDb()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                db_query_runner=db.query,
+            )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("PLAN_ACTION_INVALID", result["message"])
+            self.assertIsNone(result["data"])
+            self.assertEqual(db.calls, [])
+            self.assertIn("DELETE", "DELETE FROM warehouse")
+
+    def test_browser_action_failure_marks_case_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "浏览器动作失败"}]
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {"type": "click", "selector": "#browser-error"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["failed"], 1)
+            self.assertEqual(data["readOnlyAssertions"], 0)
+            self.assertIn("按钮不可点击", data["cases"][0]["note"])
+
+    def test_unsafe_browser_url_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "外站拒绝"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "goto", "url": "https://evil.example.org/x"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["failed"], 1)
+            self.assertIn("origin", data["cases"][0]["note"])
+
+    def test_run_from_run_dir_loads_plan_and_capability_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "从 run 目录运行"}]
+            actions = {
+                "TC-001": {"browser": [{"type": "assertText", "text": "创建成功"}]}
+            }
+            _, run_dir, plan, manifest, _, _ = build_case_fixture(
+                root, cases, actions
+            )
+            tc_runner.write_json(
+                run_dir / "api-capabilities.json",
+                make_capabilities(),
+            )
+            manifest["paths"]["api_capabilities"] = str(
+                run_dir / "api-capabilities.json"
+            )
+            tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+            loaded = tc_runner.load_tc_plan(run_dir)
+            self.assertEqual(loaded["runId"], plan["runId"])
+            result = tc_runner.run_tc_from_run_dir(
+                run_dir,
+                browser_command=make_fake_browser(root),
+                test_db_config=root / "test-db.json",
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["apiCapabilities"], 1)
+
+
+class FakeEgoRuntime:
+    def __init__(
+        self,
+        *,
+        profiles: list[dict] | None = None,
+        login_result: dict | None = None,
+        create_fails: bool = False,
+        delete_fails: bool = False,
+        action_exception_marker: str = "",
+    ) -> None:
+        self.profiles = [dict(item) for item in (profiles or [])]
+        self.login_result = (
+            dict(login_result)
+            if login_result is not None
+            else {
+                "ok": True,
+                "token": "ui-token-abc",
+                "pathname": "/dashboard",
+                "userInfo": {
+                    "menuList": [
+                        {
+                            "menuUrl": "/dashboard",
+                            "menuToken": "menu-token-abc",
+                        }
+                    ]
+                },
+            }
+        )
+        self.create_fails = create_fails
+        self.delete_fails = delete_fails
+        self.action_exception_marker = action_exception_marker
+        self.events: list[str] = []
+        self.created: list[str] = []
+        self.deleted: list[str] = []
+        self.finished: list[str] = []
+        self.login_calls = 0
+        self.login_profile_id = ""
+
+    @staticmethod
+    def _meta(script: str) -> dict:
+        prefix = tc_runner.EGO_SCRIPT_META_PREFIX
+        for line in script.splitlines():
+            if not line.startswith(prefix):
+                continue
+            try:
+                payload = json.loads(line[len(prefix) :])
+            except json.JSONDecodeError:
+                return {}
+            return payload if isinstance(payload, dict) else {}
+        return {}
+
+    @staticmethod
+    def _completed(marker: str, payload: dict) -> subprocess.CompletedProcess[str]:
+        output = marker + json.dumps(payload, ensure_ascii=False) + "\n"
+        return subprocess.CompletedProcess([], 0, "", output)
+
+    def run(self, command, *, timeout_seconds, cwd=None, input_text=None):
+        script = input_text or ""
+        meta = self._meta(script)
+        kind = str(meta.get("kind") or "")
+        if kind == "probe":
+            self.events.append("probe")
+            profile_id = str(meta.get("profileId") or "")
+            if not profile_id:
+                return self._completed(tc_runner.PROFILE_PROBE_MARKER, {"ok": True})
+            profile = next(
+                (item for item in self.profiles if item.get("id") == profile_id),
+                None,
+            )
+            if profile is None:
+                return self._completed(
+                    tc_runner.PROFILE_PROBE_MARKER,
+                    {"ok": False, "error": "BROWSER_PROFILE_NOT_FOUND"},
+                )
+            if profile.get("isDefault") is True:
+                return self._completed(
+                    tc_runner.PROFILE_PROBE_MARKER,
+                    {"ok": False, "error": "BROWSER_PROFILE_NOT_DEDICATED"},
+                )
+            return self._completed(tc_runner.PROFILE_PROBE_MARKER, {"ok": True})
+        if kind == "profile-create":
+            self.events.append("profile-create")
+            if self.create_fails:
+                return self._completed(
+                    tc_runner.PROFILE_CREATE_MARKER,
+                    {"ok": False, "error": "BROWSER_PROFILE_CREATE_FAILED"},
+                )
+            profile_id = f"profile-auto-{len(self.created) + 1}"
+            self.created.append(profile_id)
+            self.profiles.append(
+                {"id": profile_id, "name": meta.get("name"), "isDefault": False}
+            )
+            return self._completed(
+                tc_runner.PROFILE_CREATE_MARKER,
+                {"ok": True, "id": profile_id},
+            )
+        if kind == "login":
+            self.events.append("login")
+            self.login_calls += 1
+            self.login_profile_id = str(meta.get("profileId") or "")
+            return self._completed(tc_runner.UI_LOGIN_MARKER, self.login_result)
+        if kind == "session-finish":
+            self.events.append("session-finish")
+            self.finished.append(str(meta.get("session") or ""))
+            return self._completed(
+                tc_runner.SESSION_FINISH_MARKER,
+                {"ok": True, "finished": True},
+            )
+        if kind == "profile-delete":
+            self.events.append("profile-delete")
+            profile_id = str(meta.get("profileId") or "")
+            self.deleted.append(profile_id)
+            if self.delete_fails:
+                return self._completed(
+                    tc_runner.PROFILE_DELETE_MARKER,
+                    {"ok": False, "error": "BROWSER_PROFILE_DELETE_FAILED"},
+                )
+            self.profiles = [
+                item for item in self.profiles if item.get("id") != profile_id
+            ]
+            return self._completed(tc_runner.PROFILE_DELETE_MARKER, {"ok": True})
+        if tc_runner.RESULT_MARKER.strip() in script:
+            self.events.append("action")
+            if self.action_exception_marker:
+                for line in script.splitlines():
+                    if line.startswith("const ACTION = "):
+                        try:
+                            action = json.loads(line[len("const ACTION = ") :].rstrip(";"))
+                        except json.JSONDecodeError:
+                            action = {}
+                        if str(action.get("url") or "").endswith(
+                            self.action_exception_marker
+                        ):
+                            raise RuntimeError("injected executor exception")
+                return self._completed(
+                    tc_runner.RESULT_MARKER,
+                    {
+                        "ok": True,
+                        "actual": "页面文本 创建成功",
+                        "matched": 1,
+                        "path": self._action_path(script),
+                    },
+                )
+            return self._completed(
+                tc_runner.RESULT_MARKER,
+                {"ok": True, "actual": "页面文本 创建成功", "matched": 1},
+            )
+        return subprocess.CompletedProcess([], 1, "", "unknown ego script\n")
+
+    @staticmethod
+    def _action_path(script: str) -> str:
+        for line in script.splitlines():
+            if line.startswith("const ACTION = "):
+                try:
+                    action = json.loads(line[len("const ACTION = ") :].rstrip(";"))
+                except json.JSONDecodeError:
+                    return ""
+                return str(action.get("path") or action.get("url") or "")
+        return ""
+
+
+def make_fake_ego_command(root: Path) -> list[str]:
+    executable = root / "ego-browser"
+    executable.write_text("", encoding="utf-8")
+    return [str(executable)]
+
+
+def patch_ego_runtime(runtime: FakeEgoRuntime):
+    def fake_run(self, command, *, timeout_seconds, cwd=None, input_text=None):
+        return runtime.run(
+            command,
+            timeout_seconds=timeout_seconds,
+            cwd=cwd,
+            input_text=input_text,
+        )
+
+    return mock.patch.object(
+        tc_runner.EgoBrowserCommandAdapter,
+        "_run",
+        new=fake_run,
+    )
+
+
+class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
+    def test_fixture_forbidden_identity_fields_fail_closed(self) -> None:
+        forbidden = {
+            "id": "1",
+            "ID": "1",
+            "version": 2,
+            "tenantId": "t-1",
+            "tenant_id": "t-1",
+            "isDeleted": False,
+            "is_deleted": False,
+            "createBy": "u1",
+            "create_name": "n1",
+            "createTime": "2026-01-01",
+            "update_by": "u2",
+            "updateName": "n2",
+            "update_time": "2026-01-02",
+            "createdBy": "u3",
+            "createdTime": "2026-01-03",
+            "updatedBy": "u4",
+            "updatedAt": "2026-01-04",
+        }
+        for field, value in forbidden.items():
+            with self.subTest(field=field):
+                with self.assertRaises(tc_runner.PlanValidationError) as ctx:
+                    tc_runner.validate_fixture(
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {"name": "{{objectKey}}", field: value},
+                        }
+                    )
+                self.assertIn("FIXTURE_FIELD_FORBIDDEN", str(ctx.exception))
+
+    def test_fixture_forbidden_fields_checked_in_nested_body_and_query(self) -> None:
+        fixtures = [
+            {
+                "capability": f"POST {API_PATH}",
+                "body": {"name": "{{objectKey}}", "meta": {"id": "1"}},
+            },
+            {
+                "capability": f"POST {API_PATH}",
+                "body": {
+                    "name": "{{objectKey}}",
+                    "items": [{"createUser": "u1"}],
+                },
+            },
+            {
+                "capability": f"POST {API_PATH}",
+                "body": {"name": "{{objectKey}}"},
+                "query": {"tenant_id": "t-1"},
+            },
+            {
+                "capability": f"POST {API_PATH}",
+                "body": {"name": "{{objectKey}}"},
+                "query": {"filters": [{"updatedAt": "2026-01-01"}]},
+            },
+        ]
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture):
+                with self.assertRaises(tc_runner.PlanValidationError) as ctx:
+                    tc_runner.validate_fixture(fixture)
+                self.assertIn("FIXTURE_FIELD_FORBIDDEN", str(ctx.exception))
+
+    def test_assert_text_target_only_accepts_css_selectors(self) -> None:
+        for target in (
+            "@21",
+            "ref=21",
+            "text=创建成功",
+            "loc=role:button[name='保存']",
+            "xpath=//button",
+            "css=.el-message",
+        ):
+            with self.subTest(target=target):
+                with self.assertRaises(tc_runner.PlanValidationError):
+                    tc_runner.validate_browser_action(
+                        {
+                            "type": "assertText",
+                            "target": target,
+                            "contains": "创建成功",
+                        }
+                    )
+        with self.assertRaises(tc_runner.PlanValidationError):
+            tc_runner.normalize_browser_action(
+                {
+                    "type": "assertText",
+                    "target": "{{target}}",
+                    "contains": "创建成功",
+                },
+                environment=None,
+                variables={"target": "text=创建成功"},
+                timeout_ms=1000,
+            )
+        normalized = tc_runner.normalize_browser_action(
+            {
+                "type": "assertText",
+                "target": ".toast",
+                "contains": "创建成功",
+            },
+            environment=None,
+            variables={},
+            timeout_ms=1000,
+        )
+        self.assertEqual(normalized["target"], ".toast")
+
+    def test_fixture_forbidden_field_blocks_plan_before_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "禁止身份字段"}]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {
+                                "name": "{{objectKey}}",
+                                "meta": {"tenantId": "t-1"},
+                            },
+                            "query": {"filters": [{"createBy": "u1"}]},
+                        }
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=["definitely-missing-ego-browser-command-xyz"],
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("FIXTURE_FIELD_FORBIDDEN", result["message"])
+            self.assertIsNone(result["data"])
+            self.assertEqual(api.login_calls, 0)
+            self.assertEqual(api.calls, [])
+            self.assertFalse(
+                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+            )
+
+    def test_fixture_requires_resolved_object_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "缺少追溯键"}]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {"name": "固定名称", "code": "固定编码"},
+                        }
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["createdObjects"], 0)
+            self.assertIn("FIXTURE_OBJECT_KEY_REQUIRED", data["cases"][0]["note"])
+            self.assertEqual(api.login_calls, 0)
+            self.assertEqual(api.calls, [])
+
+    def test_fixture_object_key_in_query_satisfies_traceability(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "query 追溯键"}]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {"name": "固定名称", "code": "固定编码"},
+                            "query": {"keyword": "prefix-{{objectKey}}"},
+                        }
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(query_fields=("keyword",)),
+                environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["createdObjects"], 1)
+            fixture_calls = [call for call in api.calls if call["method"] == "POST"]
+            self.assertEqual(
+                fixture_calls[0]["query"]["keyword"],
+                f"prefix-RV6-{RUN_ID}-TC-001-1",
+            )
+
+    def test_fixture_query_field_must_be_explicitly_admitted(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "未准入 query"}]
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {
+                                "name": "{{objectKey}}",
+                                "code": "{{objectKey}}",
+                            },
+                            "query": {"unexpected": "1"},
+                        }
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            case = result["data"]["cases"][0]
+            self.assertEqual(case["status"], "blocked")
+            self.assertIn("FIXTURE_QUERY_FIELD_NOT_ALLOWED", case["note"])
+            self.assertEqual(result["data"]["createdObjects"], 0)
+            self.assertEqual(api.calls, [])
+
+    def test_ego_auto_profile_ui_login_once_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "新增后列表可见"},
+                {"id": "TC-002", "title": "新增后详情可见", "priority": "P1"},
+            ]
+            fixture = {
+                "capability": f"POST {API_PATH}",
+                "alias": "warehouse",
+                "body": {"name": "{{objectKey}}", "code": "{{objectKey}}"},
+            }
+            actions = {
+                "TC-001": {
+                    "fixtures": [fixture],
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
+                    "apiAssertions": [
+                        {
+                            "method": "GET",
+                            "path": "/api/warehouse/list",
+                            "query": {"keyword": "{{objectKey}}"},
+                            "expectStatus": 200,
+                            "expectJson": {"success": True, "data": {"total": 1}},
+                        }
+                    ],
+                },
+                "TC-002": {
+                    "fixtures": [dict(fixture)],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime()
+            api = FakeApi()
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    timeout_seconds=30,
+                    api_request_fn=api.request,
+                )
+            self.assertEqual(result["status"], "COMPLETED", result["message"])
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 2)
+            self.assertEqual(data["createdObjects"], 2)
+            self.assertEqual(runtime.login_calls, 1)
+            self.assertEqual(
+                runtime.events[:3], ["probe", "profile-create", "login"]
+            )
+            self.assertEqual(
+                runtime.events[-2:], ["session-finish", "profile-delete"]
+            )
+            self.assertEqual(runtime.deleted, runtime.created)
+            self.assertEqual(runtime.profiles, [])
+            self.assertEqual(runtime.finished, [plan["session"]])
+            self.assertEqual(runtime.login_profile_id, runtime.created[0])
+            self.assertEqual(api.login_calls, 0)
+            self.assertEqual(len(api.calls), 3)
+            ui_token = runtime.login_result["token"]
+            menu_token = runtime.login_result["userInfo"]["menuList"][0]["menuToken"]
+            self.assertTrue(
+                all(call["token"] == ui_token for call in api.calls)
+            )
+            self.assertTrue(
+                all(
+                    call["headers"]
+                    == {"X-Menu-Url": "/dashboard", "X-Menu-Token": menu_token}
+                    for call in api.calls
+                )
+            )
+            persisted = json.dumps(result, ensure_ascii=False)
+            credentials = environment.browser_credentials()
+            secrets = [
+                environment.user_phone,
+                environment.test_db["passwd"],
+                ui_token,
+                menu_token,
+            ]
+            secrets.extend(
+                value
+                for key, value in credentials.items()
+                if key not in {"phone", "companyName"}
+            )
+            for secret in secrets:
+                self.assertNotIn(secret, persisted)
+            evidence_root = run_dir / "evidence" / "tc" / RUN_ID
+            for artifact in evidence_root.rglob("*"):
+                if not artifact.is_file():
+                    continue
+                text = artifact.read_text(encoding="utf-8", errors="replace")
+                for secret in secrets:
+                    self.assertNotIn(secret, text, artifact.name)
+
+    def test_ego_profile_cleanup_failure_is_recorded_without_hiding_results(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "清理失败记录"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(delete_fails=True)
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["data"]["passed"], 1)
+            self.assertIn(
+                "BROWSER_PROFILE_CLEANUP_FAILED",
+                result["message"],
+            )
+            warning_log = (
+                run_dir
+                / "evidence"
+                / "tc"
+                / RUN_ID
+                / "cleanup-warnings.log"
+            )
+            self.assertTrue(warning_log.is_file())
+            self.assertIn(
+                "BROWSER_PROFILE_CLEANUP_FAILED",
+                warning_log.read_text(encoding="utf-8"),
+            )
+            self.assertEqual(len(runtime.profiles), 1)
+
+    def test_ego_explicit_profile_is_reused_and_not_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "显式 profile"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(
+                profiles=[
+                    {
+                        "id": "profile-explicit",
+                        "name": "manual",
+                        "isDefault": False,
+                    }
+                ]
+            )
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    browser_profile_id="profile-explicit",
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "COMPLETED", result["message"])
+            self.assertEqual(runtime.created, [])
+            self.assertEqual(runtime.deleted, [])
+            self.assertEqual(runtime.login_calls, 1)
+            self.assertEqual(runtime.login_profile_id, "profile-explicit")
+            self.assertEqual(
+                runtime.events,
+                ["probe", "login", "action", "session-finish"],
+            )
+            self.assertEqual([item["id"] for item in runtime.profiles], ["profile-explicit"])
+
+    def test_ego_default_profile_is_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "默认 profile 拒绝"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(
+                profiles=[
+                    {"id": "Profile 1", "name": "default", "isDefault": True}
+                ]
+            )
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    browser_profile_id="Profile 1",
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("BROWSER_PROFILE_NOT_DEDICATED", result["message"])
+            blocked_data = result["data"]
+            assert_tc_schema(self, blocked_data)
+            self.assertEqual(blocked_data["notRun"], 1)
+            self.assertEqual(blocked_data["cases"][0]["status"], "not_run")
+            self.assertEqual(runtime.events, ["probe"])
+            self.assertEqual(runtime.login_calls, 0)
+            self.assertFalse(
+                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+            )
+
+    def test_ego_profile_create_failure_blocks_without_login(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "profile 创建失败"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(create_fails=True)
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("BROWSER_PROFILE_CREATE_FAILED", result["message"])
+            self.assertEqual(runtime.events, ["probe", "profile-create"])
+            self.assertEqual(runtime.login_calls, 0)
+            self.assertEqual(runtime.deleted, [])
+
+    def test_ego_ui_login_failure_blocks_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "UI 登录失败"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}]
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            runtime = FakeEgoRuntime(
+                login_result={"ok": False, "error": "LOGIN_INPUT_NOT_FOUND"}
+            )
+            with patch_ego_runtime(runtime):
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_ego_command(root),
+                    timeout_seconds=30,
+                )
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("UI_LOGIN_FAILED", result["message"])
+            self.assertIn("LOGIN_INPUT_NOT_FOUND", result["message"])
+            self.assertEqual(result["progress"], {"completed": 0, "total": 1})
+            blocked_data = result["data"]
+            assert_tc_schema(self, blocked_data)
+            self.assertEqual(blocked_data["totalCases"], 1)
+            self.assertEqual(blocked_data["notRun"], 1)
+            self.assertEqual(blocked_data["cases"][0]["status"], "not_run")
+            self.assertEqual(
+                json.loads((run_dir / "tc-result.json").read_text(encoding="utf-8")),
+                result,
+            )
+            self.assertEqual(
+                runtime.events,
+                [
+                    "probe",
+                    "profile-create",
+                    "login",
+                    "session-finish",
+                    "profile-delete",
+                ],
+            )
+            self.assertEqual(runtime.login_calls, 1)
+            self.assertEqual(runtime.deleted, runtime.created)
+            self.assertEqual(runtime.profiles, [])
+            self.assertFalse(
+                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+            )
+
+    def test_ego_missing_menu_context_blocks_fixture_and_assertion_requests(
+        self,
+    ) -> None:
+        scenarios = (
+            {
+                "ok": True,
+                "token": "ui-token-abc",
+                "pathname": "/other",
+                "userInfo": {
+                    "menuList": [
+                        {
+                            "menuUrl": "/dashboard",
+                            "menuToken": "menu-token-abc",
+                        }
+                    ]
+                },
+            },
+            {
+                "ok": True,
+                "token": "ui-token-abc",
+                "pathname": "/dashboard",
+                "userInfo": None,
+            },
+        )
+        for login_result in scenarios:
+            with self.subTest(
+                has_user_info=login_result.get("userInfo") is not None
+            ), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                cases = [
+                    {"id": "TC-001", "title": "造数缺少菜单上下文"},
+                    {"id": "TC-002", "title": "断言缺少菜单上下文", "priority": "P1"},
+                ]
+                actions = {
+                    "TC-001": {
+                        "fixtures": [
+                            {
+                                "capability": f"POST {API_PATH}",
+                                "body": {
+                                    "name": "{{objectKey}}",
+                                    "code": "{{objectKey}}",
+                                },
+                            }
+                        ],
+                        "browser": [{"type": "assertText", "text": "创建成功"}],
+                    },
+                    "TC-002": {
+                        "browser": [{"type": "assertText", "text": "创建成功"}],
+                        "apiAssertions": [
+                            {
+                                "method": "GET",
+                                "path": "/api/warehouse/list",
+                                "expectStatus": 200,
+                                "expectJson": {
+                                    "success": True,
+                                    "data": {"total": 1},
+                                },
+                            }
+                        ],
+                    },
+                }
+                _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                    root, cases, actions
+                )
+                runtime = FakeEgoRuntime(login_result=login_result)
+                api = FakeApi()
+                with patch_ego_runtime(runtime):
+                    result = tc_runner.execute_tc_plan(
+                        run_dir,
+                        manifest,
+                        plan,
+                        make_capabilities(),
+                        environment,
+                        browser_command=make_fake_ego_command(root),
+                        timeout_seconds=30,
+                        api_request_fn=api.request,
+                    )
+                self.assertEqual(result["status"], "COMPLETED", result["message"])
+                data = result["data"]
+                assert_tc_schema(self, data)
+                self.assertEqual(data["blocked"], 2)
+                self.assertEqual(data["createdObjects"], 0)
+                for case in data["cases"]:
+                    self.assertIn("API_MENU_CONTEXT_MISSING", case["note"])
+                self.assertEqual(api.calls, [])
+                self.assertEqual(runtime.login_calls, 1)
+                self.assertEqual(runtime.deleted, runtime.created)
+                self.assertEqual(runtime.profiles, [])
+                self.assertEqual(
+                    runtime.events[-2:], ["session-finish", "profile-delete"]
+                )
+
+    def test_custom_ui_login_fn_accepts_dataclass_menu_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "自定义登录结果"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                    "apiAssertions": [
+                        {
+                            "method": "GET",
+                            "path": "/api/warehouse/list",
+                            "expectStatus": 200,
+                            "expectJson": {
+                                "success": True,
+                                "data": {"total": 1},
+                            },
+                        }
+                    ],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            api = FakeApi(list_total=1)
+            login_calls: list[str] = []
+
+            def fake_login(env: tc_env.TcEnvironment) -> tc_runner.UiLoginResult:
+                login_calls.append(env.profile)
+                return tc_runner.UiLoginResult(
+                    token="custom-token-xyz",
+                    menu_url="/warehouse",
+                    menu_token="custom-menu-token-xyz",
+                )
+
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                timeout_seconds=30,
+                ui_login_fn=fake_login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "COMPLETED", result["message"])
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(login_calls, ["v1_test"])
+            self.assertEqual(api.calls[0]["token"], "custom-token-xyz")
+            self.assertEqual(
+                api.calls[0]["headers"],
+                {
+                    "X-Menu-Url": "/warehouse",
+                    "X-Menu-Token": "custom-menu-token-xyz",
+                },
+            )
+            persisted = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn("custom-token-xyz", persisted)
+            self.assertNotIn("custom-menu-token-xyz", persisted)
+
+    def test_rendered_ego_scripts_are_valid_javascript(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        actions = [
+            {"type": "goto", "url": "https://test.example.com/warehouse", "timeout": 1000},
+            {"type": "fill", "target": "#name", "value": "x", "timeout": 1000},
+            {"type": "click", "target": "button.save", "timeout": 1000},
+            {"type": "select", "target": "select", "value": "enabled", "timeout": 1000},
+            {"type": "wait", "ms": 1},
+            {"type": "wait", "target": ".toast", "state": "visible", "timeout": 1000},
+            {"type": "wait", "url": "https://test.example.com/done", "timeout": 1000},
+            {"type": "press", "key": "Enter"},
+            {"type": "press", "target": "#name", "key": "Enter", "timeout": 1000},
+            {"type": "snapshot", "scope": "viewport"},
+            {"type": "screenshot", "path": "C:/temp/shot.png", "fullPage": False},
+            {
+                "type": "assertText",
+                "text": "创建成功",
+                "contains": "创建成功",
+                "timeout": 1000,
+            },
+            {
+                "type": "assertSelector",
+                "target": ".toast",
+                "state": "visible",
+                "timeout": 1000,
+            },
+        ]
+        login_script = tc_runner.build_ego_login_script(
+            session="rv6-session",
+            profile_id="profile-1",
+            login_url="https://test.example.com/login",
+            home_url="https://test.example.com/dashboard",
+            company_name="测试公司",
+            phone="fake-phone",
+            password="fake-secret",
+            timeout_ms=5000,
+        )
+        self.assertIn(
+            "https://test.example.com/dashboard",
+            login_script,
+        )
+        scripts = [
+            tc_runner.build_ego_probe_script(None),
+            tc_runner.build_ego_probe_script("profile-1"),
+            tc_runner.build_ego_create_profile_script("rv6-test"),
+            tc_runner.build_ego_finish_session_script("rv6-session", "profile-1"),
+            tc_runner.build_ego_delete_profile_script("profile-1"),
+            login_script,
+        ]
+        for action in actions:
+            scripts.append(
+                tc_runner.build_ego_browser_script(
+                    "rv6-session",
+                    action,
+                    timeout_ms=1000,
+                    profile_id="profile-1",
+                )
+            )
+        for index, script in enumerate(scripts):
+            completed = subprocess.run(
+                [node, "--input-type=module", "--check"],
+                input=script,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"script[{index}] invalid: {completed.stderr[:400]}",
+            )
+
+    @unittest.skipUnless(os.name == "nt", "Windows command invocation only")
+    def test_browser_command_supports_batch_and_powershell_paths_with_spaces(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "directory with spaces"
+            root.mkdir(parents=True)
+            batch = root / "echo args.cmd"
+            batch.write_text("@echo off\r\necho %~1\r\n", encoding="utf-8")
+            powershell = root / "echo args.ps1"
+            powershell.write_text(
+                "param([string]$Value)\nWrite-Output $Value\n",
+                encoding="utf-8",
+            )
+            adapter = tc_runner.EgoBrowserCommandAdapter()
+            batch_result = adapter._run(
+                [str(batch), "batch argument with spaces"],
+                timeout_seconds=20,
+            )
+            self.assertEqual(batch_result.returncode, 0, batch_result.stderr)
+            self.assertEqual(
+                batch_result.stdout.strip(),
+                "batch argument with spaces",
+            )
+            ps_result = adapter._run(
+                [str(powershell), "PowerShell argument with spaces"],
+                timeout_seconds=20,
+            )
+            self.assertEqual(ps_result.returncode, 0, ps_result.stderr)
+            self.assertEqual(
+                ps_result.stdout.strip(),
+                "PowerShell argument with spaces",
+            )
+
+    def test_browser_command_timeout_kills_descendant_process_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            pid_file = root / "child.pid"
+            script = root / "spawn_child.py"
+            script.write_text(
+                (
+                    "import pathlib, subprocess, sys, time\n"
+                    "child = subprocess.Popen("
+                    "[sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                    "pathlib.Path(sys.argv[1]).write_text("
+                    "str(child.pid), encoding='utf-8')\n"
+                    "print('parent-ready', flush=True)\n"
+                    "time.sleep(30)\n"
+                ),
+                encoding="utf-8",
+            )
+            adapter = tc_runner.EgoBrowserCommandAdapter()
+            with self.assertRaisesRegex(
+                tc_runner.BrowserActionError,
+                "超时",
+            ):
+                adapter._run(
+                    [sys.executable, str(script), str(pid_file)],
+                    timeout_seconds=1,
+                )
+            child_pid = int(pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            while process_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(process_alive(child_pid))
+
+
+if __name__ == "__main__":
+    unittest.main()
+

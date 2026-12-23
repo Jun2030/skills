@@ -1,0 +1,1179 @@
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import review_report as report  # noqa: E402
+import review_runner as runner  # noqa: E402
+
+
+RUN_ID = "20261222-163654-abcdef0"
+DOC_PATH = "docs/web_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"
+
+
+def build_inputs(*, sekeuitest_snapshot: Path | None = None) -> tuple[dict, dict, dict]:
+    snapshot = sekeuitest_snapshot or Path(tempfile.gettempdir()) / "missing-sekeuitest"
+    manifest = {
+        "run_id": RUN_ID,
+        "schema_version": "6.0",
+        "spec_version": "6.0",
+        "status": "running",
+        "timezone": "Asia/Shanghai",
+        "sekeuitest": {"report_root": "docs/审查报告"},
+        "scope": {"requirements": ["4187"], "requirement_key": "4187"},
+        "execution": runner.build_execution_request(),
+        "repos": [
+            {
+                "name": "repo-a",
+                "kind": "backend",
+                "snapshot_sha": "abcdef0" + "0" * 33,
+                "snapshot_path": str(snapshot.parent / "repo-a"),
+                "is_document_repo": False,
+            },
+            {
+                "name": "sekeuitest",
+                "kind": "documentation",
+                "snapshot_sha": "1234567" + "0" * 33,
+                "snapshot_path": str(snapshot),
+                "is_document_repo": True,
+            },
+        ],
+        "paths": {"run_dir": str(snapshot.parent / "run")},
+    }
+    change_set = {
+        "requirements": ["4187"],
+        "repo_order": ["repo-a"],
+        "commits": [
+            {
+                "sha": "1" * 40,
+                "repo": "repo-a",
+                "author": "Alice",
+                "timestamp": 1,
+                "subject": "4187 feature",
+                "requirements": ["4187"],
+                "files": ["src/main/java/App.java"],
+            }
+        ],
+        "files": [
+            {
+                "repo": "repo-a",
+                "path": "src/main/java/App.java",
+                "commits": ["1" * 40],
+            }
+        ],
+    }
+    docs_index = {
+        "status": "ok",
+        "requirements": ["4187"],
+        "documents": [
+            {
+                "stage": "阶段四-测试用例",
+                "name": Path(DOC_PATH).name,
+                "path": DOC_PATH,
+                "requirements": ["4187"],
+            }
+        ],
+        "source_documents": [],
+        "title_hints": {"4187": "需求 A"},
+        "anomalies": [],
+    }
+    return manifest, change_set, docs_index
+
+
+def make_ut_data(
+    manifest: dict,
+    docs_index: dict,
+    *,
+    comparison: dict | None = None,
+) -> dict:
+    scope_key = report.compute_ut_scope_key("4187", docs_index["documents"], ["repo-a"])
+    return {
+        "runId": manifest["run_id"],
+        "finishedAt": "2026-12-22 16:00",
+        "scopeKey": scope_key,
+        "comparison": comparison or {"baseline": None, "previous": None},
+        "aggregate": {
+            "lineCovered": 80,
+            "lineTotal": 100,
+            "lineRate": 80.0,
+            "branchCovered": 40,
+            "branchTotal": 50,
+            "branchRate": 80.0,
+            "testsTotal": 10,
+            "testsPassed": 9,
+            "testsFailed": 1,
+            "duration": "01:00",
+        },
+        "modules": [
+            {
+                "name": "repo-a",
+                "sublabel": "业务模块 A",
+                "status": "COMPLETED",
+                "record": "ut-repo-a-01",
+                "evidencePath": ".data/evidence/ut/repo-a/",
+                "actual": {
+                    "lineCovered": 800,
+                    "lineTotal": 1000,
+                    "lineRate": 80.0,
+                    "branchCovered": 400,
+                    "branchTotal": 500,
+                    "branchRate": 80.0,
+                },
+                "tests": {
+                    "total": 10,
+                    "passed": 9,
+                    "failed": 1,
+                    "duration": "01:00",
+                },
+                "failures": "入库导入失败 1 项",
+            }
+        ],
+    }
+
+
+def make_tc_data() -> dict:
+    return {
+        "stage4Docs": 1,
+        "plannedCases": 2,
+        "stage4Documents": [
+            {
+                "name": Path(DOC_PATH).name,
+                "path": DOC_PATH,
+                "caseCount": 2,
+            }
+        ],
+        "totalCases": 2,
+        "passed": 1,
+        "failed": 1,
+        "blocked": 0,
+        "notRun": 0,
+        "apiCapabilities": 2,
+        "createdObjects": 2,
+        "retainedObjects": 2,
+        "directWrites": 0,
+        "readOnlyAssertions": 2,
+        "screenshots": 2,
+        "browserLogs": 2,
+        "session": "rv6-session-01",
+        "objectPrefix": f"RV6-{RUN_ID}-",
+        "evidencePath": f".data/evidence/tc/{RUN_ID}/",
+        "cases": [
+            {
+                "id": "TC-001",
+                "priority": "P0",
+                "title": "正常创建后列表可见",
+                "requirements": ["4187"],
+                "data": "API · 1 个对象",
+                "status": "passed",
+                "duration": "10s",
+                "evidence": "1 截图 · 1 trace",
+            },
+            {
+                "id": "TC-002",
+                "priority": "P1",
+                "title": "重复提交返回明确提示",
+                "requirements": ["4187"],
+                "data": "API · 1 个对象",
+                "status": "failed",
+                "duration": "12s",
+                "evidence": "1 截图 · 1 trace",
+                "note": "未出现预期提示",
+            },
+        ],
+    }
+
+
+def make_completed_report(
+    *,
+    comparison: dict | None = None,
+    sekeuitest_snapshot: Path | None = None,
+) -> tuple[dict, tuple[dict, dict, dict]]:
+    inputs = build_inputs(sekeuitest_snapshot=sekeuitest_snapshot)
+    manifest, change_set, docs_index = inputs
+    execution = {
+        "ut": {"requested": True, "requestSource": "default", "status": "COMPLETED"},
+        "tc": {"requested": True, "requestSource": "default", "status": "COMPLETED"},
+    }
+    data = report.build_report_data(
+        manifest,
+        change_set,
+        docs_index,
+        [],
+        "Asia/Shanghai",
+        "2026-12-22 16:00",
+        execution=execution,
+        ut_data=make_ut_data(manifest, docs_index, comparison=comparison),
+        tc_data=make_tc_data(),
+    )
+    manifest["execution"] = copy.deepcopy(execution)
+    return data, inputs
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class ExecutionRequestTests(unittest.TestCase):
+    def test_default_and_skip_combinations(self) -> None:
+        cases = [
+            (False, False, True, True),
+            (True, False, False, True),
+            (False, True, True, False),
+            (True, True, False, False),
+        ]
+        for no_ut, no_tc, ut_requested, tc_requested in cases:
+            with self.subTest(no_ut=no_ut, no_tc=no_tc):
+                execution = runner.build_execution_request(
+                    no_ut=no_ut,
+                    no_tc=no_tc,
+                )
+                self.assertEqual(execution["ut"]["requested"], ut_requested)
+                self.assertEqual(execution["tc"]["requested"], tc_requested)
+                self.assertEqual(
+                    execution["ut"]["requestSource"],
+                    "default" if ut_requested else "command:--no-ut",
+                )
+                self.assertEqual(
+                    execution["tc"]["requestSource"],
+                    "default" if tc_requested else "command:--no-tc",
+                )
+                self.assertEqual(
+                    execution["ut"]["status"],
+                    "PENDING" if ut_requested else "SKIPPED_BY_USER",
+                )
+                self.assertEqual(
+                    execution["tc"]["status"],
+                    "PENDING" if tc_requested else "SKIPPED_BY_USER",
+                )
+
+    def test_prepare_inputs_blocks_missing_results_then_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest, _, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            run_dir = root / "run"
+            manifest["paths"]["run_dir"] = str(run_dir)
+
+            execution, ut_data, tc_data = runner._prepare_extension_inputs(
+                manifest,
+                docs_index,
+                ["4187"],
+                result_override={"ut": None, "tc": None},
+            )
+            self.assertEqual(execution["ut"]["status"], "BLOCKED")
+            self.assertEqual(execution["tc"]["status"], "BLOCKED")
+            self.assertIsNone(ut_data)
+            self.assertIsNone(tc_data)
+
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": "2026-12-22 16:00",
+                    "data": {
+                        "finishedAt": "2026-12-22 16:00",
+                        "aggregate": make_ut_data(manifest, docs_index)["aggregate"],
+                        "modules": make_ut_data(manifest, docs_index)["modules"],
+                    },
+                },
+            )
+            write_json(
+                run_dir / "tc-result.json",
+                {"status": "COMPLETED", "data": make_tc_data()},
+            )
+            execution, ut_data, tc_data = runner._prepare_extension_inputs(
+                manifest,
+                docs_index,
+                ["4187"],
+                result_override={"ut": None, "tc": None},
+            )
+            self.assertEqual(execution["ut"]["status"], "COMPLETED")
+            self.assertEqual(execution["tc"]["status"], "COMPLETED")
+            self.assertEqual(ut_data["runId"], RUN_ID)
+            self.assertRegex(ut_data["scopeKey"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(
+                ut_data["comparison"],
+                {"baseline": None, "previous": None},
+            )
+
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            data = report.build_report_data(
+                manifest,
+                change_set,
+                docs_index,
+                [],
+                "Asia/Shanghai",
+                "2026-12-22 16:00",
+                execution=execution,
+                ut_data=ut_data,
+                tc_data=tc_data,
+            )
+            validation_manifest = copy.deepcopy(manifest)
+            validation_manifest["execution"] = execution
+            self.assertEqual(
+                report.validate_report_data(
+                    data,
+                    manifest=validation_manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                ),
+                [],
+            )
+
+    def test_skip_ignores_result_files_and_preserves_null_data(self) -> None:
+        cases = [
+            ("no_ut", True, False),
+            ("no_tc", False, True),
+            ("both", True, True),
+        ]
+        for name, no_ut, no_tc in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                manifest, change_set, docs_index = build_inputs(
+                    sekeuitest_snapshot=root / "sekeuitest"
+                )
+                manifest["execution"] = runner.build_execution_request(
+                    no_ut=no_ut,
+                    no_tc=no_tc,
+                )
+                run_dir = root / "run"
+                manifest["paths"]["run_dir"] = str(run_dir)
+                ut_raw = make_ut_data(manifest, docs_index)
+                write_json(
+                    run_dir / "ut-result.json",
+                    {
+                        "status": "COMPLETED",
+                        "finishedAt": ut_raw["finishedAt"],
+                        "data": {
+                            "finishedAt": ut_raw["finishedAt"],
+                            "aggregate": ut_raw["aggregate"],
+                            "modules": ut_raw["modules"],
+                        },
+                    },
+                )
+                write_json(
+                    run_dir / "tc-result.json",
+                    {"status": "COMPLETED", "data": make_tc_data()},
+                )
+                execution, ut_data, tc_data = runner._prepare_extension_inputs(
+                    manifest,
+                    docs_index,
+                    ["4187"],
+                    result_override={"ut": None, "tc": None},
+                )
+                self.assertEqual(
+                    ut_data is not None,
+                    execution["ut"]["requested"],
+                )
+                self.assertEqual(
+                    tc_data is not None,
+                    execution["tc"]["requested"],
+                )
+                if not execution["ut"]["requested"]:
+                    self.assertEqual(execution["ut"]["status"], "SKIPPED_BY_USER")
+                if not execution["tc"]["requested"]:
+                    self.assertEqual(execution["tc"]["status"], "SKIPPED_BY_USER")
+                data = report.build_report_data(
+                    manifest,
+                    change_set,
+                    docs_index,
+                    [],
+                    "Asia/Shanghai",
+                    "2026-12-22 16:00",
+                    execution=execution,
+                    ut_data=ut_data,
+                    tc_data=tc_data,
+                )
+                validation_manifest = copy.deepcopy(manifest)
+                validation_manifest["execution"] = execution
+                self.assertEqual(
+                    report.validate_report_data(
+                        data,
+                        manifest=validation_manifest,
+                        change_set=change_set,
+                        docs_index=docs_index,
+                    ),
+                    [],
+                )
+
+    def test_result_wrapper_detection_accepts_failed_null_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ut-result.json"
+            write_json(
+                path,
+                {
+                    "status": "FAILED",
+                    "message": "maven failed",
+                    "progress": {"completed": 0, "total": 1},
+                    "data": None,
+                },
+            )
+            result = runner._load_extension_result(
+                Path(temp),
+                "ut",
+                override=str(path),
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertEqual(result["message"], "maven failed")
+            self.assertIsNone(result["data"])
+
+
+class UtValidationTests(unittest.TestCase):
+    def test_rate_count_and_aggregate_mismatches_are_rejected(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+        self.assertEqual(
+            report.validate_report_data(
+                base,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+
+        cases = [
+            (
+                lambda item: item["utData"]["aggregate"].update(lineRate=99.0),
+                "rate 99.0 does not match",
+            ),
+            (
+                lambda item: item["utData"]["modules"][0]["tests"].update(passed=8),
+                "passed + failed must equal total",
+            ),
+            (
+                lambda item: item["utData"]["aggregate"].update(testsTotal=11),
+                "must equal module total 10",
+            ),
+            (
+                lambda item: item["utData"]["aggregate"].update(duration="01:01"),
+                "must equal the sum of module durations",
+            ),
+            (
+                lambda item: item["utData"].update(
+                    scopeKey="sha256:" + "0" * 64
+                ),
+                "does not match the statistical scope",
+            ),
+            (
+                lambda item: item["utData"].update(runId="another-run"),
+                "does not match run manifest run_id",
+            ),
+            (
+                lambda item: item["utData"]["comparison"].update(
+                    baseline={
+                        "run": "old",
+                        "finishedAt": "2026-12-18 16:20",
+                        "scopeKey": "sha256:" + "1" * 64,
+                        "main": {"lineRate": 70.0, "branchRate": 60.0},
+                        "modules": {
+                            "repo-a": {
+                                "actualLineRate": 70.0,
+                                "actualBranchRate": 60.0,
+                            }
+                        },
+                    }
+                ),
+                "must match the current statistical scope",
+            ),
+        ]
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                errors = report.validate_report_data(
+                    candidate,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                )
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    errors,
+                )
+
+    def test_empty_denominator_requires_null_rate(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+        candidate = copy.deepcopy(base)
+        candidate["utData"]["aggregate"].update(
+            lineCovered=0,
+            lineTotal=0,
+            lineRate=0.0,
+        )
+        errors = report.validate_report_data(
+            candidate,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+        )
+        self.assertTrue(
+            any("rate must be null when total is 0" in error for error in errors),
+            errors,
+        )
+        candidate["utData"]["aggregate"]["lineRate"] = None
+        errors = report.validate_report_data(
+            candidate,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+        )
+        self.assertEqual(errors, [])
+
+    def test_history_uses_first_and_latest_matching_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            manifest, _, docs_index = build_inputs(sekeuitest_snapshot=snapshot)
+            current_scope = report.compute_ut_scope_key(
+                "4187",
+                docs_index["documents"],
+                ["repo-a"],
+            )
+            base_report, _ = make_completed_report(sekeuitest_snapshot=snapshot)
+
+            def history(
+                run_id: str,
+                finished_at: str,
+                scope_key: str,
+                line_rate: float,
+                requirements: list[str] | None = None,
+            ) -> dict:
+                payload = copy.deepcopy(base_report)
+                req_values = requirements or ["4187"]
+                payload["meta"]["requirements"] = [
+                    {"id": item, "title": f"需求 {item}"} for item in req_values
+                ]
+                payload["meta"]["requirementKey"] = "-".join(req_values)
+                payload["execution"]["ut"] = {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "COMPLETED",
+                }
+                payload["utData"].update(
+                    runId=run_id,
+                    finishedAt=finished_at,
+                    scopeKey=scope_key,
+                    comparison={"baseline": None, "previous": None},
+                )
+                payload["utData"]["aggregate"].update(
+                    lineCovered=int(line_rate),
+                    lineTotal=100,
+                    lineRate=line_rate,
+                    branchCovered=int(line_rate - 10),
+                    branchTotal=100,
+                    branchRate=line_rate - 10,
+                )
+                payload["utData"]["modules"][0]["actual"].update(
+                    lineCovered=int(line_rate),
+                    lineTotal=100,
+                    lineRate=line_rate,
+                    branchCovered=int(line_rate - 10),
+                    branchTotal=100,
+                    branchRate=line_rate - 10,
+                )
+                return payload
+
+            reports = {
+                "invalid": history(
+                    "run-000",
+                    "2026-12-17 12:00",
+                    current_scope,
+                    99.0,
+                ),
+                "baseline": history(
+                    "run-001",
+                    "2026-12-18 16:20",
+                    current_scope,
+                    70.0,
+                ),
+                "middle": history(
+                    "run-002",
+                    "2026-12-20 10:00",
+                    current_scope,
+                    74.0,
+                ),
+                "previous": history(
+                    "run-003",
+                    "2026-12-21 18:10",
+                    current_scope,
+                    76.0,
+                ),
+                "wrong_scope": history(
+                    "run-004",
+                    "2026-12-22 08:00",
+                    "sha256:" + "f" * 64,
+                    99.0,
+                ),
+                "wrong_requirement": history(
+                    "run-005",
+                    "2026-12-22 09:00",
+                    current_scope,
+                    99.0,
+                    requirements=["9999"],
+                ),
+                "current_alias": history(
+                    RUN_ID,
+                    "2026-12-22 10:00",
+                    current_scope,
+                    99.0,
+                ),
+                "current_alias_prefixed": history(
+                    f"RV6-{RUN_ID}",
+                    "2026-12-22 10:01",
+                    current_scope,
+                    99.0,
+                ),
+            }
+            reports["invalid"]["utData"]["aggregate"].pop("branchRate")
+            report_root = snapshot / "docs" / "审查报告" / "web_ai" / "仓储管理"
+            for index, payload in enumerate(reports.values(), start=1):
+                write_json(
+                    report_root / f"run-{index}-data" / "report-data.json",
+                    payload,
+                )
+
+            comparison = runner._load_ut_comparison(
+                manifest,
+                requirement_ids=["4187"],
+                current_run_id=RUN_ID,
+                current_scope_key=current_scope,
+                current_modules=["repo-a"],
+            )
+            self.assertEqual(comparison["baseline"]["run"], "run-001")
+            self.assertEqual(comparison["previous"]["run"], "run-003")
+            self.assertEqual(comparison["baseline"]["main"]["lineRate"], 70.0)
+            self.assertEqual(comparison["previous"]["main"]["lineRate"], 76.0)
+
+            mismatch = runner._load_ut_comparison(
+                manifest,
+                requirement_ids=["4187"],
+                current_run_id=RUN_ID,
+                current_scope_key="sha256:" + "e" * 64,
+                current_modules=["repo-a"],
+            )
+            self.assertEqual(mismatch, {"baseline": None, "previous": None})
+
+
+class TcAndStateValidationTests(unittest.TestCase):
+    def test_tc_validation_rejects_partial_plan_writes_and_counts(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+        cases = [
+            (
+                lambda item: item["tcData"].update(directWrites=1),
+                "directWrites: must be 0",
+            ),
+            (
+                lambda item: item["tcData"].update(totalCases=1),
+                "all stage4 cases must execute",
+            ),
+            (
+                lambda item: item["tcData"]["cases"].pop(),
+                "cases: length must equal totalCases",
+            ),
+            (
+                lambda item: item["tcData"]["stage4Documents"][0].update(
+                    caseCount=1
+                ),
+                "must equal the sum of stage4 document case counts",
+            ),
+            (
+                lambda item: item["tcData"].update(retainedObjects=3),
+                "retainedObjects: cannot exceed createdObjects",
+            ),
+            (
+                lambda item: item["tcData"]["cases"][1].update(id="TC-001"),
+                "duplicate TC-001",
+            ),
+            (
+                lambda item: item["tcData"]["cases"][0].update(
+                    requirements=["9999"]
+                ),
+                "contains unknown requirement",
+            ),
+            (
+                lambda item: item["tcData"].update(
+                    evidencePath="../outside/"
+                ),
+                "must be under .data/evidence/tc/",
+            ),
+        ]
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                errors = report.validate_report_data(
+                    candidate,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                )
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    errors,
+                )
+
+    def test_skip_state_requires_null_data(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+        candidates = []
+
+        first = copy.deepcopy(base)
+        first["execution"]["ut"] = {
+            "requested": False,
+            "requestSource": "command:--no-ut",
+            "status": "SKIPPED_BY_USER",
+        }
+        candidates.append((first, "only COMPLETED may carry utData"))
+
+        second = copy.deepcopy(base)
+        second["execution"]["ut"] = {
+            "requested": True,
+            "requestSource": "default",
+            "status": "SKIPPED_BY_USER",
+        }
+        second["utData"] = None
+        candidates.append((second, "requested execution cannot be SKIPPED_BY_USER"))
+
+        third = copy.deepcopy(base)
+        third["execution"]["ut"] = {
+            "requested": False,
+            "requestSource": "command:--no-ut",
+            "status": "FAILED",
+        }
+        third["utData"] = None
+        candidates.append((third, "unrequested execution must be SKIPPED_BY_USER"))
+
+        for candidate, expected in candidates:
+            with self.subTest(expected=expected):
+                errors = report.validate_report_data(
+                    candidate,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                )
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    errors,
+                )
+
+    def test_doc_schema_block_only_blocks_tc(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            run_dir = root / "run"
+            manifest["paths"]["run_dir"] = str(run_dir)
+            ut_raw = make_ut_data(manifest, docs_index)
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": "2026-12-22 16:00",
+                    "data": {
+                        "finishedAt": ut_raw["finishedAt"],
+                        "aggregate": ut_raw["aggregate"],
+                        "modules": ut_raw["modules"],
+                    },
+                },
+            )
+            write_json(
+                run_dir / "tc-result.json",
+                {
+                    "status": "BLOCKED",
+                    "message": "DOC_SCHEMA_INVALID: 阶段四文档列顺序不符合 9 列规范",
+                    "progress": {"completed": 0, "total": 1},
+                    "data": None,
+                },
+            )
+            execution, ut_data, tc_data = runner._prepare_extension_inputs(
+                manifest,
+                docs_index,
+                ["4187"],
+                result_override={"ut": None, "tc": None},
+            )
+            self.assertEqual(execution["ut"]["status"], "COMPLETED")
+            self.assertEqual(execution["tc"]["status"], "BLOCKED")
+            self.assertIsNotNone(ut_data)
+            self.assertIsNone(tc_data)
+            data = report.build_report_data(
+                manifest,
+                change_set,
+                docs_index,
+                [],
+                "Asia/Shanghai",
+                "2026-12-22 16:00",
+                execution=execution,
+                ut_data=ut_data,
+                tc_data=tc_data,
+            )
+            validation_manifest = copy.deepcopy(manifest)
+            validation_manifest["execution"] = execution
+            self.assertEqual(
+                report.validate_report_data(
+                    data,
+                    manifest=validation_manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                ),
+                [],
+            )
+            markdown = report.render_markdown(data)
+            self.assertIn("## 03 UT 覆盖率", markdown)
+            self.assertIn("行 80.0% · 分支 80.0%", markdown)
+            self.assertIn("DOC_SCHEMA_INVALID", markdown)
+            self.assertNotIn("| TC通过率 | **50.0%**", markdown)
+
+
+class RenderingAndRunnerTests(unittest.TestCase):
+    def test_markdown_order_comparison_and_failure_copy(self) -> None:
+        base, inputs = make_completed_report()
+        scope_key = base["utData"]["scopeKey"]
+        base["utData"]["comparison"] = {
+            "baseline": {
+                "run": "run-baseline",
+                "finishedAt": "2026-12-18 16:20",
+                "scopeKey": scope_key,
+                "main": {"lineRate": 70.0, "branchRate": 60.0},
+                "modules": {
+                    "repo-a": {
+                        "actualLineRate": 70.0,
+                        "actualBranchRate": 60.0,
+                    }
+                },
+            },
+            "previous": {
+                "run": "run-previous",
+                "finishedAt": "2026-12-21 18:10",
+                "scopeKey": scope_key,
+                "main": {"lineRate": 75.0, "branchRate": 65.0},
+                "modules": {
+                    "repo-a": {
+                        "actualLineRate": 75.0,
+                        "actualBranchRate": 65.0,
+                    }
+                },
+            },
+        }
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+        self.assertEqual(
+            report.validate_report_data(
+                base,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(base)
+        headings = [
+            "## 01 审查概览",
+            "## 02 评审问题",
+            "## 03 UT 覆盖率",
+            "## 04 TC 真实执行",
+            "## 05 评审范围",
+        ]
+        positions = [markdown.index(item) for item in headings]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("| 执行组合 | 审查 / UT / TC |", markdown)
+        self.assertIn("核心指标 · 需求变更", markdown)
+        self.assertIn("| 行覆盖率 | 80.0% | +10.0% | +5.0% |", markdown)
+        self.assertIn("| 分支覆盖率 | 80.0% | +20.0% | +15.0% |", markdown)
+        self.assertNotIn(" pp", markdown)
+        self.assertIn("单测失败 1 项：入库导入失败 1 项。", markdown)
+        self.assertNotIn("不形成需求级", markdown)
+
+    def test_skipped_markdown_has_no_metrics(self) -> None:
+        manifest, change_set, docs_index = build_inputs()
+        execution = runner.build_execution_request(no_ut=True, no_tc=True)
+        data = report.build_report_data(
+            manifest,
+            change_set,
+            docs_index,
+            [],
+            "Asia/Shanghai",
+            "2026-12-22 16:00",
+            execution=execution,
+        )
+        validation_manifest = copy.deepcopy(manifest)
+        validation_manifest["execution"] = execution
+        self.assertEqual(
+            report.validate_report_data(
+                data,
+                manifest=validation_manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(data)
+        self.assertIn("| 执行组合 | 审查 |", markdown)
+        self.assertIn("用户选择未执行", markdown)
+        self.assertIn("本次触发通过 `--no-ut` 显式关闭该增量能力", markdown)
+        self.assertIn("本次触发通过 `--no-tc` 显式关闭该增量能力", markdown)
+        self.assertNotIn("行 80.0%", markdown)
+        self.assertNotIn("TC 通过率 | **", markdown)
+
+    def test_config_disabled_markdown_names_the_config_key(self) -> None:
+        manifest, change_set, docs_index = build_inputs()
+        execution = runner.build_execution_request(
+            config={
+                "execution": {
+                    "ut": {"enabledByDefault": False},
+                    "tc": {"enabledByDefault": False},
+                }
+            }
+        )
+        data = report.build_report_data(
+            manifest,
+            change_set,
+            docs_index,
+            [],
+            "Asia/Shanghai",
+            "2026-12-22 16:00",
+            execution=execution,
+        )
+        markdown = report.render_markdown(data)
+        self.assertIn("`execution.ut.enabledByDefault` 设为 `false`", markdown)
+        self.assertIn("`execution.tc.enabledByDefault` 设为 `false`", markdown)
+        self.assertNotIn("`enabledByDefault=false` 显式关闭", markdown)
+
+    def test_partial_execution_renders_preserved_evidence_without_metrics(self) -> None:
+        data, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        data["execution"]["ut"] = {
+            "requested": True,
+            "requestSource": "default",
+            "status": "PARTIAL",
+            "message": "一个模块执行失败",
+            "progress": {"completed": 1, "total": 2},
+            "evidence": {
+                "summary": "已完成 1/2 个模块；已保留 1 份模块执行记录、10 项单测结果（1 项失败）。",
+                "evidencePath": f".data/evidence/ut/{RUN_ID}/",
+            },
+        }
+        data["utData"] = None
+        manifest["execution"] = data["execution"]
+        self.assertEqual(
+            report.validate_report_data(
+                data,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(data)
+        self.assertIn("| 已保留证据 | 已完成 1/2 个模块", markdown)
+        self.assertIn(f"| 证据目录 | `.data/evidence/ut/{RUN_ID}/` |", markdown)
+        self.assertNotIn("行 80.0% · 分支 80.0%", markdown)
+
+        bad = copy.deepcopy(data)
+        bad["execution"]["ut"]["status"] = "COMPLETED"
+        bad["execution"]["ut"].pop("evidence")
+        bad["utData"] = make_ut_data(manifest, docs_index)
+        bad["execution"]["ut"]["evidence"] = {
+            "summary": "不应出现在完成结果中。"
+        }
+        errors = report.validate_report_data(bad)
+        self.assertTrue(
+            any("only PARTIAL, FAILED or BLOCKED may carry evidence" in error for error in errors),
+            errors,
+        )
+
+    def test_html_injects_v6_assets_without_placeholders(self) -> None:
+        data, _ = make_completed_report()
+        html = report.render_html(data)
+        self.assertNotIn("__REPORT_DATA__", html)
+        self.assertNotIn("/* __V6_CSS__ */", html)
+        self.assertNotIn("/* __V6_JS__ */", html)
+        self.assertIn("const REPORT_V6", html)
+        self.assertIn('"requirementKey":"4187"', html)
+        self.assertIn('id="utContent"', html)
+        self.assertIn('id="tcExplorer"', html)
+
+    def test_html_injects_report_data_after_css_and_js_assets(self) -> None:
+        data, _ = make_completed_report()
+        literal_markers = "/* __V6_CSS__ */ /* __V6_JS__ */"
+        data["meta"]["footerNote"] = literal_markers
+        html = report.render_html(data)
+        self.assertIn(
+            f'"footerNote":"{literal_markers}"',
+            html,
+        )
+        self.assertIn("const REPORT_V6", html)
+        self.assertIn('id="utContent"', html)
+
+    def test_sensitive_scan_covers_metadata_and_documents(self) -> None:
+        data, _ = make_completed_report()
+        data["meta"]["reportTag"] = "token=abcd12345678"
+        errors = report.validate_report_data(data)
+        self.assertTrue(
+            any("report-data.meta.reportTag" in error for error in errors),
+            errors,
+        )
+
+        data, _ = make_completed_report()
+        data["meta"]["footerNote"] = "mysql://user:pass@example.test/db"
+        errors = report.validate_report_data(data)
+        self.assertTrue(
+            any("report-data.meta.footerNote" in error for error in errors),
+            errors,
+        )
+
+        data, _ = make_completed_report()
+        data["documents"][0]["name"] = "13800138000-测试用例.md"
+        errors = report.validate_report_data(data)
+        self.assertTrue(
+            any("report-data.documents[0].name" in error for error in errors),
+            errors,
+        )
+
+    def test_build_report_rerun_from_blocked_to_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            (snapshot / "docs" / "审查报告").mkdir(parents=True)
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=snapshot
+            )
+            run_dir = root / "run"
+            manifest["paths"]["run_dir"] = str(run_dir)
+            manifest["scan_status"] = "ok"
+            write_json(run_dir / "run-manifest.json", manifest)
+            write_json(run_dir / "change-set.json", change_set)
+            write_json(run_dir / "docs-index.json", docs_index)
+            write_json(run_dir / "merged-issues.json", [])
+            args = Namespace(
+                run=str(run_dir),
+                issues=None,
+                review_time="2026-12-22 16:00",
+                report_tag=None,
+                footer_note=None,
+                ut_result=None,
+                tc_result=None,
+                json=True,
+            )
+
+            first = runner.cmd_build_report(args)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["summary"]["ut_status"], "BLOCKED")
+            self.assertEqual(first["summary"]["tc_status"], "BLOCKED")
+            first_validation = runner.cmd_validate(
+                Namespace(run=str(run_dir), data=None)
+            )
+            self.assertTrue(first_validation["ok"], first_validation)
+
+            ut_raw = make_ut_data(manifest, docs_index)
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": ut_raw["finishedAt"],
+                    "data": {
+                        "finishedAt": ut_raw["finishedAt"],
+                        "aggregate": ut_raw["aggregate"],
+                        "modules": ut_raw["modules"],
+                    },
+                },
+            )
+            write_json(
+                run_dir / "tc-result.json",
+                {"status": "COMPLETED", "data": make_tc_data()},
+            )
+
+            second = runner.cmd_build_report(args)
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["summary"]["ut_status"], "COMPLETED")
+            self.assertEqual(second["summary"]["tc_status"], "COMPLETED")
+            saved_manifest = json.loads(
+                (run_dir / "run-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_manifest["execution"]["ut"]["status"], "COMPLETED")
+            saved_report = json.loads(
+                (run_dir / "report-data.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_report["execution"]["tc"]["status"], "COMPLETED")
+            second_validation = runner.cmd_validate(
+                Namespace(run=str(run_dir), data=None)
+            )
+            self.assertTrue(second_validation["ok"], second_validation)
+
+
+class SchemaFileTests(unittest.TestCase):
+    def test_schema_json_files_parse(self) -> None:
+        schema_dir = ROOT / "references" / "schemas"
+        for path in schema_dir.glob("*.json"):
+            with self.subTest(path=path.name):
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                self.assertIsInstance(payload, dict)
+
+    def test_report_schema_matches_completed_and_partial_state_relations(self) -> None:
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            self.skipTest("jsonschema is unavailable")
+        schema = json.loads(
+            (ROOT / "references" / "schemas" / "report-data.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        validator = Draft202012Validator(schema)
+        data, _ = make_completed_report()
+        self.assertEqual(list(validator.iter_errors(data)), [])
+
+        partial = copy.deepcopy(data)
+        partial["execution"]["ut"] = {
+            "requested": True,
+            "requestSource": "default",
+            "status": "PARTIAL",
+            "progress": {"completed": 1, "total": 2},
+            "evidence": {
+                "summary": "已完成 1/2 个模块。",
+                "evidencePath": f".data/evidence/ut/{RUN_ID}/",
+            },
+        }
+        partial["utData"] = None
+        self.assertEqual(list(validator.iter_errors(partial)), [])
+
+        invalid = copy.deepcopy(data)
+        invalid["execution"]["ut"] = {
+            "requested": True,
+            "requestSource": "default",
+            "status": "PARTIAL",
+        }
+        self.assertTrue(list(validator.iter_errors(invalid)))
+
+        skipped_with_evidence = copy.deepcopy(partial)
+        skipped_with_evidence["execution"]["ut"] = {
+            "requested": False,
+            "requestSource": "command:--no-ut",
+            "status": "SKIPPED_BY_USER",
+            "evidence": {"summary": "不应保留证据。"},
+        }
+        self.assertTrue(list(validator.iter_errors(skipped_with_evidence)))
+
+
+if __name__ == "__main__":
+    unittest.main()

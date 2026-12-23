@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cumora requirement review runner (spec v5)."""
+"""Cumora requirement review runner (spec v6)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from review_api_caps import (
+    discover_api_capabilities,
+    summarize_capability_manifest,
+)
 from review_common import (
     ROLES,
     SCHEMA_VERSION,
@@ -39,6 +43,7 @@ from review_common import (
     remove_worktree,
     requirement_key,
     requirement_regex,
+    resolve_snapshot_relative_path,
     review_time_for_zone,
     run,
     run_dir_arg,
@@ -52,15 +57,40 @@ from review_common import (
     write_json,
     write_text,
 )
+from review_evidence import (
+    collect_configured_secrets,
+    prepare_evidence_tree,
+    redact_sensitive_text,
+    redact_sensitive_value,
+)
 from review_report import (
     _derive_scope_groups,
     _scope_bucket,
     _sort_requirements,
     build_report_data,
+    compute_ut_scope_key,
     render_html,
     render_markdown,
     validate_report_data,
 )
+from review_stage4 import (
+    build_actions_template,
+    compile_tc_plan,
+    load_json_file,
+    parse_stage4_documents,
+    validate_compiled_plan,
+)
+from review_tc_env import (
+    TcEnvironmentError,
+    load_tc_environment,
+)
+from review_tc_runner import (
+    TcPlanError,
+    execute_tc_plan,
+    load_tc_plan,
+    validate_compiled_plan_actions,
+)
+from review_ut import run_ut_execution
 
 
 def _python_module_available(name: str) -> bool:
@@ -247,6 +277,35 @@ def _commit_meta(snapshot: Path, sha: str, fallback: dict[str, Any] | None = Non
     return {"author": "", "timestamp": 0, "subject": ""}
 
 
+def _execution_tool_info() -> dict[str, dict[str, Any]]:
+    version_args = {
+        "ego-browser": ["--version"],
+        "node": ["--version"],
+        "pnpm": ["--version"],
+        "npm": ["--version"],
+        "mvn": ["-version"],
+        "mysql": ["--version"],
+    }
+    result: dict[str, dict[str, Any]] = {}
+    for name in ("ego-browser", "node", "pnpm", "npm", "mvn", "mysql"):
+        path = which(name)
+        info: dict[str, Any] = {"path": path or ""}
+        if path and name in version_args:
+            try:
+                proc = run([path, *version_args[name]], timeout=30, check=False)
+                lines = ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()
+                info["version"] = [line.strip() for line in lines if line.strip()][:2]
+                info["returncode"] = proc.returncode
+                info["ok"] = proc.returncode == 0
+            except ReviewError as exc:
+                info["error"] = str(exc)
+                info["ok"] = False
+        elif path:
+            info["ok"] = True
+        result[name] = info
+    return result
+
+
 def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -272,8 +331,85 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     checks["tools"] = tools
     if not tools.get("git", {}).get("path"):
         errors.append("git not found on PATH")
+    else:
+        try:
+            git_probe = run(["git", "--version"], timeout=30, check=False)
+            tools["git"]["returncode"] = git_probe.returncode
+            tools["git"]["ok"] = git_probe.returncode == 0
+            if git_probe.returncode != 0:
+                errors.append("git is present on PATH but failed to run")
+        except ReviewError as exc:
+            tools["git"]["ok"] = False
+            tools["git"]["error"] = str(exc)
+            errors.append(f"git is present on PATH but failed to run: {exc}")
+    execution_tools = _execution_tool_info()
+    checks["execution_tools"] = execution_tools
+    ut_config = _execution_config(config, "ut")
+    tc_config = _execution_config(config, "tc")
+    ut_default = bool(ut_config.get("enabledByDefault", True))
+    tc_default = bool(tc_config.get("enabledByDefault", True))
+    checks["execution_config"] = {
+        "ut": {
+            "enabledByDefault": ut_default,
+            "coverage": list(ut_config.get("coverage") or ["line", "branch"]),
+            "timeoutSeconds": int(ut_config.get("timeoutSeconds") or 1800),
+        },
+        "tc": {
+            "enabledByDefault": tc_default,
+            "engine": str(tc_config.get("engine") or "ego-browser"),
+            "profile": _tc_profile(config),
+            "fixturePolicy": str(tc_config.get("fixturePolicy") or "api_only"),
+            "retainCreatedData": bool(tc_config.get("retainCreatedData", True)),
+            "runAllCases": bool(tc_config.get("runAllCases", True)),
+        },
+    }
+    if ut_default:
+        for name, reason in (
+            ("node", "Web 单测与构建"),
+            ("pnpm", "Web 单测与构建"),
+            ("mvn", "Java 单测"),
+        ):
+            if not execution_tools.get(name, {}).get("path"):
+                warnings.append(
+                    f"{name} not found on PATH; affected repositories requiring {reason} cannot run UT"
+                )
+            elif execution_tools.get(name, {}).get("ok") is False:
+                errors.append(f"{name} is present on PATH but failed to run")
+    if tc_default:
+        if not execution_tools.get("ego-browser", {}).get("path"):
+            errors.append("ego-browser not found on PATH; default TC execution cannot start")
+        elif execution_tools.get("ego-browser", {}).get("ok") is False:
+            errors.append("ego-browser is present on PATH but failed to run")
+        if not execution_tools.get("mysql", {}).get("path"):
+            warnings.append(
+                "mysql CLI not found on PATH; read-only database assertions will be blocked"
+            )
+        elif execution_tools.get("mysql", {}).get("ok") is False:
+            errors.append("mysql is present on PATH but failed to run")
+        sekeuitest_path = Path(str((config.get("sekeuitest") or {}).get("path") or ""))
+        try:
+            environment = load_tc_environment(
+                sekeuitest_path,
+                _tc_test_db_path(config),
+                profile=_tc_profile(config),
+            )
+            checks["tc_environment"] = {
+                "valid": True,
+                "profile": environment.profile,
+                "webOrigin": environment.web_origin,
+                "appOrigin": environment.app_origin,
+                "companyName": environment.company_name,
+            }
+        except TcEnvironmentError as exc:
+            errors.append(f"TC test environment invalid: {exc}")
+            checks["tc_environment"] = {"valid": False}
 
-    for filename in ("report.template.html", "report.template.md"):
+    for filename in (
+        "report.template.html",
+        "report.template.md",
+        "report.v6.css",
+        "report.v6.js",
+    ):
         path = TEMPLATE_DIR / filename
         if not path.is_file():
             errors.append(f"fixed report template missing: {path}")
@@ -288,7 +424,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
             deprecated.append(f"repos[{repo.get('name')}].ut")
     if deprecated:
         warnings.append(
-            "v4 configuration fields are ignored by v5: " + ", ".join(sorted(set(deprecated)))
+            "legacy configuration fields are ignored by v6: " + ", ".join(sorted(set(deprecated)))
         )
 
     checks["repos"] = []
@@ -302,7 +438,8 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
             "branch": branch,
             "reachable": False,
         }
-        if not (path / ".git").is_dir():
+        inside_ok, inside_output = git_ok(path, "rev-parse", "--is-inside-work-tree")
+        if not inside_ok or inside_output.lower() != "true":
             errors.append(f"{name}: not a git repository: {path}")
             checks["repos"].append(info)
             continue
@@ -332,11 +469,369 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": not errors, "errors": errors, "warnings": warnings, "checks": checks}
 
 
+def build_execution_request(
+    *,
+    no_ut: bool = False,
+    no_tc: bool = False,
+    config: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    ut_default = (
+        bool(_execution_config(config, "ut").get("enabledByDefault", True))
+        if isinstance(config, dict)
+        else True
+    )
+    tc_default = (
+        bool(_execution_config(config, "tc").get("enabledByDefault", True))
+        if isinstance(config, dict)
+        else True
+    )
+    ut_requested = ut_default and not no_ut
+    tc_requested = tc_default and not no_tc
+    ut_source = (
+        "default"
+        if ut_requested
+        else ("command:--no-ut" if no_ut else "config:enabledByDefault=false")
+    )
+    tc_source = (
+        "default"
+        if tc_requested
+        else ("command:--no-tc" if no_tc else "config:enabledByDefault=false")
+    )
+    return {
+        "ut": {
+            "requested": ut_requested,
+            "requestSource": ut_source,
+            "status": "PENDING" if ut_requested else "SKIPPED_BY_USER",
+        },
+        "tc": {
+            "requested": tc_requested,
+            "requestSource": tc_source,
+            "status": "PENDING" if tc_requested else "SKIPPED_BY_USER",
+        },
+    }
+
+
+def _resolve_config_path(config: dict[str, Any], raw: str | Path) -> Path:
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        config_base = Path(str(config.get("_config_path") or ".")).resolve().parent
+        path = config_base / path
+    return path.resolve()
+
+
+def _execution_config(config: dict[str, Any], kind: str) -> dict[str, Any]:
+    execution = config.get("execution")
+    if not isinstance(execution, dict):
+        return {}
+    value = execution.get(kind)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _tc_profile(config: dict[str, Any]) -> str:
+    return str(_execution_config(config, "tc").get("profile") or "v1_test")
+
+
+def _tc_test_db_path(config: dict[str, Any]) -> Path:
+    raw = str(
+        _execution_config(config, "tc").get("testDbConfig")
+        or "~/.config/recircle/test-db.json"
+    )
+    return _resolve_config_path(config, raw)
+
+
+def _tc_browser_profile(config: dict[str, Any]) -> str:
+    return str(
+        _execution_config(config, "tc").get("browserProfileId") or ""
+    ).strip()
+
+
+def _tc_browser_command(config: dict[str, Any]) -> list[str] | None:
+    raw = _execution_config(config, "tc").get("browserCommand")
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        value = raw.strip()
+        return [value] if value else None
+    if (
+        isinstance(raw, list)
+        and raw
+        and all(isinstance(item, str) and item.strip() for item in raw)
+    ):
+        return [str(item) for item in raw]
+    raise ReviewError(
+        "execution.tc.browserCommand must be a non-empty string or string array"
+    )
+
+
+def _tc_case_timeout(config: dict[str, Any], override: int | None = None) -> int:
+    raw = override
+    if raw is None:
+        raw = _execution_config(config, "tc").get("caseTimeoutSeconds", 300)
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 10 <= raw <= 3600:
+        raise ReviewError(
+            "TC case timeout must be an integer between 10 and 3600 seconds"
+        )
+    return raw
+
+
+def _collect_run_redaction_secrets(
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+) -> tuple[str, ...]:
+    document_repo = next(
+        (
+            repo
+            for repo in manifest.get("repos") or []
+            if isinstance(repo, dict) and repo.get("is_document_repo")
+        ),
+        None,
+    )
+    snapshot = (
+        Path(str(document_repo.get("snapshot_path") or ""))
+        if isinstance(document_repo, dict) and document_repo.get("snapshot_path")
+        else None
+    )
+    return collect_configured_secrets(
+        sekeuitest_snapshot=snapshot,
+        test_db_path=_tc_test_db_path(config),
+        profile=_tc_profile(config),
+    )
+
+
+def _persist_extension_result(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    kind: str,
+    result: dict[str, Any],
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> Path:
+    if kind not in {"ut", "tc"}:
+        raise ReviewError(f"unsupported extension kind: {kind}")
+    status = str(result.get("status") or "").upper()
+    allowed = {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}
+    if status not in allowed:
+        raise ReviewError(
+            f"{kind} extension result status must be COMPLETED, PARTIAL, FAILED or BLOCKED"
+        )
+    sanitized = redact_sensitive_value(result, extra_secrets=extra_secrets)
+    sanitized["status"] = status
+    if status == "COMPLETED" and not isinstance(sanitized.get("data"), dict):
+        raise ReviewError(f"{kind} COMPLETED result requires an object data payload")
+    if status != "COMPLETED":
+        evidence_run_id = str(manifest.get("run_id") or run_dir.name)
+        evidence = _partial_evidence_summary(
+            kind,
+            sanitized.get("data"),
+            sanitized.get("progress"),
+            run_id=evidence_run_id,
+            message=str(sanitized.get("message") or ""),
+        )
+        if (
+            isinstance(evidence, dict)
+            and evidence.get("evidencePath")
+            and not (run_dir / "evidence" / kind / evidence_run_id).is_dir()
+        ):
+            evidence.pop("evidencePath", None)
+        if evidence:
+            sanitized["evidence"] = evidence
+    path = run_dir / f"{kind}-result.json"
+    write_json(path, sanitized)
+
+    execution = manifest.setdefault("execution", {})
+    current = execution.get(kind)
+    current = dict(current) if isinstance(current, dict) else {}
+    request_source = str(
+        current.get("requestSource")
+        or ("default" if current.get("requested", True) else "unspecified")
+    )
+    update: dict[str, Any] = {
+        "requested": bool(current.get("requested", True)),
+        "requestSource": request_source,
+        "status": status,
+    }
+    message = str(sanitized.get("message") or "").strip()
+    if message:
+        update["message"] = message[:4000]
+    progress = sanitized.get("progress")
+    if isinstance(progress, dict):
+        completed = progress.get("completed")
+        total = progress.get("total")
+        if isinstance(completed, int) and isinstance(total, int):
+            update["progress"] = {
+                "completed": max(0, completed),
+                "total": max(0, total),
+            }
+    if isinstance(sanitized.get("evidence"), dict):
+        update["evidence"] = sanitized["evidence"]
+    execution[kind] = update
+    manifest.setdefault("paths", {})[f"{kind}_result"] = str(path)
+    save_run(run_dir, manifest)
+    return path
+
+
+def _partial_evidence_summary(
+    kind: str,
+    data: Any,
+    progress: Any,
+    *,
+    run_id: str,
+    message: str = "",
+) -> dict[str, Any] | None:
+    data = data if isinstance(data, dict) else {}
+    progress = progress if isinstance(progress, dict) else {}
+    completed = progress.get("completed")
+    total = progress.get("total")
+    completed = completed if isinstance(completed, int) and not isinstance(completed, bool) else 0
+    total = total if isinstance(total, int) and not isinstance(total, bool) else 0
+
+    def nonnegative_int(value: Any) -> int:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return 0
+
+    summary = ""
+    evidence_path = ""
+    if kind == "ut":
+        modules = data.get("modules") if isinstance(data.get("modules"), list) else []
+        if not modules:
+            if total <= 0 or not message.strip():
+                return None
+            summary = (
+                f"已完成 0/{total} 个模块；未形成完整模块结果，"
+                "已保留失败摘要与已生成的执行证据（如有）。"
+            )
+        else:
+            tests_total = 0
+            tests_failed = 0
+            for module in modules:
+                tests = module.get("tests") if isinstance(module, dict) else None
+                tests = tests if isinstance(tests, dict) else {}
+                tests_total += nonnegative_int(tests.get("total"))
+                tests_failed += nonnegative_int(tests.get("failed"))
+            summary = (
+                f"已完成 {max(0, min(completed, total))}/{max(0, total)} 个模块；"
+                f"已保留 {len(modules)} 份模块执行记录、{tests_total} 项单测结果"
+                f"（{tests_failed} 项失败）。"
+            )
+        if re.fullmatch(r"[A-Za-z0-9._-]+", run_id) and run_id not in {".", ".."}:
+            evidence_path = f".data/evidence/ut/{run_id}/"
+    elif kind == "tc":
+        cases = data.get("cases") if isinstance(data.get("cases"), list) else []
+        evidence_path = str(data.get("evidencePath") or "").replace("\\", "/")
+        if not evidence_path.startswith(".data/evidence/tc/") or ".." in evidence_path:
+            evidence_path = ""
+        if not cases and not evidence_path:
+            return None
+        summary = (
+            f"已完成 {max(0, min(completed, total))}/{max(0, total)} 条用例，"
+            f"已保留 {len(cases)} 条逐项记录"
+            f"（{nonnegative_int(data.get('passed'))} 通过、"
+            f"{nonnegative_int(data.get('failed'))} 失败、"
+            f"{nonnegative_int(data.get('blocked'))} 阻塞、"
+            f"{nonnegative_int(data.get('notRun'))} 未执行）；"
+            f"API 创建 {nonnegative_int(data.get('createdObjects'))} 个对象"
+            f"（保留 {nonnegative_int(data.get('retainedObjects'))} 个），"
+            f"{nonnegative_int(data.get('readOnlyAssertions'))} 次只读断言、"
+            f"{nonnegative_int(data.get('screenshots'))} 张截图、"
+            f"{nonnegative_int(data.get('browserLogs'))} 份浏览器日志。"
+        )
+    else:
+        return None
+    if not summary:
+        return None
+    evidence: dict[str, Any] = {"summary": summary[:800]}
+    if evidence_path:
+        evidence["evidencePath"] = evidence_path
+    return evidence
+
+
+def _require_requested(manifest: dict[str, Any], kind: str) -> bool:
+    execution = manifest.get("execution")
+    execution = execution if isinstance(execution, dict) else {}
+    value = execution.get(kind)
+    return bool(value.get("requested")) if isinstance(value, dict) else True
+
+
+def _skipped_extension_message(manifest: dict[str, Any], kind: str) -> str:
+    execution = manifest.get("execution")
+    execution = execution if isinstance(execution, dict) else {}
+    current = execution.get(kind)
+    current = current if isinstance(current, dict) else {}
+    source = str(current.get("requestSource") or "")
+    is_ut = kind == "ut"
+    flag = "--no-ut" if is_ut else "--no-tc"
+    capability = "UT 覆盖率执行" if is_ut else "TC 主流程"
+    if source == "config:enabledByDefault=false":
+        key = "execution.ut.enabledByDefault" if is_ut else "execution.tc.enabledByDefault"
+        return f"本次运行配置将 {key} 设为 false，未请求执行。"
+    if source == f"command:{flag}":
+        return f"用户通过 {flag} 显式跳过 {capability}。"
+    return f"本次运行未请求 {capability}。"
+
+
+def _stage4_documents(docs_index: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        dict(doc)
+        for doc in docs_index.get("documents") or []
+        if isinstance(doc, dict) and doc.get("stage") == STAGES[3] and doc.get("path")
+    ]
+
+
+def _validation_error_message(errors: Sequence[dict[str, Any]]) -> str:
+    rendered: list[str] = []
+    for error in errors[:12]:
+        path = str(error.get("path") or "")
+        line = error.get("line")
+        location = f"{path}:{line}" if line else path
+        message = str(error.get("message") or "").strip()
+        if message:
+            rendered.append(f"{location}: {message}" if location else message)
+    suffix = f"；另有 {len(errors) - 12} 项" if len(errors) > 12 else ""
+    return "DOC_SCHEMA_INVALID：" + "；".join(rendered) + suffix
+
+
+def _write_tc_blocked(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    message: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+    progress: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    result = {
+        "status": "BLOCKED",
+        "message": message[:4000],
+        "progress": progress or {"completed": 0, "total": 0},
+        "finishedAt": review_time_for_zone(str(manifest.get("timezone") or "Asia/Shanghai")),
+        "data": None,
+    }
+    path = _persist_extension_result(
+        run_dir,
+        manifest,
+        "tc",
+        result,
+        extra_secrets=extra_secrets,
+    )
+    return {
+        "ok": True,
+        "run_id": manifest.get("run_id"),
+        "status": "BLOCKED",
+        "message": result["message"],
+        "tc_result": str(path),
+    }
+
+
 def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
     config = load_config(args.config)
     requirements = normalize_requirements(args.requirements)
     req_key = requirement_key(requirements)
     timezone_name = str(config.get("timezone") or "Asia/Shanghai")
+    execution = build_execution_request(
+        no_ut=bool(getattr(args, "no_ut", False)),
+        no_tc=bool(getattr(args, "no_tc", False)),
+        config=config,
+    )
 
     snapshot_specs = _snapshot_repos(config)
     verified: list[dict[str, Any]] = []
@@ -431,6 +926,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
             "message_id": getattr(args, "message_id", "") or "",
             "triggered_at": now_iso(),
         },
+        "execution": execution,
         "repos": repos_manifest,
         "documents": [],
         "source_documents": [],
@@ -445,7 +941,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
                     ),
                     "",
                 ),
-                "prompt_version": "v5",
+                "prompt_version": "v6",
             }
             for role in ROLES
         ],
@@ -453,8 +949,13 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
             "run_dir": str(run_dir),
             "temp_root": str(temp_root),
             "publish_worktree": str(temp_root / "publish" / "sekeuitest"),
+            "evidence_root": str(run_dir / "evidence"),
+            "ut_result": str(run_dir / "ut-result.json"),
+            "tc_result": str(run_dir / "tc-result.json"),
         },
     }
+    (run_dir / "evidence" / "ut").mkdir(parents=True, exist_ok=True)
+    (run_dir / "evidence" / "tc").mkdir(parents=True, exist_ok=True)
     write_json(run_dir / "run-manifest.json", manifest)
     write_json(
         run_dir / "scan.json",
@@ -483,6 +984,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
         "run_dir": str(run_dir),
         "manifest": str(run_dir / "run-manifest.json"),
         "scope": manifest["scope"],
+        "execution": execution,
         "repos": [
             {
                 "name": item["name"],
@@ -843,15 +1345,24 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     }
     for token in getattr(args, "dependency", None) or []:
         repo_name, separator, raw_path = str(token).partition(":")
-        path = raw_path.replace("\\", "/")
-        if not separator or repo_name not in snapshots or not path:
+        if not separator or repo_name not in snapshots or not raw_path:
             raise ReviewError("--dependency must be <business-repo>:<path>")
         repo_row = next(
             repo for repo in business_repos if repo.get("name") == repo_name
         )
         snapshot = Path(str(repo_row.get("snapshot_path") or ""))
-        if not (snapshot / path).is_file():
+        try:
+            dependency_path = resolve_snapshot_relative_path(
+                snapshot,
+                raw_path,
+                label="--dependency path",
+            )
+        except (ValueError, OSError) as exc:
+            raise ReviewError(str(exc)) from exc
+        if not dependency_path.is_file():
+            path = raw_path
             raise ReviewError(f"dependency not found in snapshot: {repo_name}:{path}")
+        path = dependency_path.relative_to(snapshot.resolve()).as_posix()
         context_files.append({"repo": repo_name, "path": path})
 
     repo_order = [str(repo.get("name")) for repo in business_repos]
@@ -1348,6 +1859,365 @@ def cmd_source_text(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def cmd_execute_ut(args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = run_dir_arg(args.run)
+    manifest = load_run(run_dir)
+    if not _require_requested(manifest, "ut"):
+        return {
+            "ok": True,
+            "run_id": manifest.get("run_id"),
+            "status": "SKIPPED_BY_USER",
+            "message": _skipped_extension_message(manifest, "ut"),
+        }
+    config = load_config(getattr(args, "config", None))
+    change_set_path = run_dir / "change-set.json"
+    if not change_set_path.is_file():
+        raise ReviewError("change-set.json not found; run scan before execute-ut")
+    change_set = read_json(change_set_path)
+    timeout = getattr(args, "timeout", None)
+    if timeout is None:
+        timeout = _execution_config(config, "ut").get("timeoutSeconds", 1800)
+    if not isinstance(timeout, int) or not 30 <= timeout <= 14400:
+        raise ReviewError("UT timeout must be an integer between 30 and 14400 seconds")
+    secrets = _collect_run_redaction_secrets(manifest, config)
+    result = run_ut_execution(
+        run_dir,
+        manifest,
+        change_set,
+        timeout=timeout,
+        extra_secrets=secrets,
+    )
+    result_path = _persist_extension_result(
+        run_dir,
+        manifest,
+        "ut",
+        result,
+        extra_secrets=secrets,
+    )
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    modules = data.get("modules") if isinstance(data.get("modules"), list) else []
+    return {
+        "ok": True,
+        "run_id": manifest.get("run_id"),
+        "status": result.get("status"),
+        "message": result.get("message") or "",
+        "progress": result.get("progress"),
+        "modules": len(modules),
+        "ut_result": str(result_path),
+    }
+
+
+def cmd_discover_api(args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = run_dir_arg(args.run)
+    manifest = load_run(run_dir)
+    if not _require_requested(manifest, "tc"):
+        return {
+            "ok": True,
+            "run_id": manifest.get("run_id"),
+            "status": "SKIPPED_BY_USER",
+            "message": _skipped_extension_message(manifest, "tc"),
+        }
+    config = load_config(getattr(args, "config", None))
+    secrets = _collect_run_redaction_secrets(manifest, config)
+    snapshot, _ = _snapshot_for(manifest, "sekeuitest")
+    try:
+        environment = load_tc_environment(
+            snapshot,
+            _tc_test_db_path(config),
+            profile=_tc_profile(config),
+        )
+        capability_manifest = discover_api_capabilities(manifest, snapshot, environment)
+    except Exception as exc:
+        detail = redact_sensitive_text(str(exc), extra_secrets=secrets)
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_ENVIRONMENT_OR_API_DISCOVERY_FAILED：{detail}",
+            extra_secrets=secrets,
+        )
+
+    sanitized = redact_sensitive_value(capability_manifest, extra_secrets=secrets)
+    output = run_dir / "api-capabilities.json"
+    write_json(output, sanitized)
+    manifest.setdefault("paths", {})["api_capabilities"] = str(output)
+    save_run(run_dir, manifest)
+    return {
+        "ok": True,
+        "run_id": manifest.get("run_id"),
+        "status": "READY",
+        "api_capabilities": str(output),
+        "summary": summarize_capability_manifest(sanitized),
+    }
+
+
+def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = run_dir_arg(args.run)
+    manifest = load_run(run_dir)
+    if not _require_requested(manifest, "tc"):
+        return {
+            "ok": True,
+            "run_id": manifest.get("run_id"),
+            "status": "SKIPPED_BY_USER",
+            "message": _skipped_extension_message(manifest, "tc"),
+        }
+    config = load_config(getattr(args, "config", None))
+    secrets = _collect_run_redaction_secrets(manifest, config)
+    docs_path = run_dir / "docs-index.json"
+    if not docs_path.is_file():
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "TC_DOCS_INDEX_MISSING：docs-index.json 不存在，请先运行 index-docs。",
+            extra_secrets=secrets,
+        )
+    docs_index = read_json(docs_path)
+    if docs_index.get("status") != "ok":
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "TC_DOCS_INDEX_INVALID：docs-index.json 状态不是 ok。",
+            extra_secrets=secrets,
+        )
+    requirements = manifest_requirements(manifest)
+    stage4_docs = _stage4_documents(docs_index)
+    if not stage4_docs:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "STAGE4_DOC_NOT_FOUND：未定位到目标需求的阶段四测试用例文档。",
+            extra_secrets=secrets,
+        )
+
+    snapshot, _ = _snapshot_for(manifest, "sekeuitest")
+    parsed = parse_stage4_documents(snapshot, stage4_docs, requirements)
+    write_json(
+        run_dir / "stage4-validation.json",
+        redact_sensitive_value(parsed, extra_secrets=secrets),
+    )
+    manifest.setdefault("paths", {})["stage4_validation"] = str(
+        run_dir / "stage4-validation.json"
+    )
+    save_run(run_dir, manifest)
+    if not parsed.get("valid"):
+        message = _validation_error_message(parsed.get("errors") or [])
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            message,
+            extra_secrets=secrets,
+        )
+
+    template = build_actions_template(parsed)
+    if getattr(args, "emit_actions_template", None):
+        template_path = Path(args.emit_actions_template).expanduser().resolve()
+        write_json(template_path, redact_sensitive_value(template, extra_secrets=secrets))
+        manifest.setdefault("paths", {})["tc_actions_template"] = str(template_path)
+        save_run(run_dir, manifest)
+        return {
+            "ok": True,
+            "run_id": manifest.get("run_id"),
+            "status": "TEMPLATE_READY",
+            "template": str(template_path),
+            "caseCount": len(parsed.get("cases") or []),
+        }
+
+    actions_path = getattr(args, "actions", None)
+    if not parsed.get("cases"):
+        action_payload: Any = template
+    elif not actions_path:
+        raise ReviewError("--actions is required when stage-4 documents contain cases")
+    else:
+        try:
+            action_payload = load_json_file(Path(actions_path).expanduser().resolve())
+        except ValueError as exc:
+            return _write_tc_blocked(
+                run_dir,
+                manifest,
+                f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+                extra_secrets=secrets,
+            )
+
+    run_id = str(manifest.get("run_id") or run_dir.name)
+    try:
+        plan = compile_tc_plan(
+            parsed=parsed,
+            actions_payload=action_payload,
+            run_id=run_id,
+            requirement_key_value="-".join(requirements),
+            generated_at=now_iso(),
+            object_prefix=f"RV6-{run_id}-",
+            session_name=f"rv6-{run_id}",
+        )
+    except (TypeError, ValueError) as exc:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+            extra_secrets=secrets,
+        )
+    plan_errors = validate_compiled_plan(plan, parsed)
+    if not plan_errors:
+        plan_errors = validate_compiled_plan_actions(plan)
+    if plan_errors:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "TC_PLAN_INVALID：" + "；".join(plan_errors),
+            extra_secrets=secrets,
+        )
+
+    plan_path = run_dir / "tc-plan.json"
+    write_json(plan_path, redact_sensitive_value(plan, extra_secrets=secrets))
+    stale_result = run_dir / "tc-result.json"
+    if stale_result.exists():
+        stale_result.unlink()
+    current = manifest.setdefault("execution", {}).get("tc")
+    current = dict(current) if isinstance(current, dict) else {}
+    manifest["execution"]["tc"] = {
+        "requested": True,
+        "requestSource": str(current.get("requestSource") or "default"),
+        "status": "PENDING",
+    }
+    manifest.setdefault("paths", {})["tc_plan"] = str(plan_path)
+    save_run(run_dir, manifest)
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "status": "READY",
+        "tc_plan": str(plan_path),
+        "stage4Docs": len(plan.get("documents") or []),
+        "plannedCases": len(plan.get("cases") or []),
+    }
+
+
+def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = run_dir_arg(args.run)
+    manifest = load_run(run_dir)
+    if not _require_requested(manifest, "tc"):
+        return {
+            "ok": True,
+            "run_id": manifest.get("run_id"),
+            "status": "SKIPPED_BY_USER",
+            "message": _skipped_extension_message(manifest, "tc"),
+        }
+    config = load_config(getattr(args, "config", None))
+    secrets = _collect_run_redaction_secrets(manifest, config)
+    try:
+        case_timeout = _tc_case_timeout(config, getattr(args, "timeout", None))
+        browser_command = _tc_browser_command(config)
+    except ReviewError as exc:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_CONFIG_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+            extra_secrets=secrets,
+        )
+
+    paths = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
+    plan_path = Path(str(paths.get("tc_plan") or run_dir / "tc-plan.json"))
+    try:
+        plan = load_tc_plan(run_dir, plan_path)
+    except (TcPlanError, ValueError) as exc:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+            extra_secrets=secrets,
+        )
+
+    capabilities_path = Path(
+        str(paths.get("api_capabilities") or run_dir / "api-capabilities.json")
+    )
+    if not capabilities_path.is_file():
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "TC_API_CAPABILITIES_MISSING：api-capabilities.json 不存在，请先运行 discover-api。",
+            extra_secrets=secrets,
+        )
+    try:
+        capabilities = read_json(capabilities_path)
+    except ReviewError as exc:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_API_CAPABILITIES_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+            extra_secrets=secrets,
+        )
+    if not isinstance(capabilities, dict):
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            "TC_API_CAPABILITIES_INVALID：api-capabilities.json 顶层必须是对象。",
+            extra_secrets=secrets,
+        )
+
+    snapshot, _ = _snapshot_for(manifest, "sekeuitest")
+    try:
+        environment = load_tc_environment(
+            snapshot,
+            _tc_test_db_path(config),
+            profile=_tc_profile(config),
+        )
+    except TcEnvironmentError as exc:
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_ENVIRONMENT_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
+            extra_secrets=secrets,
+        )
+
+    try:
+        result = execute_tc_plan(
+            run_dir,
+            manifest,
+            plan,
+            capabilities,
+            environment,
+            browser_command=browser_command,
+            browser_profile_id=_tc_browser_profile(config) or None,
+            timeout_seconds=case_timeout,
+            extra_secrets=secrets,
+        )
+    except Exception as exc:
+        result = {
+            "status": "FAILED",
+            "message": redact_sensitive_text(
+                f"TC_EXECUTOR_ERROR：{type(exc).__name__}: {exc}",
+                extra_secrets=secrets,
+            ),
+            "progress": {"completed": 0, "total": len(plan.get("cases") or [])},
+            "finishedAt": review_time_for_zone(
+                str(manifest.get("timezone") or "Asia/Shanghai")
+            ),
+            "data": None,
+        }
+    result_path = _persist_extension_result(
+        run_dir,
+        manifest,
+        "tc",
+        result,
+        extra_secrets=secrets,
+    )
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    return {
+        "ok": True,
+        "run_id": manifest.get("run_id"),
+        "status": result.get("status"),
+        "message": redact_sensitive_text(
+            str(result.get("message") or ""),
+            extra_secrets=secrets,
+        ),
+        "progress": result.get("progress"),
+        "totalCases": int(data.get("totalCases") or 0),
+        "passed": int(data.get("passed") or 0),
+        "failed": int(data.get("failed") or 0),
+        "blocked": int(data.get("blocked") or 0),
+        "notRun": int(data.get("notRun") or 0),
+        "tc_result": str(result_path),
+    }
+
+
 def _load_issues_input(path: Path) -> list[dict[str, Any]]:
     data = read_json(path)
     if isinstance(data, list):
@@ -1355,6 +2225,357 @@ def _load_issues_input(path: Path) -> list[dict[str, Any]]:
     if isinstance(data, dict) and isinstance(data.get("issues"), list):
         return [item for item in data["issues"] if isinstance(item, dict)]
     raise ReviewError("issues input must be a JSON array or an object with an 'issues' array")
+
+
+def _load_extension_result(
+    run_dir: Path,
+    kind: str,
+    override: str | None = None,
+) -> dict[str, Any] | None:
+    path = Path(override).expanduser().resolve() if override else run_dir / f"{kind}-result.json"
+    if not path.is_file():
+        if override:
+            raise ReviewError(f"{kind} result file not found: {path}")
+        return None
+    raw = read_json(path)
+    if not isinstance(raw, dict):
+        raise ReviewError(f"{kind} result must be a JSON object: {path}")
+    is_wrapper = any(key in raw for key in ("status", "data", "progress"))
+    if is_wrapper:
+        status = str(raw.get("status") or "COMPLETED").upper()
+        if status not in {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}:
+            raise ReviewError(
+                f"{kind} result status must be COMPLETED, PARTIAL, FAILED or BLOCKED"
+            )
+        result = {
+            "status": status,
+            "message": str(raw.get("message") or ""),
+            "progress": raw.get("progress"),
+            "finishedAt": raw.get("finishedAt"),
+            "data": raw.get("data"),
+            "evidence": raw.get("evidence"),
+            "path": str(path),
+        }
+    else:
+        result = {
+            "status": "COMPLETED",
+            "message": "",
+            "progress": None,
+            "finishedAt": None,
+            "data": raw,
+            "evidence": None,
+            "path": str(path),
+        }
+    if result["status"] == "COMPLETED" and not isinstance(result["data"], dict):
+        raise ReviewError(f"{kind} result status COMPLETED requires an object data payload")
+    return result
+
+
+def _ut_scope_key(
+    requirement_key_value: str,
+    docs_index: dict[str, Any],
+    ut_data: dict[str, Any],
+) -> str:
+    modules = [
+        str(module.get("name") or "")
+        for module in ut_data.get("modules") or []
+        if isinstance(module, dict) and str(module.get("name") or "").strip()
+    ]
+    return compute_ut_scope_key(
+        requirement_key_value,
+        docs_index.get("documents") or [],
+        modules,
+    )
+
+
+def _ut_history_reference(
+    candidate: dict[str, Any],
+    *,
+    current_scope_key: str,
+    current_modules: list[str],
+) -> dict[str, Any] | None:
+    if candidate.get("scopeKey") != current_scope_key:
+        return None
+    aggregate = candidate.get("aggregate")
+    modules = candidate.get("modules")
+    if not isinstance(aggregate, dict) or not isinstance(modules, dict):
+        return None
+    module_rates: dict[str, dict[str, Any]] = {}
+    for name in current_modules:
+        entry = modules.get(name)
+        if not isinstance(entry, dict):
+            return None
+        module_rates[name] = {
+            "actualLineRate": entry.get("actualLineRate"),
+            "actualBranchRate": entry.get("actualBranchRate"),
+        }
+    return {
+        "run": candidate["run"],
+        "finishedAt": candidate["finishedAt"],
+        "scopeKey": current_scope_key,
+        "main": {
+            "lineRate": aggregate.get("lineRate"),
+            "branchRate": aggregate.get("branchRate"),
+        },
+        "modules": module_rates,
+    }
+
+
+def _load_ut_comparison(
+    manifest: dict[str, Any],
+    *,
+    requirement_ids: list[str],
+    current_run_id: str,
+    current_scope_key: str,
+    current_modules: list[str],
+) -> dict[str, Any]:
+    empty = {"baseline": None, "previous": None}
+    document_repo = next(
+        (
+            repo
+            for repo in manifest.get("repos") or []
+            if isinstance(repo, dict) and repo.get("is_document_repo")
+        ),
+        None,
+    )
+    if not isinstance(document_repo, dict):
+        return empty
+    snapshot = Path(str(document_repo.get("snapshot_path") or ""))
+    report_root = str(
+        (manifest.get("sekeuitest") or {}).get("report_root") or "docs/审查报告"
+    )
+    try:
+        root = resolve_snapshot_relative_path(
+            snapshot,
+            report_root,
+            label="sekeuitest report_root",
+        )
+    except (ValueError, OSError):
+        return empty
+    if not root.is_dir():
+        return empty
+
+    current_run_aliases = {current_run_id, f"RV6-{current_run_id}"}
+    candidates: dict[tuple[str, str], dict[str, Any]] = {}
+    for path in root.rglob("*-data/report-data.json"):
+        try:
+            report = read_json(path)
+        except ReviewError:
+            continue
+        if not isinstance(report, dict):
+            continue
+        meta = report.get("meta")
+        execution = report.get("execution")
+        ut_data = report.get("utData")
+        if not isinstance(meta, dict) or not isinstance(execution, dict):
+            continue
+        ut_execution = execution.get("ut")
+        if (
+            not isinstance(ut_execution, dict)
+            or ut_execution.get("requested") is not True
+            or ut_execution.get("status") != "COMPLETED"
+            or not isinstance(ut_data, dict)
+        ):
+            continue
+        report_requirements = [
+            str(item.get("id"))
+            for item in meta.get("requirements") or []
+            if isinstance(item, dict) and item.get("id")
+        ]
+        if report_requirements != requirement_ids:
+            continue
+        try:
+            if validate_report_data(report):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        run = str(ut_data.get("runId") or "").strip()
+        if not run or run in current_run_aliases:
+            continue
+        finished = str(ut_data.get("finishedAt") or "").strip()
+        scope_key = str(ut_data.get("scopeKey") or "").strip()
+        if not finished or not scope_key:
+            continue
+        modules_by_name: dict[str, dict[str, Any]] = {}
+        for module in ut_data.get("modules") or []:
+            if not isinstance(module, dict) or not module.get("name"):
+                continue
+            actual = module.get("actual") if isinstance(module.get("actual"), dict) else {}
+            modules_by_name[str(module["name"])] = {
+                "actualLineRate": actual.get("lineRate"),
+                "actualBranchRate": actual.get("branchRate"),
+            }
+        aggregate = ut_data.get("aggregate") if isinstance(ut_data.get("aggregate"), dict) else {}
+        candidate = {
+            "run": run,
+            "finishedAt": finished,
+            "scopeKey": scope_key,
+            "aggregate": aggregate,
+            "modules": modules_by_name,
+            "path": str(path),
+        }
+        key = (run, scope_key)
+        existing = candidates.get(key)
+        if existing is None or (finished, str(path)) > (
+            existing["finishedAt"],
+            existing["path"],
+        ):
+            candidates[key] = candidate
+
+    ordered = sorted(
+        (
+            candidate
+            for candidate in candidates.values()
+            if candidate.get("scopeKey") == current_scope_key
+        ),
+        key=lambda item: (item["finishedAt"], item["run"], item["path"]),
+    )
+    if not ordered:
+        return empty
+    baseline_candidate = ordered[0]
+    previous_candidate = ordered[-1]
+    return {
+        "baseline": _ut_history_reference(
+            baseline_candidate,
+            current_scope_key=current_scope_key,
+            current_modules=current_modules,
+        ),
+        "previous": _ut_history_reference(
+            previous_candidate,
+            current_scope_key=current_scope_key,
+            current_modules=current_modules,
+        ),
+    }
+
+
+def _prepare_extension_inputs(
+    manifest: dict[str, Any],
+    docs_index: dict[str, Any],
+    requirements: list[str],
+    *,
+    result_override: dict[str, str | None],
+    run_dir_override: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    raw_run_dir = str((manifest.get("paths") or {}).get("run_dir") or "").strip()
+    run_dir = (
+        run_dir_override.resolve()
+        if run_dir_override is not None
+        else (Path(raw_run_dir).expanduser().resolve() if raw_run_dir else None)
+    )
+    manifest_execution = manifest.get("execution")
+    manifest_execution = manifest_execution if isinstance(manifest_execution, dict) else {}
+    final_execution: dict[str, Any] = {}
+    prepared_data: dict[str, dict[str, Any] | None] = {"ut": None, "tc": None}
+    req_key = "-".join(requirements)
+
+    for kind in ("ut", "tc"):
+        base = manifest_execution.get(kind)
+        base = base if isinstance(base, dict) else {}
+        requested = base.get("requested")
+        requested = requested if isinstance(requested, bool) else True
+        request_source = str(base.get("requestSource") or ("default" if requested else "unspecified"))
+        if not requested:
+            final_execution[kind] = {
+                "requested": False,
+                "requestSource": request_source,
+                "status": "SKIPPED_BY_USER",
+            }
+            continue
+        override = result_override.get(kind)
+        if run_dir is None and not override:
+            raise ReviewError(
+                "run manifest missing paths.run_dir; cannot locate extension result"
+            )
+        result = _load_extension_result(
+            run_dir if run_dir is not None else Path("."),
+            kind,
+            override,
+        )
+        if result is None:
+            final_execution[kind] = {
+                "requested": True,
+                "requestSource": request_source,
+                "status": "BLOCKED",
+                "message": (
+                    f"未发现 {kind}-result.json，本次未形成"
+                    f"{' UT 覆盖率' if kind == 'ut' else ' TC 执行结果'}。"
+                ),
+            }
+            continue
+        status = result["status"]
+        extension: dict[str, Any] = {
+            "requested": True,
+            "requestSource": request_source,
+            "status": status,
+        }
+        if result.get("message"):
+            extension["message"] = str(result["message"])
+        if isinstance(result.get("progress"), dict):
+            extension["progress"] = result["progress"]
+        evidence = result.get("evidence")
+        if not isinstance(evidence, dict) and status != "COMPLETED":
+            evidence_run_id = str(
+                manifest.get("run_id")
+                or (run_dir.name if run_dir is not None else "unknown")
+            )
+            evidence = _partial_evidence_summary(
+                kind,
+                result.get("data"),
+                result.get("progress"),
+                run_id=evidence_run_id,
+                message=str(result.get("message") or ""),
+            )
+            if (
+                isinstance(evidence, dict)
+                and evidence.get("evidencePath")
+                and run_dir is not None
+                and not (run_dir / "evidence" / kind / evidence_run_id).is_dir()
+            ):
+                evidence.pop("evidencePath", None)
+        if isinstance(evidence, dict):
+            extension["evidence"] = evidence
+        if status != "COMPLETED" or not isinstance(result.get("data"), dict):
+            if status == "COMPLETED":
+                extension["status"] = "BLOCKED"
+                extension.setdefault("message", "执行结果缺少 data，未形成指标。")
+            final_execution[kind] = extension
+            continue
+
+        data = dict(result["data"])
+        if kind == "ut":
+            data["runId"] = str(
+                manifest.get("run_id") or (run_dir.name if run_dir is not None else "unknown")
+            )
+            if not data.get("finishedAt") and result.get("finishedAt"):
+                data["finishedAt"] = result["finishedAt"]
+            scope_key = _ut_scope_key(req_key, docs_index, data)
+            data["scopeKey"] = scope_key
+            module_names = [
+                str(module.get("name"))
+                for module in data.get("modules") or []
+                if isinstance(module, dict) and module.get("name")
+            ]
+            data["comparison"] = _load_ut_comparison(
+                manifest,
+                requirement_ids=requirements,
+                current_run_id=str(manifest.get("run_id") or ""),
+                current_scope_key=scope_key,
+                current_modules=module_names,
+            )
+        else:
+            data.setdefault(
+                "objectPrefix",
+                f"RV6-{manifest.get('run_id') or (run_dir.name if run_dir is not None else 'unknown')}-",
+            )
+            if not data.get("evidencePath"):
+                data["evidencePath"] = (
+                    f".data/evidence/tc/"
+                    f"{manifest.get('run_id') or (run_dir.name if run_dir is not None else 'unknown')}/"
+                )
+        prepared_data[kind] = data
+        final_execution[kind] = extension
+
+    return final_execution, prepared_data["ut"], prepared_data["tc"]
 
 
 def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
@@ -1417,6 +2638,17 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
     review_time = getattr(args, "review_time", None) or review_time_for_zone(timezone_name)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", review_time):
         raise ReviewError("--review-time must match YYYY-MM-DD HH:mm")
+    requirements = manifest_requirements(manifest)
+    final_execution, ut_data, tc_data = _prepare_extension_inputs(
+        manifest,
+        docs_index,
+        requirements,
+        result_override={
+            "ut": getattr(args, "ut_result", None),
+            "tc": getattr(args, "tc_result", None),
+        },
+        run_dir_override=run_dir,
+    )
     data = build_report_data(
         manifest,
         change_set,
@@ -1426,9 +2658,17 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
         review_time=review_time,
         report_tag=getattr(args, "report_tag", None),
         footer_note=getattr(args, "footer_note", None),
+        execution=final_execution,
+        ut_data=ut_data,
+        tc_data=tc_data,
     )
+    validation_manifest = dict(manifest)
+    validation_manifest["execution"] = final_execution
     errors = validate_report_data(
-        data, manifest=manifest, change_set=change_set, docs_index=docs_index
+        data,
+        manifest=validation_manifest,
+        change_set=change_set,
+        docs_index=docs_index,
     )
     if errors:
         return {
@@ -1438,6 +2678,7 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
             "report_data": str(run_dir / "report-data.json"),
         }
     write_json(run_dir / "report-data.json", data)
+    manifest["execution"] = data["execution"]
     manifest["status"] = "report_data_ready"
     manifest["report_data"] = str(run_dir / "report-data.json")
     save_run(run_dir, manifest)
@@ -1455,6 +2696,8 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
             "documents": len(data["documents"]) + len(data["sourceDocuments"]),
             "commits": data["meta"]["commits"],
             "files": data["meta"]["files"],
+            "ut_status": data["execution"]["ut"]["status"],
+            "tc_status": data["execution"]["tc"]["status"],
         },
     }
 
@@ -1583,18 +2826,207 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
 
 def _verify_remote_files(
     repo: Path, branch: str, expected_sha: str, rel_paths: list[str]
-) -> tuple[bool, str]:
-    try:
-        remote_sha = ls_remote_sha(repo, branch)
-    except ReviewError as exc:
-        return False, str(exc)
-    if remote_sha != expected_sha:
-        return False, f"remote SHA {remote_sha} != published SHA {expected_sha}"
+) -> tuple[bool, str, str]:
+    fetch = run(
+        [
+            "git",
+            "-C",
+            repo,
+            "fetch",
+            "origin",
+            f"refs/heads/{branch}:refs/remotes/origin/{branch}",
+        ],
+        timeout=300,
+        check=False,
+    )
+    if fetch.returncode != 0:
+        detail = (fetch.stderr or fetch.stdout or "git fetch failed").strip()
+        return False, detail, ""
+    remote_head = git(repo, "rev-parse", f"refs/remotes/origin/{branch}", check=False)
+    if not re.fullmatch(r"[0-9a-f]{40}", remote_head):
+        return False, f"remote branch head is invalid: {remote_head}", ""
+    ancestor_ok, ancestor_output = git_ok(
+        repo, "merge-base", "--is-ancestor", expected_sha, remote_head
+    )
+    if not ancestor_ok:
+        return (
+            False,
+            f"published SHA {expected_sha} is not reachable from remote branch {remote_head}: "
+            f"{ancestor_output}",
+            remote_head,
+        )
     for rel_path in rel_paths:
-        ok, output = git_ok(repo, "cat-file", "-e", f"{remote_sha}:{rel_path}")
+        ok, output = git_ok(repo, "cat-file", "-e", f"{remote_head}:{rel_path}")
         if not ok:
-            return False, f"remote file not verified: {rel_path}: {output}"
-    return True, ""
+            return (
+                False,
+                f"remote file not verified: {rel_path}: {output}",
+                remote_head,
+            )
+    return True, "", remote_head
+
+
+def _publish_evidence_enabled(config: dict[str, Any]) -> bool:
+    publish = config.get("publish")
+    publish = publish if isinstance(publish, dict) else {}
+    evidence = publish.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return bool(evidence.get("enabled", True))
+
+
+def _evidence_source_stats(run_dir: Path) -> tuple[int, int]:
+    root = run_dir / "evidence"
+    files = [path for path in root.rglob("*") if path.is_file()] if root.is_dir() else []
+    return len(files), sum(path.stat().st_size for path in files)
+
+
+def _evidence_manifest_record(
+    summary: dict[str, Any],
+    *,
+    rel_dir: str,
+) -> dict[str, Any]:
+    return {
+        "root": f"{rel_dir}/.data/evidence",
+        "index": summary.get(
+            "index",
+            f"{rel_dir}/.data/evidence/evidence-index.json",
+        ),
+        "includedCount": summary["includedCount"],
+        "skippedCount": summary["skippedCount"],
+        "publishedBytes": summary["publishedBytes"],
+        "limits": summary["limits"],
+        "skipped": summary["skipped"],
+    }
+
+
+def _safe_path_component(value: Any, label: str) -> str:
+    text = str(value or "").strip()
+    if (
+        not text
+        or text in {".", ".."}
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+        or any(char in '<>:"|?*\r\n\t' or ord(char) < 32 for char in text)
+        or text.endswith((" ", "."))
+        or Path(text).name != text
+    ):
+        raise ReviewError(f"{label} must be a safe single path component")
+    return text
+
+
+def _path_within(path: Path, root: Path, *, label: str) -> Path:
+    resolved = path.expanduser().resolve()
+    resolved_root = root.expanduser().resolve()
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ReviewError(f"{label} escapes allowed directory: {resolved}")
+    return resolved
+
+
+def _validate_render_artifacts(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    render_info: dict[str, Any],
+) -> tuple[Path, Path, Path, str, str, str, str, str]:
+    run_id = str(manifest.get("run_id") or "").strip()
+    if not run_id:
+        raise ReviewError("run manifest is missing run_id")
+    rendered_dir = (run_dir / "rendered").resolve()
+    req_key = _safe_path_component(render_info.get("requirement_key"), "render requirement key")
+    timestamp = str(render_info.get("timestamp") or "").strip()
+    if not re.fullmatch(r"\d{8}-\d{6}", timestamp):
+        raise ReviewError("render timestamp is invalid")
+    html_name = _safe_path_component(
+        render_info.get("html_name") or f"{req_key}-{timestamp}-审查报告.html",
+        "render html_name",
+    )
+    data_dir_name = _safe_path_component(
+        render_info.get("data_dir_name") or f"{req_key}-{timestamp}-data",
+        "render data_dir_name",
+    )
+    markdown_name = _safe_path_component(
+        render_info.get("markdown_name") or f"{req_key}-审查报告.md",
+        "render markdown_name",
+    )
+    html_path = _path_within(
+        Path(str(render_info.get("html_file") or "")),
+        rendered_dir,
+        label="render html_file",
+    )
+    data_file = _path_within(
+        Path(str(render_info.get("data_file") or "")),
+        rendered_dir,
+        label="render data_file",
+    )
+    md_path = _path_within(
+        Path(str(render_info.get("markdown_file") or "")),
+        rendered_dir,
+        label="render markdown_file",
+    )
+    if html_path != rendered_dir / html_name:
+        raise ReviewError("render html_file does not match html_name")
+    if data_file != rendered_dir / data_dir_name / "report-data.json":
+        raise ReviewError("render data_file does not match data_dir_name")
+    if md_path != rendered_dir / markdown_name:
+        raise ReviewError("render markdown_file does not match markdown_name")
+    if not html_path.is_file() or not data_file.is_file() or not md_path.is_file():
+        raise ReviewError("rendered report artifacts are missing; run render again")
+    return html_path, data_file, md_path, html_name, data_dir_name, markdown_name, req_key, timestamp
+
+
+def _stage_publish_evidence(
+    *,
+    run_dir: Path,
+    run_id: str,
+    publish_root: Path,
+    evidence_rel_root: str,
+    config: dict[str, Any],
+    extra_secrets: Sequence[str],
+) -> tuple[dict[str, Any], list[str]]:
+    stage_root = run_dir / "rendered" / f".evidence-stage-{run_id}"
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
+    try:
+        summary = prepare_evidence_tree(
+            run_dir=run_dir,
+            destination_root=stage_root,
+            config=config,
+            extra_secrets=extra_secrets,
+        )
+        destination_root = publish_root / evidence_rel_root
+        destination_root.mkdir(parents=True, exist_ok=True)
+        staged: list[str] = []
+        for relative_raw in summary.get("files") or []:
+            relative = Path(str(relative_raw))
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ReviewError(f"unsafe evidence path: {relative_raw}")
+            source = _path_within(stage_root / relative, stage_root, label="evidence source")
+            destination = _path_within(
+                destination_root / relative,
+                destination_root,
+                label="evidence destination",
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            staged.append(f"{evidence_rel_root}/{relative.as_posix()}")
+        index_name = f"evidence-index-{run_id}.json"
+        index_source = _path_within(
+            stage_root / "evidence-index.json",
+            stage_root,
+            label="evidence index source",
+        )
+        index_destination = _path_within(
+            destination_root / index_name,
+            destination_root,
+            label="evidence index destination",
+        )
+        shutil.copyfile(index_source, index_destination)
+        staged.append(f"{evidence_rel_root}/{index_name}")
+        summary["index"] = f"{evidence_rel_root}/{index_name}"
+        return summary, sorted(staged)
+    finally:
+        if stage_root.exists():
+            shutil.rmtree(stage_root)
 
 
 def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
@@ -1621,21 +3053,37 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     render_info = manifest.get("render")
     if not isinstance(render_info, dict):
         raise ReviewError("report has not been rendered for this run")
-    html_path = Path(str(render_info.get("html_file") or ""))
-    data_file = Path(str(render_info.get("data_file") or ""))
-    md_path = Path(str(render_info.get("markdown_file") or ""))
-    if not html_path.is_file() or not data_file.is_file() or not md_path.is_file():
-        raise ReviewError("rendered report artifacts are missing; run render again")
+    (
+        html_path,
+        data_file,
+        md_path,
+        html_name,
+        data_dir_name,
+        markdown_name,
+        req_key,
+        timestamp,
+    ) = _validate_render_artifacts(run_dir, manifest, render_info)
     if read_json(data_file) != data:
         raise ReviewError("rendered data copy differs from report-data.json; run render again")
 
     scope_groups = data["meta"].get("scopeGroups") or []
     end_bucket, module_bucket = _scope_bucket(scope_groups)
-    req_key = data["meta"]["requirementKey"]
-    timestamp = str(render_info.get("timestamp") or "")
-    html_name = str(render_info.get("html_name") or f"{req_key}-{timestamp}-审查报告.html")
-    data_dir_name = str(render_info.get("data_dir_name") or f"{req_key}-{timestamp}-data")
-    report_root = str(config["sekeuitest"].get("report_root") or "docs/审查报告").strip("/")
+    end_bucket = _safe_path_component(end_bucket, "report end bucket")
+    module_bucket = _safe_path_component(module_bucket, "report module bucket")
+    raw_report_root = str(config["sekeuitest"].get("report_root") or "docs/审查报告")
+    if (
+        not raw_report_root.strip()
+        or raw_report_root.startswith(("/", "\\"))
+        or re.match(r"^[A-Za-z]:", raw_report_root)
+    ):
+        raise ReviewError("sekeuitest.report_root must be a relative path")
+    report_root = raw_report_root.replace("\\", "/").strip("/")
+    if not report_root or any(
+        part in {"", ".", ".."} for part in report_root.split("/")
+    ):
+        raise ReviewError("sekeuitest.report_root must stay inside sekeuitest")
+    for part in report_root.split("/"):
+        _safe_path_component(part, "sekeuitest.report_root component")
     branch = str(
         (config.get("publish") or {}).get("branch")
         or config["sekeuitest"].get("branch")
@@ -1648,10 +3096,32 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     for requirement in data["meta"]["requirements"]:
         if re.search(requirement_regex(str(requirement["id"])), message):
             raise ReviewError("commit message must not contain requirement numbers")
-    publish_root = Path(
-        str((manifest.get("paths") or {}).get("publish_worktree") or "")
-        or str(Path(config["temp_root"]) / str(manifest.get("run_id")) / "publish" / "sekeuitest")
+    run_id = _safe_path_component(manifest.get("run_id"), "run_id")
+    temp_root = Path(str(config.get("temp_root") or "")).expanduser().resolve()
+    if not str(config.get("temp_root") or "").strip() or temp_root == Path(temp_root.anchor):
+        raise ReviewError("config.temp_root must be a safe non-empty directory")
+    run_worktree_root = _path_within(
+        temp_root / run_id,
+        temp_root,
+        label="run worktree root",
     )
+    if run_worktree_root == temp_root:
+        raise ReviewError("run worktree root must be inside config.temp_root")
+    manifest_publish = str(
+        (manifest.get("paths") or {}).get("publish_worktree") or ""
+    ).strip()
+    publish_root = _path_within(
+        Path(manifest_publish)
+        if manifest_publish
+        else run_worktree_root / "publish" / "sekeuitest",
+        run_worktree_root,
+        label="publish worktree",
+    )
+    if publish_root == run_worktree_root:
+        raise ReviewError("publish worktree must be inside the run worktree root")
+    evidence_enabled = _publish_evidence_enabled(config)
+    evidence_file_count, evidence_source_bytes = _evidence_source_stats(run_dir)
+    evidence_rel_root = f"{rel_dir}/.data/evidence"
     plan = {
         "run_id": manifest.get("run_id"),
         "requirement_key": req_key,
@@ -1663,8 +3133,14 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "push": not args.no_push,
         "retry_limit": 2,
         "worktree": str(publish_root),
+        "evidence": {
+            "enabled": evidence_enabled,
+            "root": evidence_rel_root,
+            "sourceFiles": evidence_file_count,
+            "sourceBytes": evidence_source_bytes,
+        },
         "cumora_document": {
-            "name": render_info.get("markdown_name") or f"{req_key}-审查报告.md",
+            "name": markdown_name,
             "local_path": str(md_path),
             "action": "create_or_update_current_document",
         },
@@ -1672,7 +3148,12 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     if args.dry_run:
         return {"ok": True, "dry_run": True, **plan}
 
-    sekeuitest = Path(config["sekeuitest"]["path"])
+    sekeuitest = Path(config["sekeuitest"]["path"]).expanduser().resolve()
+    extra_secrets = collect_configured_secrets(
+        sekeuitest_snapshot=sekeuitest,
+        test_db_path=_tc_test_db_path(config),
+        profile=_tc_profile(config),
+    )
     last_error = ""
     attempts_used = 0
     commit_sha = ""
@@ -1690,8 +3171,20 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
             dest_data.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(html_path, dest_html)
             shutil.copyfile(data_file, dest_data)
+            evidence_summary: dict[str, Any] | None = None
+            evidence_staged: list[str] = []
+            if evidence_enabled and evidence_file_count:
+                evidence_summary, evidence_staged = _stage_publish_evidence(
+                    run_dir=run_dir,
+                    run_id=run_id,
+                    publish_root=publish_root,
+                    evidence_rel_root=evidence_rel_root,
+                    config=config,
+                    extra_secrets=extra_secrets,
+                )
+            add_paths = [rel_html, rel_data, *evidence_staged]
             add = run(
-                ["git", "-C", publish_root, "add", "--", rel_html, rel_data],
+                ["git", "-C", publish_root, "add", "--", *add_paths],
                 check=False,
             )
             if add.returncode != 0:
@@ -1700,8 +3193,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 publish_root, "diff", "--cached", "--name-only", "-z"
             )
             allowed_prefix = report_root + "/"
+            expected_staged = sorted([rel_html, rel_data, *evidence_staged])
             if (
-                staged_paths != sorted([rel_html, rel_data])
+                staged_paths != expected_staged
                 or any(not path.startswith(allowed_prefix) for path in staged_paths)
             ):
                 raise ReviewError(
@@ -1716,14 +3210,22 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 raise ReviewError((commit.stderr or commit.stdout or "git commit failed").strip())
             commit_sha = git(publish_root, "rev-parse", "HEAD")
             if args.no_push:
+                local_ref = f"refs/cumora-review/{run_id}"
+                git(sekeuitest, "update-ref", local_ref, commit_sha)
                 cleanup_ok, cleanup_error = remove_worktree(sekeuitest, publish_root)
                 manifest["publish"] = {
                     "status": "local_only",
                     "branch": branch,
                     "commit": commit_sha,
+                    "local_ref": local_ref,
                     "commit_message": message,
                     "html_path": rel_html,
                     "data_path": rel_data,
+                    "evidence": (
+                        _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
+                        if evidence_summary
+                        else None
+                    ),
                     "pushed": False,
                     "verified": False,
                     "attempts": attempts_used,
@@ -1737,6 +3239,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     "dry_run": False,
                     "status": "local_only",
                     "commit": commit_sha,
+                    "local_ref": local_ref,
                     **plan,
                 }
             push = run(
@@ -1753,8 +3256,8 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 ):
                     continue
                 break
-            verified, verify_error = _verify_remote_files(
-                sekeuitest, branch, commit_sha, [rel_html, rel_data]
+            verified, verify_error, remote_head = _verify_remote_files(
+                sekeuitest, branch, commit_sha, expected_staged
             )
             if not verified:
                 last_error = verify_error
@@ -1765,10 +3268,15 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 "status": "published",
                 "branch": branch,
                 "commit": commit_sha,
-                "remote_sha": commit_sha,
+                "remote_sha": remote_head,
                 "commit_message": message,
                 "html_path": rel_html,
                 "data_path": rel_data,
+                "evidence": (
+                    _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
+                    if evidence_summary
+                    else None
+                ),
                 "pushed": True,
                 "verified": True,
                 "attempts": attempts_used,
@@ -1826,21 +3334,70 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
     manifest = load_run(run_dir)
     if not args.yes and not args.dry_run:
         raise ReviewError("refusing cleanup without --dry-run or --yes")
+    raw_temp_root = str(
+        (manifest.get("paths") or {}).get("temp_root") or ""
+    ).strip()
+    if not raw_temp_root:
+        raise ReviewError(
+            "refusing cleanup: run manifest is missing paths.temp_root"
+        )
+    temp_root_path = Path(raw_temp_root).expanduser()
+    if not temp_root_path.is_absolute():
+        raise ReviewError("refusing cleanup: paths.temp_root must be absolute")
+    temp_root = temp_root_path.resolve()
+    cwd = Path.cwd().resolve()
+    if (
+        temp_root == Path(temp_root.anchor)
+        or temp_root == cwd
+        or temp_root in cwd.parents
+    ):
+        raise ReviewError(
+            "refusing cleanup: paths.temp_root is an unsafe directory"
+        )
     actions: list[str] = []
     warnings: list[str] = []
     for repo in manifest.get("repos") or []:
         if not isinstance(repo, dict):
             continue
-        snapshot = Path(str(repo.get("snapshot_path") or ""))
-        if not str(snapshot) or not snapshot.exists():
+        raw_snapshot = str(repo.get("snapshot_path") or "").strip()
+        if not raw_snapshot:
             continue
+        snapshot = _path_within(
+            Path(raw_snapshot),
+            temp_root,
+            label=f"snapshot worktree for {repo.get('name') or 'unknown repo'}",
+        )
+        if snapshot == temp_root:
+            raise ReviewError("refusing cleanup: snapshot path equals temp_root")
+        if not snapshot.exists():
+            continue
+        repo_raw = str(repo.get("path") or "").strip()
+        if not repo_raw:
+            raise ReviewError(
+                f"refusing cleanup: missing repository path for {snapshot}"
+            )
+        repo_root = Path(repo_raw).expanduser().resolve()
+        if repo_root == Path(repo_root.anchor) or repo_root == cwd:
+            raise ReviewError("refusing cleanup: repository path is unsafe")
         actions.append(f"remove snapshot worktree {snapshot}")
         if not args.dry_run:
-            ok, detail = remove_worktree(Path(str(repo.get("path") or "")), snapshot)
+            ok, detail = remove_worktree(repo_root, snapshot)
             if not ok:
                 warnings.append(f"failed to remove {snapshot}: {detail}")
-    publish_root = Path(str((manifest.get("paths") or {}).get("publish_worktree") or ""))
-    if str(publish_root) and publish_root.exists():
+    raw_publish_root = str(
+        (manifest.get("paths") or {}).get("publish_worktree") or ""
+    ).strip()
+    if raw_publish_root:
+        publish_root = _path_within(
+            Path(raw_publish_root),
+            temp_root,
+            label="publish worktree",
+        )
+        if publish_root == temp_root:
+            raise ReviewError("refusing cleanup: publish path equals temp_root")
+    else:
+        publish_root = None
+    if publish_root is not None and publish_root.exists():
         actions.append(f"remove publish worktree {publish_root}")
         if not args.dry_run:
             sekeuitest_path = Path(
@@ -1855,6 +3412,10 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 )
             )
+            if not str(sekeuitest_path).strip():
+                raise ReviewError(
+                    "refusing cleanup: sekeuitest repository path is missing"
+                )
             ok, detail = remove_worktree(sekeuitest_path, publish_root)
             if not ok:
                 warnings.append(f"failed to remove {publish_root}: {detail}")
@@ -1863,17 +3424,25 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
             if isinstance(repo, dict) and repo.get("path"):
                 run(["git", "-C", Path(str(repo["path"])), "worktree", "prune"], check=False)
     if args.delete_run:
-        temp_root = Path(str((manifest.get("paths") or {}).get("temp_root") or "")).resolve()
         resolved_run = run_dir.resolve()
-        if not temp_root or (
-            resolved_run != temp_root and temp_root not in resolved_run.parents
-        ):
+        if resolved_run == temp_root or temp_root not in resolved_run.parents:
             raise ReviewError("refusing delete-run: run directory is outside temp_root")
-        sekeuitest_root = Path(str(config_sekeuitest_path(manifest))).resolve()
-        if sekeuitest_root and (
-            resolved_run == sekeuitest_root or sekeuitest_root in resolved_run.parents
+        sekeuitest_raw = str(config_sekeuitest_path(manifest) or "").strip()
+        if not sekeuitest_raw:
+            raise ReviewError(
+                "refusing delete-run: sekeuitest repository path is missing"
+            )
+        repository_roots = {
+            Path(str(repo.get("path") or "")).expanduser().resolve()
+            for repo in manifest.get("repos") or []
+            if isinstance(repo, dict) and str(repo.get("path") or "").strip()
+        }
+        repository_roots.add(Path(sekeuitest_raw).expanduser().resolve())
+        if any(
+            resolved_run == repo_root or repo_root in resolved_run.parents
+            for repo_root in repository_roots
         ):
-            raise ReviewError("refusing delete-run: run directory is inside sekeuitest")
+            raise ReviewError("refusing delete-run: run directory is inside a repository")
         actions.append(f"remove local run directory {resolved_run}")
         if not args.dry_run:
             shutil.rmtree(resolved_run)
@@ -1898,7 +3467,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    doctor = sub.add_parser("doctor", help="check v5 prerequisites and remote reachability")
+    doctor = sub.add_parser("doctor", help="check v6 prerequisites and remote reachability")
     doctor.add_argument("--config")
     doctor.add_argument("--json", action="store_true")
     doctor.set_defaults(func=cmd_doctor)
@@ -1910,6 +3479,8 @@ def build_parser() -> argparse.ArgumentParser:
     init_run.add_argument("--triggered-by", default="")
     init_run.add_argument("--message-id", default="")
     init_run.add_argument("--run-id", default="")
+    init_run.add_argument("--no-ut", action="store_true", help="skip UT coverage explicitly")
+    init_run.add_argument("--no-tc", action="store_true", help="skip TC browser execution explicitly")
     init_run.add_argument("--json", action="store_true")
     init_run.set_defaults(func=cmd_init_run)
 
@@ -1937,16 +3508,62 @@ def build_parser() -> argparse.ArgumentParser:
     source_text.add_argument("--json", action="store_true")
     source_text.set_defaults(func=cmd_source_text)
 
+    execute_ut = sub.add_parser(
+        "execute-ut",
+        help="run full-module unit tests and write normalized line/branch coverage",
+    )
+    execute_ut.add_argument("--run", required=True)
+    execute_ut.add_argument("--config")
+    execute_ut.add_argument("--timeout", type=int)
+    execute_ut.add_argument("--json", action="store_true")
+    execute_ut.set_defaults(func=cmd_execute_ut)
+
+    discover_api = sub.add_parser(
+        "discover-api",
+        help="discover fail-closed API creation capabilities for TC fixtures",
+    )
+    discover_api.add_argument("--run", required=True)
+    discover_api.add_argument("--config")
+    discover_api.add_argument("--json", action="store_true")
+    discover_api.set_defaults(func=cmd_discover_api)
+
+    prepare_tc = sub.add_parser(
+        "prepare-tc-plan",
+        help="validate stage-4 documents and compile declarative TC actions",
+    )
+    prepare_tc.add_argument("--run", required=True)
+    prepare_tc.add_argument("--config")
+    prepare_tc_actions = prepare_tc.add_mutually_exclusive_group()
+    prepare_tc_actions.add_argument("--actions", help="Nova-authored declarative tc-actions JSON")
+    prepare_tc_actions.add_argument(
+        "--emit-actions-template",
+        help="write an empty actions template for every stage-4 case",
+    )
+    prepare_tc.add_argument("--json", action="store_true")
+    prepare_tc.set_defaults(func=cmd_prepare_tc_plan)
+
+    execute_tc = sub.add_parser(
+        "execute-tc",
+        help="execute the compiled stage-4 TC plan in an isolated ego-browser TaskSpace",
+    )
+    execute_tc.add_argument("--run", required=True)
+    execute_tc.add_argument("--config")
+    execute_tc.add_argument("--timeout", type=int, help="per-case timeout seconds")
+    execute_tc.add_argument("--json", action="store_true")
+    execute_tc.set_defaults(func=cmd_execute_tc)
+
     build_report = sub.add_parser("build-report", help="assemble validated report-data.json from merged issues")
     build_report.add_argument("--run", required=True)
     build_report.add_argument("--issues")
     build_report.add_argument("--review-time")
     build_report.add_argument("--report-tag")
     build_report.add_argument("--footer-note")
+    build_report.add_argument("--ut-result", help="normalized UT result JSON; overrides <run-dir>/ut-result.json")
+    build_report.add_argument("--tc-result", help="normalized TC result JSON; overrides <run-dir>/tc-result.json")
     build_report.add_argument("--json", action="store_true")
     build_report.set_defaults(func=cmd_build_report)
 
-    validate = sub.add_parser("validate", help="validate report-data.json against v5 contracts")
+    validate = sub.add_parser("validate", help="validate report-data.json against v6 contracts")
     validate.add_argument("--run")
     validate.add_argument("--data")
     validate.add_argument("--json", action="store_true")
