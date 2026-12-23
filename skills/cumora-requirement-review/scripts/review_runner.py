@@ -88,6 +88,7 @@ from review_tc_runner import (
     TcPlanError,
     execute_tc_plan,
     load_tc_plan,
+    validate_plan,
     validate_compiled_plan_actions,
 )
 from review_ut import run_ut_execution
@@ -2232,7 +2233,16 @@ def _load_extension_result(
     kind: str,
     override: str | None = None,
 ) -> dict[str, Any] | None:
-    path = Path(override).expanduser().resolve() if override else run_dir / f"{kind}-result.json"
+    canonical_path = (Path(run_dir).expanduser().resolve() / f"{kind}-result.json").resolve()
+    if override:
+        path = Path(override).expanduser().resolve()
+        if path != canonical_path:
+            raise ReviewError(
+                f"{kind} result override must point to <run-dir>/{kind}-result.json: "
+                f"{canonical_path}"
+            )
+    else:
+        path = canonical_path
     if not path.is_file():
         if override:
             raise ReviewError(f"{kind} result file not found: {path}")
@@ -2240,32 +2250,29 @@ def _load_extension_result(
     raw = read_json(path)
     if not isinstance(raw, dict):
         raise ReviewError(f"{kind} result must be a JSON object: {path}")
-    is_wrapper = any(key in raw for key in ("status", "data", "progress"))
-    if is_wrapper:
-        status = str(raw.get("status") or "COMPLETED").upper()
-        if status not in {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}:
-            raise ReviewError(
-                f"{kind} result status must be COMPLETED, PARTIAL, FAILED or BLOCKED"
-            )
-        result = {
-            "status": status,
-            "message": str(raw.get("message") or ""),
-            "progress": raw.get("progress"),
-            "finishedAt": raw.get("finishedAt"),
-            "data": raw.get("data"),
-            "evidence": raw.get("evidence"),
-            "path": str(path),
-        }
-    else:
-        result = {
-            "status": "COMPLETED",
-            "message": "",
-            "progress": None,
-            "finishedAt": None,
-            "data": raw,
-            "evidence": None,
-            "path": str(path),
-        }
+    if "status" not in raw or "data" not in raw:
+        raise ReviewError(
+            f"{kind} result must be a wrapper object with status and data: {path}"
+        )
+    status_raw = raw.get("status")
+    if not isinstance(status_raw, str) or not status_raw.strip():
+        raise ReviewError(
+            f"{kind} result status must be COMPLETED, PARTIAL, FAILED or BLOCKED"
+        )
+    status = status_raw.strip().upper()
+    if status not in {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}:
+        raise ReviewError(
+            f"{kind} result status must be COMPLETED, PARTIAL, FAILED or BLOCKED"
+        )
+    result = {
+        "status": status,
+        "message": str(raw.get("message") or ""),
+        "progress": raw.get("progress"),
+        "finishedAt": raw.get("finishedAt"),
+        "data": raw.get("data"),
+        "evidence": raw.get("evidence"),
+        "path": str(path),
+    }
     if result["status"] == "COMPLETED" and not isinstance(result["data"], dict):
         raise ReviewError(f"{kind} result status COMPLETED requires an object data payload")
     return result
@@ -2462,6 +2469,10 @@ def _prepare_extension_inputs(
         if run_dir_override is not None
         else (Path(raw_run_dir).expanduser().resolve() if raw_run_dir else None)
     )
+    if run_dir is None:
+        raise ReviewError(
+            "run manifest missing paths.run_dir; cannot locate extension result"
+        )
     manifest_execution = manifest.get("execution")
     manifest_execution = manifest_execution if isinstance(manifest_execution, dict) else {}
     final_execution: dict[str, Any] = {}
@@ -2481,18 +2492,35 @@ def _prepare_extension_inputs(
                 "status": "SKIPPED_BY_USER",
             }
             continue
+        declared_raw = str(
+            (manifest.get("paths") or {}).get(f"{kind}_result") or ""
+        ).strip()
+        if declared_raw:
+            declared_path = Path(declared_raw).expanduser().resolve()
+            canonical_result = (run_dir / f"{kind}-result.json").resolve()
+            if declared_path != canonical_result:
+                raise ReviewError(
+                    f"paths.{kind}_result must point to <run-dir>/{kind}-result.json"
+                )
         override = result_override.get(kind)
-        if run_dir is None and not override:
-            raise ReviewError(
-                "run manifest missing paths.run_dir; cannot locate extension result"
-            )
         result = _load_extension_result(
-            run_dir if run_dir is not None else Path("."),
+            run_dir,
             kind,
             override,
         )
+        recorded_status = str(base.get("status") or "").strip().upper()
         if result is None:
-            final_execution[kind] = {
+            if recorded_status in {"COMPLETED", "PARTIAL", "FAILED"}:
+                raise ReviewError(
+                    f"{kind}-result.json is missing but manifest execution.{kind}.status "
+                    f"is {recorded_status}"
+                )
+            if recorded_status not in {"", "PENDING", "BLOCKED"}:
+                raise ReviewError(
+                    f"manifest execution.{kind}.status is {recorded_status or 'missing'}; "
+                    f"cannot build a report without {kind}-result.json"
+                )
+            extension = {
                 "requested": True,
                 "requestSource": request_source,
                 "status": "BLOCKED",
@@ -2501,8 +2529,25 @@ def _prepare_extension_inputs(
                     f"{' UT 覆盖率' if kind == 'ut' else ' TC 执行结果'}。"
                 ),
             }
+            if isinstance(base.get("message"), str) and base["message"].strip():
+                extension["message"] = base["message"].strip()
+            if isinstance(base.get("progress"), dict):
+                extension["progress"] = base["progress"]
+            if isinstance(base.get("evidence"), dict):
+                extension["evidence"] = base["evidence"]
+            final_execution[kind] = extension
             continue
         status = result["status"]
+        if recorded_status not in {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}:
+            raise ReviewError(
+                f"manifest execution.{kind}.status is {recorded_status or 'missing'}; "
+                f"refusing to consume {kind}-result.json without a recorded execution status"
+            )
+        if status != recorded_status:
+            raise ReviewError(
+                f"{kind} result status {status} does not match manifest "
+                f"execution.{kind}.status {recorded_status}"
+            )
         extension: dict[str, Any] = {
             "requested": True,
             "requestSource": request_source,
@@ -2514,10 +2559,7 @@ def _prepare_extension_inputs(
             extension["progress"] = result["progress"]
         evidence = result.get("evidence")
         if not isinstance(evidence, dict) and status != "COMPLETED":
-            evidence_run_id = str(
-                manifest.get("run_id")
-                or (run_dir.name if run_dir is not None else "unknown")
-            )
+            evidence_run_id = str(manifest.get("run_id") or run_dir.name)
             evidence = _partial_evidence_summary(
                 kind,
                 result.get("data"),
@@ -2528,7 +2570,6 @@ def _prepare_extension_inputs(
             if (
                 isinstance(evidence, dict)
                 and evidence.get("evidencePath")
-                and run_dir is not None
                 and not (run_dir / "evidence" / kind / evidence_run_id).is_dir()
             ):
                 evidence.pop("evidencePath", None)
@@ -2543,9 +2584,15 @@ def _prepare_extension_inputs(
 
         data = dict(result["data"])
         if kind == "ut":
-            data["runId"] = str(
-                manifest.get("run_id") or (run_dir.name if run_dir is not None else "unknown")
-            )
+            manifest_run_id = str(manifest.get("run_id") or run_dir.name)
+            existing_run_id = data.get("runId")
+            if existing_run_id is not None and existing_run_id != "":
+                if not isinstance(existing_run_id, str) or existing_run_id != manifest_run_id:
+                    raise ReviewError(
+                        f"ut result runId {existing_run_id!r} does not match "
+                        f"manifest run_id {manifest_run_id!r}"
+                    )
+            data["runId"] = manifest_run_id
             if not data.get("finishedAt") and result.get("finishedAt"):
                 data["finishedAt"] = result["finishedAt"]
             scope_key = _ut_scope_key(req_key, docs_index, data)
@@ -2565,17 +2612,73 @@ def _prepare_extension_inputs(
         else:
             data.setdefault(
                 "objectPrefix",
-                f"RV6-{manifest.get('run_id') or (run_dir.name if run_dir is not None else 'unknown')}-",
+                f"RV6-{manifest.get('run_id') or run_dir.name}-",
             )
             if not data.get("evidencePath"):
                 data["evidencePath"] = (
                     f".data/evidence/tc/"
-                    f"{manifest.get('run_id') or (run_dir.name if run_dir is not None else 'unknown')}/"
+                    f"{manifest.get('run_id') or run_dir.name}/"
                 )
         prepared_data[kind] = data
         final_execution[kind] = extension
 
     return final_execution, prepared_data["ut"], prepared_data["tc"]
+
+
+def _tc_plan_path_for_run(run_dir: Path, manifest: dict[str, Any]) -> Path:
+    raw = str((manifest.get("paths") or {}).get("tc_plan") or "").strip()
+    canonical = (run_dir / "tc-plan.json").resolve()
+    if raw and Path(raw).expanduser().resolve() != canonical:
+        raise ReviewError(
+            "paths.tc_plan must point to <run-dir>/tc-plan.json"
+        )
+    return canonical
+
+
+def _load_tc_plan_for_report_validation(
+    run_dir: Path,
+    manifest: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    try:
+        plan_path = _tc_plan_path_for_run(run_dir, manifest)
+        plan = load_tc_plan(run_dir, plan_path)
+    except (ReviewError, TcPlanError, ValueError, OSError) as exc:
+        return None, [str(exc)]
+    try:
+        errors = validate_plan(plan, manifest)
+    except Exception as exc:
+        return None, [
+            f"TC_PLAN_VALIDATION_FAILED: {type(exc).__name__}: {exc}"
+        ]
+    return plan, errors
+
+
+def _validate_report_with_run_context(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    change_set: dict[str, Any] | None,
+    docs_index: dict[str, Any] | None,
+    data: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    tc_plan: dict[str, Any] | None = None
+    if isinstance(data.get("tcData"), dict):
+        if docs_index is None:
+            errors.append(
+                "TC_DOCS_INDEX_MISSING: docs-index.json is required to validate completed TC data"
+            )
+        tc_plan, plan_errors = _load_tc_plan_for_report_validation(run_dir, manifest)
+        errors.extend(plan_errors)
+    errors.extend(
+        validate_report_data(
+            data,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+            tc_plan=tc_plan,
+        )
+    )
+    return errors
 
 
 def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
@@ -2662,13 +2765,12 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
         ut_data=ut_data,
         tc_data=tc_data,
     )
-    validation_manifest = dict(manifest)
-    validation_manifest["execution"] = final_execution
-    errors = validate_report_data(
+    errors = _validate_report_with_run_context(
+        run_dir,
+        manifest,
+        change_set,
+        docs_index,
         data,
-        manifest=validation_manifest,
-        change_set=change_set,
-        docs_index=docs_index,
     )
     if errors:
         return {
@@ -2725,8 +2827,12 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
         else None
     )
     data = read_json(data_file)
-    errors = validate_report_data(
-        data, manifest=manifest, change_set=change_set, docs_index=docs_index
+    errors = _validate_report_with_run_context(
+        run_dir,
+        manifest,
+        change_set,
+        docs_index,
+        data,
     )
     return {
         "ok": not errors,
@@ -2759,11 +2865,12 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
     if not data_path.is_file():
         raise ReviewError("report-data.json not found; run build-report first")
     data = read_json(data_path)
-    errors = validate_report_data(
+    errors = _validate_report_with_run_context(
+        run_dir,
+        manifest,
+        change_set or None,
+        docs_index or None,
         data,
-        manifest=manifest,
-        change_set=change_set or None,
-        docs_index=docs_index or None,
     )
     if errors:
         return {"ok": False, "errors": errors}
@@ -2974,6 +3081,38 @@ def _validate_render_artifacts(
     return html_path, data_file, md_path, html_name, data_dir_name, markdown_name, req_key, timestamp
 
 
+def _normalize_rendered_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _verify_rendered_content(
+    html_path: Path,
+    md_path: Path,
+    data: dict[str, Any],
+) -> None:
+    try:
+        actual_html = html_path.read_text(encoding="utf-8")
+        actual_markdown = md_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ReviewError(
+            f"rendered report artifacts cannot be read: {type(exc).__name__}"
+        ) from exc
+    expected_html = render_html(data)
+    if _normalize_rendered_newlines(actual_html) != _normalize_rendered_newlines(
+        expected_html
+    ):
+        raise ReviewError(
+            "rendered HTML is stale or does not match report-data.json; run render again"
+        )
+    expected_markdown = render_markdown(data)
+    if _normalize_rendered_newlines(actual_markdown) != _normalize_rendered_newlines(
+        expected_markdown
+    ):
+        raise ReviewError(
+            "rendered Markdown is stale or does not match report-data.json; run render again"
+        )
+
+
 def _stage_publish_evidence(
     *,
     run_dir: Path,
@@ -3044,8 +3183,12 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     change_set = read_json(run_dir / "change-set.json") if (run_dir / "change-set.json").is_file() else None
     docs_index = read_json(run_dir / "docs-index.json") if (run_dir / "docs-index.json").is_file() else None
     data = read_json(run_dir / "report-data.json")
-    errors = validate_report_data(
-        data, manifest=manifest, change_set=change_set, docs_index=docs_index
+    errors = _validate_report_with_run_context(
+        run_dir,
+        manifest,
+        change_set,
+        docs_index,
+        data,
     )
     if errors:
         return {"ok": False, "errors": errors}
@@ -3065,6 +3208,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     ) = _validate_render_artifacts(run_dir, manifest, render_info)
     if read_json(data_file) != data:
         raise ReviewError("rendered data copy differs from report-data.json; run render again")
+    _verify_rendered_content(html_path, md_path, data)
 
     scope_groups = data["meta"].get("scopeGroups") or []
     end_bucket, module_bucket = _scope_bucket(scope_groups)
@@ -3558,8 +3702,14 @@ def build_parser() -> argparse.ArgumentParser:
     build_report.add_argument("--review-time")
     build_report.add_argument("--report-tag")
     build_report.add_argument("--footer-note")
-    build_report.add_argument("--ut-result", help="normalized UT result JSON; overrides <run-dir>/ut-result.json")
-    build_report.add_argument("--tc-result", help="normalized TC result JSON; overrides <run-dir>/tc-result.json")
+    build_report.add_argument(
+        "--ut-result",
+        help="optional path to the canonical <run-dir>/ut-result.json; external result paths are rejected",
+    )
+    build_report.add_argument(
+        "--tc-result",
+        help="optional path to the canonical <run-dir>/tc-result.json; external result paths are rejected",
+    )
     build_report.add_argument("--json", action="store_true")
     build_report.set_defaults(func=cmd_build_report)
 

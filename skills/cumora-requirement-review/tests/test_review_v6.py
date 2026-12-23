@@ -15,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import review_report as report  # noqa: E402
 import review_runner as runner  # noqa: E402
+import review_stage4 as stage4  # noqa: E402
 
 
 RUN_ID = "20261222-163654-abcdef0"
@@ -224,6 +225,98 @@ def write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def stage4_document_text() -> str:
+    rows = [
+        [
+            "TC-001",
+            "仓储管理",
+            "4187",
+            "正常创建后列表可见",
+            "P0",
+            "1. 已登录测试环境",
+            "仓库：测试仓",
+            "1. 打开仓库页面<br>2. 点击新增",
+            "1. 页面提示创建成功<br>2. 列表可见",
+        ],
+        [
+            "TC-002",
+            "仓储管理",
+            "4187",
+            "重复提交返回明确提示",
+            "P1",
+            "1. 已登录测试环境",
+            "仓库：测试仓",
+            "1. 打开仓库页面<br>2. 重复提交",
+            "1. 页面提示请勿重复提交",
+        ],
+    ]
+    lines = [
+        "---",
+        "requirements:",
+        "  - 4187",
+        "---",
+        "# 阶段四-测试用例文档",
+        "",
+        "## 版本变更日志",
+        "",
+        "| 文档版本 | 更新时间 | 变更内容 | 新增 | 修改 | 删除 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| V1.0.0 | 2026-12-22 10:00 | 初版 | 2 | 0 | 0 |",
+        "",
+        "## 用例清单",
+        "",
+        "| 用例编号 | 功能模块 | 所属需求 | 用例标题 | 优先级 | 前置条件 | 测试数据 | 操作步骤 | 预期结果 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    lines.extend("| " + " | ".join(row) + " |" for row in rows)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_stage4_document(snapshot: Path) -> Path:
+    path = snapshot / DOC_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(stage4_document_text(), encoding="utf-8")
+    return path
+
+
+def build_valid_tc_plan(
+    snapshot: Path,
+    run_dir: Path,
+    manifest: dict,
+) -> dict:
+    parsed = stage4.parse_stage4_documents(
+        snapshot,
+        [{"path": DOC_PATH}],
+        ["4187"],
+    )
+    if not parsed["valid"]:
+        raise AssertionError(parsed["errors"])
+    plan = stage4.compile_tc_plan(
+        parsed=parsed,
+        actions_payload={
+            "cases": {
+                "TC-001": {
+                    "browser": [{"type": "goto", "path": "/warehouse/list"}],
+                    "dataSummary": "API · 1 个对象",
+                },
+                "TC-002": {
+                    "browser": [{"type": "goto", "path": "/warehouse/list"}],
+                    "dataSummary": "API · 1 个对象",
+                },
+            }
+        },
+        run_id=RUN_ID,
+        requirement_key_value="4187",
+        generated_at="2026-12-22 16:00",
+        object_prefix=f"RV6-{RUN_ID}-",
+        session_name="rv6-session-01",
+    )
+    write_json(run_dir / "tc-plan.json", plan)
+    manifest.setdefault("paths", {})["tc_plan"] = str(run_dir / "tc-plan.json")
+    return plan
+
+
 class ExecutionRequestTests(unittest.TestCase):
     def test_default_and_skip_combinations(self) -> None:
         cases = [
@@ -293,6 +386,8 @@ class ExecutionRequestTests(unittest.TestCase):
                 run_dir / "tc-result.json",
                 {"status": "COMPLETED", "data": make_tc_data()},
             )
+            manifest["execution"]["ut"]["status"] = "COMPLETED"
+            manifest["execution"]["tc"]["status"] = "COMPLETED"
             execution, ut_data, tc_data = runner._prepare_extension_inputs(
                 manifest,
                 docs_index,
@@ -334,6 +429,59 @@ class ExecutionRequestTests(unittest.TestCase):
                 [],
             )
 
+    def test_prepare_inputs_preserves_blocked_manifest_details_without_result_file(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest, _, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            run_dir = root / "run"
+            manifest["paths"]["run_dir"] = str(run_dir)
+            manifest["execution"]["ut"].update(
+                {
+                    "status": "BLOCKED",
+                    "message": "UT 执行前置检查失败",
+                    "progress": {"completed": 1, "total": 3},
+                    "evidence": {
+                        "evidencePath": ".data/evidence/ut/example",
+                        "reason": "missing fixture",
+                    },
+                }
+            )
+            manifest["execution"]["tc"].update(
+                {
+                    "status": "BLOCKED",
+                    "message": "TC 缺少计划文件",
+                }
+            )
+
+            execution, ut_data, tc_data = runner._prepare_extension_inputs(
+                manifest,
+                docs_index,
+                ["4187"],
+                result_override={"ut": None, "tc": None},
+            )
+
+            self.assertIsNone(ut_data)
+            self.assertIsNone(tc_data)
+            self.assertEqual(execution["ut"]["status"], "BLOCKED")
+            self.assertEqual(execution["ut"]["message"], "UT 执行前置检查失败")
+            self.assertEqual(
+                execution["ut"]["progress"],
+                {"completed": 1, "total": 3},
+            )
+            self.assertEqual(
+                execution["ut"]["evidence"],
+                {
+                    "evidencePath": ".data/evidence/ut/example",
+                    "reason": "missing fixture",
+                },
+            )
+            self.assertEqual(execution["tc"]["status"], "BLOCKED")
+            self.assertEqual(execution["tc"]["message"], "TC 缺少计划文件")
+
     def test_skip_ignores_result_files_and_preserves_null_data(self) -> None:
         cases = [
             ("no_ut", True, False),
@@ -350,6 +498,10 @@ class ExecutionRequestTests(unittest.TestCase):
                     no_ut=no_ut,
                     no_tc=no_tc,
                 )
+                if not no_ut:
+                    manifest["execution"]["ut"]["status"] = "COMPLETED"
+                if not no_tc:
+                    manifest["execution"]["tc"]["status"] = "COMPLETED"
                 run_dir = root / "run"
                 manifest["paths"]["run_dir"] = str(run_dir)
                 ut_raw = make_ut_data(manifest, docs_index)
@@ -806,6 +958,8 @@ class TcAndStateValidationTests(unittest.TestCase):
                     "data": None,
                 },
             )
+            manifest["execution"]["ut"]["status"] = "COMPLETED"
+            manifest["execution"]["tc"]["status"] = "BLOCKED"
             execution, ut_data, tc_data = runner._prepare_extension_inputs(
                 manifest,
                 docs_index,
@@ -1103,6 +1257,49 @@ class RenderingAndRunnerTests(unittest.TestCase):
                 {"status": "COMPLETED", "data": make_tc_data()},
             )
 
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"does not match manifest execution\.ut\.status BLOCKED",
+            ):
+                runner.cmd_build_report(args)
+            still_blocked = runner.load_run(run_dir)
+            self.assertEqual(still_blocked["execution"]["ut"]["status"], "BLOCKED")
+            self.assertEqual(still_blocked["execution"]["tc"]["status"], "BLOCKED")
+
+            manifest = runner.load_run(run_dir)
+            ut_raw = make_ut_data(manifest, docs_index)
+            runner._persist_extension_result(
+                run_dir,
+                manifest,
+                "ut",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": ut_raw["finishedAt"],
+                    "data": {
+                        "finishedAt": ut_raw["finishedAt"],
+                        "aggregate": ut_raw["aggregate"],
+                        "modules": ut_raw["modules"],
+                    },
+                },
+            )
+            runner._persist_extension_result(
+                run_dir,
+                manifest,
+                "tc",
+                {"status": "COMPLETED", "data": make_tc_data()},
+            )
+            missing_plan = runner.cmd_build_report(args)
+            self.assertFalse(missing_plan["ok"], missing_plan)
+            self.assertEqual(missing_plan["status"], "invalid")
+            self.assertTrue(
+                any("tc-plan" in error or "PLAN" in error for error in missing_plan["errors"]),
+                missing_plan,
+            )
+
+            write_stage4_document(snapshot)
+            build_valid_tc_plan(snapshot, run_dir, manifest)
+            write_json(run_dir / "run-manifest.json", manifest)
+
             second = runner.cmd_build_report(args)
             self.assertTrue(second["ok"], second)
             self.assertEqual(second["summary"]["ut_status"], "COMPLETED")
@@ -1119,6 +1316,465 @@ class RenderingAndRunnerTests(unittest.TestCase):
                 Namespace(run=str(run_dir), data=None)
             )
             self.assertTrue(second_validation["ok"], second_validation)
+
+
+class ReportAuthenticityTests(unittest.TestCase):
+    def test_result_override_is_confined_to_run_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest, _, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True)
+            manifest["paths"]["run_dir"] = str(run_dir)
+            external = root / "external-ut-result.json"
+            write_json(
+                external,
+                {
+                    "status": "COMPLETED",
+                    "data": make_ut_data(manifest, docs_index),
+                },
+            )
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"must point to <run-dir>/ut-result\.json",
+            ):
+                runner._load_extension_result(run_dir, "ut", str(external))
+
+    def test_unwrapped_result_payload_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            run_dir = Path(temp)
+            write_json(run_dir / "ut-result.json", {"aggregate": {}})
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"wrapper object with status and data",
+            ):
+                runner._load_extension_result(run_dir, "ut")
+
+    def test_unrecorded_result_and_ut_runid_mismatch_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest, _, docs_index = build_inputs(
+                sekeuitest_snapshot=root / "sekeuitest"
+            )
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True)
+            manifest["paths"]["run_dir"] = str(run_dir)
+            manifest["execution"] = runner.build_execution_request()
+            manifest["execution"]["tc"] = {
+                "requested": False,
+                "requestSource": "command:--no-tc",
+                "status": "SKIPPED_BY_USER",
+            }
+
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "data": make_ut_data(manifest, docs_index),
+                },
+            )
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"refusing to consume ut-result\.json",
+            ):
+                runner._prepare_extension_inputs(
+                    manifest,
+                    docs_index,
+                    ["4187"],
+                    result_override={"ut": None, "tc": None},
+                )
+
+            manifest["execution"]["ut"]["status"] = "COMPLETED"
+            bad_ut = make_ut_data(manifest, docs_index)
+            bad_ut["runId"] = "external-run-id"
+            write_json(
+                run_dir / "ut-result.json",
+                {"status": "COMPLETED", "data": bad_ut},
+            )
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"runId .* does not match manifest run_id",
+            ):
+                runner._prepare_extension_inputs(
+                    manifest,
+                    docs_index,
+                    ["4187"],
+                    result_override={"ut": None, "tc": None},
+                )
+
+    def test_tc_plan_cross_validation_rejects_mismatched_results_and_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            write_stage4_document(snapshot)
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=snapshot
+            )
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True)
+            manifest["paths"]["run_dir"] = str(run_dir)
+            plan = build_valid_tc_plan(snapshot, run_dir, manifest)
+            data, inputs = make_completed_report(sekeuitest_snapshot=snapshot)
+            validation_manifest, validation_change_set, validation_docs = inputs
+
+            self.assertEqual(
+                report.validate_report_data(
+                    data,
+                    manifest=validation_manifest,
+                    change_set=validation_change_set,
+                    docs_index=validation_docs,
+                    tc_plan=plan,
+                ),
+                [],
+            )
+            self.assertEqual(
+                runner._validate_report_with_run_context(
+                    run_dir,
+                    validation_manifest,
+                    validation_change_set,
+                    validation_docs,
+                    data,
+                ),
+                [],
+            )
+            missing_docs = runner._validate_report_with_run_context(
+                run_dir,
+                validation_manifest,
+                validation_change_set,
+                None,
+                data,
+            )
+            self.assertTrue(
+                any("TC_DOCS_INDEX_MISSING" in error for error in missing_docs),
+                missing_docs,
+            )
+
+            bad_cases = copy.deepcopy(data)
+            bad_cases["tcData"]["cases"][1]["title"] = "被篡改的用例标题"
+            errors = report.validate_report_data(
+                bad_cases,
+                manifest=validation_manifest,
+                change_set=validation_change_set,
+                docs_index=validation_docs,
+                tc_plan=plan,
+            )
+            self.assertTrue(
+                any("tcData.cases" in error and "tc-plan" in error for error in errors),
+                errors,
+            )
+
+            bad_docs = copy.deepcopy(data)
+            bad_docs["tcData"]["stage4Documents"][0]["path"] = (
+                "docs/other/4187-阶段四-测试用例文档.md"
+            )
+            errors = report.validate_report_data(
+                bad_docs,
+                manifest=validation_manifest,
+                change_set=validation_change_set,
+                docs_index=validation_docs,
+            )
+            self.assertTrue(
+                any("docs-index stage-4 documents" in error for error in errors),
+                errors,
+            )
+
+            bad_plan = copy.deepcopy(plan)
+            bad_plan["cases"][0]["priority"] = "P2"
+            errors = report.validate_report_data(
+                data,
+                manifest=validation_manifest,
+                change_set=validation_change_set,
+                docs_index=validation_docs,
+                tc_plan=bad_plan,
+            )
+            self.assertTrue(
+                any("priority" in error for error in errors),
+                errors,
+            )
+
+            bad_run_plan = copy.deepcopy(plan)
+            bad_run_plan["runId"] = "another-run"
+            errors = report.validate_report_data(
+                data,
+                manifest=validation_manifest,
+                change_set=validation_change_set,
+                docs_index=validation_docs,
+                tc_plan=bad_run_plan,
+            )
+            self.assertTrue(
+                any("tc-plan.runId" in error for error in errors),
+                errors,
+            )
+
+    def test_evidence_refs_are_bound_to_snapshot_files_lines_and_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            write_stage4_document(snapshot)
+            code_snapshot = root / "repo-a"
+            code_file = code_snapshot / "src" / "main" / "java" / "App.java"
+            code_file.parent.mkdir(parents=True)
+            code_file.write_text(
+                "\n".join(
+                    [
+                        "package demo;",
+                        "public class App {",
+                        '  private static final String KEY = "createWarehouse";',
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=snapshot
+            )
+            sha = next(
+                repo["snapshot_sha"]
+                for repo in manifest["repos"]
+                if repo["name"] == "repo-a"
+            )
+            execution = {
+                "ut": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "BLOCKED",
+                },
+                "tc": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "BLOCKED",
+                },
+            }
+            raw_issues = [
+                {
+                    "id": "DOC-01",
+                    "area": "doc",
+                    "severity": "P2",
+                    "needsDecision": False,
+                    "requirements": ["4187"],
+                    "title": "文档问题",
+                    "description": "说明",
+                    "impact": "影响",
+                    "recommendation": "建议",
+                    "fixPlan": "修复",
+                    "acceptance": ["验收"],
+                    "recorder": "Nova",
+                    "dimensions": ["口径一致性"],
+                    "stage": "阶段四-测试用例",
+                    "evidenceLevel": "E2",
+                    "evidence": [
+                        {
+                            "ref": f"{DOC_PATH}#3.2 数量校验",
+                            "quote": "初版",
+                        }
+                    ],
+                },
+                {
+                    "id": "CODE-01",
+                    "area": "code",
+                    "severity": "P2",
+                    "needsDecision": False,
+                    "requirements": ["4187"],
+                    "title": "代码问题",
+                    "description": "说明",
+                    "impact": "影响",
+                    "recommendation": "建议",
+                    "fixPlan": "修复",
+                    "acceptance": ["验收"],
+                    "recorder": "Nova",
+                    "dimensions": ["正确性"],
+                    "perspective": "代码实现",
+                    "repo": "repo-a",
+                    "evidence": [
+                        {
+                            "ref": f"repo-a@{sha[:7]}:src/main/java/App.java:3",
+                            "quote": "createWarehouse",
+                        }
+                    ],
+                },
+            ]
+            data = report.build_report_data(
+                manifest,
+                change_set,
+                docs_index,
+                raw_issues,
+                "Asia/Shanghai",
+                "2026-12-22 16:00",
+                execution=execution,
+            )
+            manifest["execution"] = data["execution"]
+            self.assertEqual(
+                report.validate_report_data(
+                    data,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                ),
+                [],
+            )
+
+            def code_item(payload: dict) -> dict:
+                issue = next(item for item in payload["issues"] if item["area"] == "code")
+                return issue["evidence"][0]
+
+            def doc_item(payload: dict) -> dict:
+                issue = next(item for item in payload["issues"] if item["area"] == "doc")
+                return issue["evidence"][0]
+
+            cases = [
+                (
+                    lambda payload: code_item(payload).update(
+                        ref=f"repo-a@fffffff:src/main/java/App.java:3"
+                    ),
+                    "snapshot SHA",
+                ),
+                (
+                    lambda payload: code_item(payload).update(
+                        ref=f"repo-a@{sha[:7]}:src/main/java/Missing.java:3"
+                    ),
+                    "code evidence file not found",
+                ),
+                (
+                    lambda payload: code_item(payload).update(
+                        ref=f"repo-a@{sha[:7]}:src/main/java/App.java:99"
+                    ),
+                    "exceeds",
+                ),
+                (
+                    lambda payload: code_item(payload).update(
+                        quote="missing-code-quote"
+                    ),
+                    "does not appear",
+                ),
+                (
+                    lambda payload: code_item(payload).update(
+                        ref="repo-a@not-a-valid-ref"
+                    ),
+                    "malformed code evidence reference",
+                ),
+                (
+                    lambda payload: doc_item(payload).update(
+                        quote="missing-doc-quote"
+                    ),
+                    "does not appear",
+                ),
+                (
+                    lambda payload: doc_item(payload).update(
+                        ref="docs/unknown.md#1"
+                    ),
+                    "docs-index",
+                ),
+            ]
+            for mutate, expected in cases:
+                with self.subTest(expected=expected):
+                    candidate = copy.deepcopy(data)
+                    mutate(candidate)
+                    errors = report.validate_report_data(
+                        candidate,
+                        manifest=manifest,
+                        change_set=change_set,
+                        docs_index=docs_index,
+                    )
+                    self.assertTrue(
+                        any(expected in error for error in errors),
+                        errors,
+                    )
+
+    def test_publish_rejects_tampered_rendered_html_and_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            snapshot.mkdir(parents=True)
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=snapshot
+            )
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True)
+            manifest["paths"]["run_dir"] = str(run_dir)
+            manifest["scan_status"] = "ok"
+            execution = {
+                "ut": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "BLOCKED",
+                },
+                "tc": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "BLOCKED",
+                },
+            }
+            data = report.build_report_data(
+                manifest,
+                change_set,
+                docs_index,
+                [],
+                "Asia/Shanghai",
+                "2026-12-22 16:00",
+                execution=execution,
+            )
+            manifest["execution"] = data["execution"]
+            write_json(run_dir / "run-manifest.json", manifest)
+            write_json(run_dir / "change-set.json", change_set)
+            write_json(run_dir / "docs-index.json", docs_index)
+            write_json(run_dir / "report-data.json", data)
+            config_path = root / "review.config.json"
+            write_json(
+                config_path,
+                {
+                    "temp_root": str(root / "worktrees"),
+                    "timezone": "Asia/Shanghai",
+                    "sekeuitest": {
+                        "path": str(snapshot),
+                        "branch": "test",
+                        "report_root": "docs/审查报告",
+                    },
+                    "repos": [],
+                    "publish": {"branch": "test", "require_yes": True},
+                },
+            )
+            rendered = runner.cmd_render(
+                Namespace(
+                    run=str(run_dir),
+                    timestamp="20261222-163654",
+                    json=True,
+                )
+            )
+            self.assertTrue(rendered["ok"], rendered)
+            saved_manifest = runner.load_run(run_dir)
+            html_path = Path(saved_manifest["render"]["html_file"])
+            md_path = Path(saved_manifest["render"]["markdown_file"])
+
+            def publish_args() -> Namespace:
+                return Namespace(
+                    run=str(run_dir),
+                    config=str(config_path),
+                    dry_run=True,
+                    yes=False,
+                    no_push=False,
+                    json=True,
+                )
+
+            self.assertTrue(runner.cmd_publish(publish_args())["ok"])
+            html_text = html_path.read_text(encoding="utf-8")
+            html_path.write_text(html_text + "\n<!-- tampered -->", encoding="utf-8")
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"rendered HTML is stale",
+            ):
+                runner.cmd_publish(publish_args())
+            html_path.write_text(html_text, encoding="utf-8")
+
+            md_text = md_path.read_text(encoding="utf-8")
+            md_path.write_text(md_text + "\nTAMPERED", encoding="utf-8")
+            with self.assertRaisesRegex(
+                runner.ReviewError,
+                r"rendered Markdown is stale",
+            ):
+                runner.cmd_publish(publish_args())
 
 
 class SchemaFileTests(unittest.TestCase):

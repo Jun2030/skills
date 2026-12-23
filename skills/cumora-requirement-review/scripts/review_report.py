@@ -27,7 +27,9 @@ from review_common import (
     ReviewError,
     canonical_hash,
     read_json,
+    resolve_snapshot_relative_path,
 )
+from review_stage4 import parse_stage4_documents, validate_compiled_plan
 
 
 SEVERITY_NAMES = {"P0": "严重", "P1": "较高", "P2": "一般", "P3": "建议"}
@@ -126,6 +128,9 @@ SENSITIVE_PATTERNS = [
 SENSITIVE_KEY_PATTERN = re.compile(
     r"(?i)(?:^|[._-])(?:password|passwd|pwd|secret|token|access[_-]?token|"
     r"refresh[_-]?token|api[_-]?key|cookie|authorization|phone)(?:$|[._-])"
+)
+EVIDENCE_CODE_REF_RE = re.compile(
+    r"^([^@\s]+)@([0-9a-fA-F]{7,40}):(.+):(\d+)(?:-(\d+))?$"
 )
 
 V6_EXECUTION_STATES = {
@@ -641,6 +646,223 @@ def _scan_sensitive(value: Any, path: str, errors: list[str]) -> None:
                     f"{child_path}: sensitive field names are not allowed in report data"
                 )
             _scan_sensitive(item, child_path, errors)
+
+
+def _normalize_quote_space(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _read_snapshot_text(
+    path: Path,
+    evidence_prefix: str,
+    errors: list[str],
+    *,
+    label: str,
+) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(
+            f"{evidence_prefix}.ref: cannot read referenced {label} from snapshot "
+            f"({type(exc).__name__})"
+        )
+        return None
+
+
+def _validate_evidence_item(
+    item: dict[str, Any],
+    evidence_prefix: str,
+    errors: list[str],
+    *,
+    manifest: dict[str, Any] | None,
+    docs_index: dict[str, Any] | None,
+) -> None:
+    ref_value = item.get("ref")
+    quote_value = item.get("quote")
+    if not _is_nonempty_str(ref_value) or not _is_nonempty_str(quote_value):
+        return
+    ref = str(ref_value).strip()
+    quote = str(quote_value).strip()
+
+    code_match = EVIDENCE_CODE_REF_RE.fullmatch(ref)
+    if code_match is not None:
+        repo_name, ref_sha, rel_path, start_raw, end_raw = code_match.groups()
+        start = int(start_raw)
+        end = int(end_raw) if end_raw else start
+        normalized_path = rel_path.replace("\\", "/")
+        if not _check_relative_path(normalized_path):
+            errors.append(
+                f"{evidence_prefix}.ref: code evidence path must be a relative repository path"
+            )
+            return
+        if start < 1 or end < start:
+            errors.append(f"{evidence_prefix}.ref: invalid code line range")
+            return
+        if manifest is None:
+            return
+        repo = next(
+            (
+                candidate
+                for candidate in manifest.get("repos") or []
+                if isinstance(candidate, dict)
+                and str(candidate.get("name") or "") == repo_name
+            ),
+            None,
+        )
+        if repo is None:
+            errors.append(
+                f"{evidence_prefix}.ref: repository {repo_name!r} is not in the run manifest"
+            )
+            return
+        expected_sha = str(repo.get("snapshot_sha") or "").strip()
+        if not expected_sha or not expected_sha.lower().startswith(ref_sha.lower()):
+            errors.append(
+                f"{evidence_prefix}.ref: snapshot SHA does not match repository {repo_name!r}"
+            )
+            return
+        snapshot_raw = str(repo.get("snapshot_path") or "").strip()
+        snapshot = Path(snapshot_raw).expanduser() if snapshot_raw else None
+        if snapshot is None or not snapshot.is_dir():
+            errors.append(
+                f"{evidence_prefix}.ref: snapshot for repository {repo_name!r} is unavailable"
+            )
+            return
+        try:
+            evidence_path = resolve_snapshot_relative_path(
+                snapshot,
+                normalized_path,
+                label="code evidence path",
+            )
+        except (ValueError, OSError) as exc:
+            errors.append(f"{evidence_prefix}.ref: {exc}")
+            return
+        if not evidence_path.is_file():
+            errors.append(
+                f"{evidence_prefix}.ref: code evidence file not found: {normalized_path}"
+            )
+            return
+        text = _read_snapshot_text(
+            evidence_path,
+            evidence_prefix,
+            errors,
+            label="code file",
+        )
+        if text is None:
+            return
+        lines = text.splitlines()
+        if end > len(lines):
+            errors.append(
+                f"{evidence_prefix}.ref: line range {start}-{end} exceeds "
+                f"{normalized_path} length {len(lines)}"
+            )
+            return
+        selected = "\n".join(lines[start - 1 : end])
+        normalized_quote = _normalize_quote_space(quote)
+        if not normalized_quote or normalized_quote not in _normalize_quote_space(selected):
+            errors.append(
+                f"{evidence_prefix}.quote: does not appear in {normalized_path}:{start}-{end}"
+            )
+        return
+
+    if "@" in ref:
+        errors.append(
+            f"{evidence_prefix}.ref: malformed code evidence reference; expected "
+            "<repo>@<snapshot-sha>:<repo-relative-path>:<line[-end]>"
+        )
+        return
+
+    path_part = ref
+    if "#" in ref:
+        path_part, fragment = ref.split("#", 1)
+        if not fragment.strip():
+            errors.append(
+                f"{evidence_prefix}.ref: document fragment after '#' must be non-empty"
+            )
+            return
+    normalized_path = path_part.strip().replace("\\", "/")
+    if not _check_relative_path(normalized_path):
+        errors.append(
+            f"{evidence_prefix}.ref: document path must be a relative repository path"
+        )
+        return
+    if docs_index is not None:
+        allowed_paths = {
+            str(doc.get("path") or "").replace("\\", "/")
+            for doc in [
+                *(docs_index.get("documents") or []),
+                *(docs_index.get("source_documents") or []),
+            ]
+            if isinstance(doc, dict) and doc.get("path")
+        }
+        if normalized_path not in allowed_paths:
+            errors.append(
+                f"{evidence_prefix}.ref: document path is not listed in docs-index: "
+                f"{normalized_path}"
+            )
+            return
+    if manifest is None:
+        return
+    snapshot = _document_snapshot_from_manifest(manifest)
+    if snapshot is None:
+        errors.append(
+            f"{evidence_prefix}.ref: sekeuitest document snapshot is unavailable"
+        )
+        return
+    try:
+        evidence_path = resolve_snapshot_relative_path(
+            snapshot,
+            normalized_path,
+            label="document evidence path",
+        )
+    except (ValueError, OSError) as exc:
+        errors.append(f"{evidence_prefix}.ref: {exc}")
+        return
+    if not evidence_path.is_file():
+        errors.append(
+            f"{evidence_prefix}.ref: document evidence file not found: {normalized_path}"
+        )
+        return
+    text = _read_snapshot_text(
+        evidence_path,
+        evidence_prefix,
+        errors,
+        label="document",
+    )
+    if text is None:
+        return
+    normalized_quote = _normalize_quote_space(quote)
+    if not normalized_quote or normalized_quote not in _normalize_quote_space(text):
+        errors.append(
+            f"{evidence_prefix}.quote: does not appear in document {normalized_path}"
+        )
+
+
+def _validate_issue_evidence(
+    data: dict[str, Any],
+    errors: list[str],
+    *,
+    manifest: dict[str, Any] | None,
+    docs_index: dict[str, Any] | None,
+) -> None:
+    issues = data.get("issues")
+    if not isinstance(issues, list):
+        return
+    for issue_index, issue in enumerate(issues):
+        if not isinstance(issue, dict):
+            continue
+        evidence = issue.get("evidence")
+        if not isinstance(evidence, list):
+            continue
+        for evidence_index, item in enumerate(evidence):
+            if not isinstance(item, dict):
+                continue
+            _validate_evidence_item(
+                item,
+                f"issues[{issue_index}].evidence[{evidence_index}]",
+                errors,
+                manifest=manifest,
+                docs_index=docs_index,
+            )
 
 
 def _validate_execution_extension(
@@ -1165,6 +1387,233 @@ def _validate_tc_data(
         errors.append("tcData: passed + failed + blocked + notRun must equal totalCases")
 
 
+def _document_snapshot_from_manifest(
+    manifest: dict[str, Any] | None,
+) -> Path | None:
+    if not isinstance(manifest, dict):
+        return None
+    repos = [repo for repo in manifest.get("repos") or [] if isinstance(repo, dict)]
+    preferred = [
+        repo
+        for repo in repos
+        if repo.get("is_document_repo") is True and repo.get("snapshot_path")
+    ]
+    fallback = [
+        repo
+        for repo in repos
+        if str(repo.get("name") or "") == "sekeuitest" and repo.get("snapshot_path")
+    ]
+    for repo in preferred + fallback:
+        snapshot = Path(str(repo.get("snapshot_path")))
+        if snapshot.is_dir():
+            return snapshot
+    return None
+
+
+def _stage4_error_summary(errors: list[Any]) -> str:
+    parts: list[str] = []
+    for item in errors[:8]:
+        if isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            message = str(item.get("message") or "").strip()
+            if path and message:
+                parts.append(f"{path}: {message}")
+            elif message or path:
+                parts.append(message or path)
+        elif str(item).strip():
+            parts.append(str(item).strip())
+    if len(errors) > 8:
+        parts.append(f"另外 {len(errors) - 8} 项")
+    return "；".join(parts) or "未知阶段四文档错误"
+
+
+def _validate_tc_against_plan(
+    data: dict[str, Any],
+    errors: list[str],
+    *,
+    manifest: dict[str, Any] | None,
+    tc_plan: dict[str, Any] | None,
+) -> None:
+    tc_data = data.get("tcData")
+    if not isinstance(tc_data, dict) or tc_plan is None:
+        return
+    if not isinstance(tc_plan, dict):
+        errors.append("tc-plan: must be an object when tcData is present")
+        return
+
+    meta = data["meta"]
+    req_ids = [str(item["id"]) for item in meta["requirements"]]
+    if manifest is not None:
+        run_id = str(manifest.get("run_id") or "").strip()
+        if not run_id or str(tc_plan.get("runId") or "").strip() != run_id:
+            errors.append("tc-plan.runId: does not match run manifest run_id")
+    if tc_plan.get("requirementKey") != meta.get("requirementKey"):
+        errors.append("tc-plan.requirementKey: does not match report requirementKey")
+    if tc_plan.get("objectPrefix") != tc_data.get("objectPrefix"):
+        errors.append("tc-plan.objectPrefix: does not match tcData.objectPrefix")
+    if tc_plan.get("session") != tc_data.get("session"):
+        errors.append("tc-plan.session: does not match tcData.session")
+
+    plan_docs_raw = tc_plan.get("documents")
+    if not isinstance(plan_docs_raw, list) or not plan_docs_raw:
+        errors.append("tc-plan.documents: must be a non-empty array")
+        plan_docs: list[dict[str, Any]] = []
+    else:
+        plan_docs = []
+        for index, doc in enumerate(plan_docs_raw):
+            if not isinstance(doc, dict):
+                errors.append(f"tc-plan.documents[{index}]: must be an object")
+                continue
+            plan_docs.append(doc)
+
+    actual_docs = tc_data.get("stage4Documents")
+    actual_doc_rows = (
+        [
+            {
+                "name": doc.get("name"),
+                "path": doc.get("path"),
+                "caseCount": doc.get("caseCount"),
+            }
+            for doc in actual_docs
+            if isinstance(doc, dict)
+        ]
+        if isinstance(actual_docs, list)
+        else []
+    )
+    plan_doc_rows = [
+        {
+            "name": doc.get("name"),
+            "path": doc.get("path"),
+            "caseCount": doc.get("caseCount"),
+        }
+        for doc in plan_docs
+    ]
+    if plan_doc_rows != actual_doc_rows:
+        errors.append(
+            "tcData.stage4Documents: does not match tc-plan documents in order"
+        )
+
+    plan_cases_raw = tc_plan.get("cases")
+    if not isinstance(plan_cases_raw, list):
+        errors.append("tc-plan.cases: must be an array")
+        plan_cases: list[dict[str, Any]] = []
+    else:
+        plan_cases = []
+        for index, case in enumerate(plan_cases_raw):
+            if not isinstance(case, dict):
+                errors.append(f"tc-plan.cases[{index}]: must be an object")
+                continue
+            plan_cases.append(case)
+
+    actual_cases = tc_data.get("cases")
+    actual_case_rows = (
+        [
+            {
+                "id": case.get("id"),
+                "priority": case.get("priority"),
+                "title": case.get("title"),
+                "requirements": case.get("requirements"),
+            }
+            for case in actual_cases
+            if isinstance(case, dict)
+        ]
+        if isinstance(actual_cases, list)
+        else []
+    )
+    plan_case_rows = [
+        {
+            "id": case.get("id"),
+            "priority": case.get("priority"),
+            "title": case.get("title"),
+            "requirements": case.get("requirements"),
+        }
+        for case in plan_cases
+    ]
+    if plan_case_rows != actual_case_rows:
+        errors.append(
+            "tcData.cases: does not match tc-plan ids, order, priority, title and requirements"
+        )
+
+    if manifest is None:
+        return
+    snapshot = _document_snapshot_from_manifest(manifest)
+    if snapshot is None:
+        errors.append(
+            "tc-plan: sekeuitest document snapshot is unavailable for stage-4 validation"
+        )
+        return
+    doc_inputs = [
+        {"path": doc.get("path")}
+        for doc in plan_docs
+        if isinstance(doc.get("path"), str) and str(doc.get("path")).strip()
+    ]
+    if not doc_inputs:
+        return
+    try:
+        parsed = parse_stage4_documents(snapshot, doc_inputs, req_ids)
+    except (OSError, ValueError) as exc:
+        errors.append(
+            f"tc-plan: stage-4 document validation failed: {type(exc).__name__}"
+        )
+        return
+    if not parsed.get("valid"):
+        errors.append(
+            "tc-plan: stage-4 document validation failed: "
+            + _stage4_error_summary(list(parsed.get("errors") or []))
+        )
+
+    parsed_docs_by_path = {
+        str(doc.get("path") or "").replace("\\", "/"): doc
+        for doc in parsed.get("documents") or []
+        if isinstance(doc, dict)
+    }
+    for index, plan_doc in enumerate(plan_docs):
+        raw_path = str(plan_doc.get("path") or "").replace("\\", "/")
+        parsed_doc = parsed_docs_by_path.get(raw_path)
+        if parsed_doc is None:
+            continue
+        mismatched = [
+            field
+            for field in ("name", "sha256", "caseCount")
+            if plan_doc.get(field) != parsed_doc.get(field)
+        ]
+        if mismatched:
+            errors.append(
+                f"tc-plan.documents[{index}]: {', '.join(mismatched)} "
+                "does not match the current stage-4 document"
+            )
+
+    parsed_cases_by_id = {
+        str(case.get("id") or ""): case
+        for case in parsed.get("cases") or []
+        if isinstance(case, dict)
+    }
+    for index, plan_case in enumerate(plan_cases):
+        case_id = str(plan_case.get("id") or "")
+        source_case = parsed_cases_by_id.get(case_id)
+        if source_case is None:
+            continue
+        mismatched = [
+            field
+            for field in (
+                "priority",
+                "title",
+                "requirements",
+                "documentPath",
+                "sourceDigest",
+            )
+            if plan_case.get(field) != source_case.get(field)
+        ]
+        if mismatched:
+            errors.append(
+                f"tc-plan.cases[{index}]: {case_id} {', '.join(mismatched)} "
+                "does not match the current stage-4 document"
+            )
+
+    for issue in validate_compiled_plan(tc_plan, parsed):
+        errors.append(f"tc-plan: {issue}")
+
+
 def _validate_v6_extensions(data: dict[str, Any], errors: list[str], req_set: set[str]) -> None:
     execution = data.get("execution")
     if not isinstance(execution, dict):
@@ -1198,6 +1647,7 @@ def validate_report_data(
     manifest: dict[str, Any] | None = None,
     change_set: dict[str, Any] | None = None,
     docs_index: dict[str, Any] | None = None,
+    tc_plan: dict[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not isinstance(data, dict):
@@ -1549,7 +1999,12 @@ def validate_report_data(
     _validate_v6_extensions(data, errors, req_set)
     if not errors:
         _validate_against_run_context(
-            data, errors, manifest=manifest, change_set=change_set, docs_index=docs_index
+            data,
+            errors,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+            tc_plan=tc_plan,
         )
     _scan_sensitive(data, "report-data", errors)
     return errors
@@ -1562,6 +2017,7 @@ def _validate_against_run_context(
     manifest: dict[str, Any] | None,
     change_set: dict[str, Any] | None,
     docs_index: dict[str, Any] | None,
+    tc_plan: dict[str, Any] | None = None,
 ) -> None:
     meta = data["meta"]
     req_ids = [item["id"] for item in meta["requirements"]]
@@ -1672,6 +2128,28 @@ def _validate_against_run_context(
         expected_sources.sort(key=lambda item: str(item["path"]))
         if data["sourceDocuments"] != expected_sources:
             errors.append("sourceDocuments: does not match docs-index source documents")
+        tc_data = data.get("tcData")
+        if isinstance(tc_data, dict):
+            expected_stage4 = [
+                {
+                    "name": doc.get("name"),
+                    "path": doc.get("path"),
+                }
+                for doc in docs_index.get("documents") or []
+                if isinstance(doc, dict) and doc.get("stage") == STAGES[3]
+            ]
+            actual_stage4 = [
+                {
+                    "name": doc.get("name"),
+                    "path": doc.get("path"),
+                }
+                for doc in tc_data.get("stage4Documents") or []
+                if isinstance(doc, dict)
+            ]
+            if actual_stage4 != expected_stage4:
+                errors.append(
+                    "tcData.stage4Documents: does not match docs-index stage-4 documents"
+                )
         ut_data = data.get("utData")
         if isinstance(ut_data, dict):
             modules = [
@@ -1688,6 +2166,20 @@ def _validate_against_run_context(
                 errors.append(
                     "utData.scopeKey: does not match the statistical scope computed from docs-index and modules"
                 )
+
+    if isinstance(data.get("tcData"), dict) and tc_plan is not None:
+        _validate_tc_against_plan(
+            data,
+            errors,
+            manifest=manifest,
+            tc_plan=tc_plan,
+        )
+    _validate_issue_evidence(
+        data,
+        errors,
+        manifest=manifest,
+        docs_index=docs_index,
+    )
 
 
 def build_ai_prompt(issue: dict[str, Any]) -> str:
@@ -2513,9 +3005,14 @@ def validate_and_render_report(
     manifest: dict[str, Any] | None = None,
     change_set: dict[str, Any] | None = None,
     docs_index: dict[str, Any] | None = None,
+    tc_plan: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     errors = validate_report_data(
-        data, manifest=manifest, change_set=change_set, docs_index=docs_index
+        data,
+        manifest=manifest,
+        change_set=change_set,
+        docs_index=docs_index,
+        tc_plan=tc_plan,
     )
     if errors:
         raise ReviewError("report-data validation failed: " + "; ".join(errors))
