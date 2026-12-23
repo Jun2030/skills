@@ -86,6 +86,7 @@ SUPPORTED_BROWSER_ACTIONS = frozenset(
         "assertSelector",
     }
 )
+BROWSER_ASSERTION_ACTIONS = frozenset({"assertText", "assertSelector"})
 ACTION_TYPE_BY_LOWER = {name.lower(): name for name in SUPPORTED_BROWSER_ACTIONS}
 DB_EXPECTATION_KEYS = frozenset(
     {
@@ -476,6 +477,29 @@ def _validate_case_actions(case: Mapping[str, Any], case_id: str) -> list[str]:
         errors.append(
             f"PLAN_ACTION_INVALID: {case_id} 缺少 browser 动作且无 blockedReason"
         )
+    if not str(blocked_reason or "").strip():
+        has_browser_assertion = False
+        for action in browser:
+            if not isinstance(action, Mapping):
+                continue
+            try:
+                action_type = _canonical_action_type(
+                    action.get("type") or action.get("action")
+                )
+            except PlanValidationError:
+                continue
+            if action_type in BROWSER_ASSERTION_ACTIONS:
+                has_browser_assertion = True
+                break
+        has_effective_assertion = (
+            has_browser_assertion
+            or bool(api_assertions)
+            or bool(db_assertions)
+        )
+        if not has_effective_assertion:
+            errors.append(
+                f"PLAN_ACTION_INVALID: {case_id} 缺少有效断言且无 blockedReason"
+            )
     for fixture in fixtures:
         try:
             validate_fixture(fixture)
@@ -1109,6 +1133,29 @@ def _redact_value(
     )
 
 
+def _replace_text_values(
+    value: Any,
+    replacements: Sequence[tuple[str, str]],
+) -> Any:
+    if isinstance(value, str):
+        result = value
+        for source, target in replacements:
+            if source and source in result:
+                result = result.replace(source, target)
+        return result
+    if isinstance(value, Mapping):
+        return {
+            key: _replace_text_values(item, replacements)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _replace_text_values(item, replacements)
+            for item in value
+        ]
+    return value
+
+
 def format_duration(seconds: float) -> str:
     total = max(0.0, float(seconds))
     if total < 60:
@@ -1516,7 +1563,8 @@ try {
     const label = Array.from(document.querySelectorAll(".enterprise-name, .company-name")).find(isVisible);
     return label ? String(label.innerText || label.textContent || "").trim() : "";
   });
-  if (CONFIG.companyName && currentCompany !== CONFIG.companyName) {
+  const expectedCompany = String(CONFIG.companyName || "").trim();
+  if (expectedCompany && String(currentCompany || "").trim() !== expectedCompany) {
     const opened = await page.evaluate(() => {
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
@@ -1534,6 +1582,7 @@ try {
       throw new Error(opened && opened.error ? opened.error : "COMPANY_SWITCH_FAILED");
     }
     await page.waitForFunction((name) => {
+      const expected = String(name || "").trim();
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
         const style = window.getComputedStyle(el);
@@ -1544,9 +1593,10 @@ try {
       const options = Array.from(document.querySelectorAll(
         ".enterprise-header-popper .cascader-item .enterprise-name, div[role='tooltip'] .cascader-item .enterprise-name"
       )).filter(isVisible);
-      return options.some((option) => String(option.innerText || option.textContent || "").includes(name));
-    }, CONFIG.companyName, { timeout: CONFIG.timeoutMs });
+      return options.some((option) => String(option.innerText || option.textContent || "").trim() === expected);
+    }, expectedCompany, { timeout: CONFIG.timeoutMs });
     const switched = await page.evaluate((name) => {
+      const expected = String(name || "").trim();
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
         const style = window.getComputedStyle(el);
@@ -1557,15 +1607,16 @@ try {
       const options = Array.from(document.querySelectorAll(
         ".enterprise-header-popper .cascader-item .enterprise-name, div[role='tooltip'] .cascader-item .enterprise-name"
       )).filter(isVisible);
-      const option = options.find((entry) => String(entry.innerText || entry.textContent || "").includes(name));
+      const option = options.find((entry) => String(entry.innerText || entry.textContent || "").trim() === expected);
       if (!option) return { ok: false, error: "COMPANY_OPTION_NOT_FOUND" };
       option.click();
       return { ok: true };
-    }, CONFIG.companyName);
+    }, expectedCompany);
     if (!switched || switched.ok !== true) {
       throw new Error(switched && switched.error ? switched.error : "COMPANY_SWITCH_FAILED");
     }
     await page.waitForFunction((name) => {
+      const expected = String(name || "").trim();
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
         const style = window.getComputedStyle(el);
@@ -1575,8 +1626,8 @@ try {
       };
       return Array.from(document.querySelectorAll(".enterprise-name, .company-name"))
         .filter(isVisible)
-        .some((label) => String(label.innerText || label.textContent || "").includes(name));
-    }, CONFIG.companyName, { timeout: CONFIG.timeoutMs });
+        .some((label) => String(label.innerText || label.textContent || "").trim() === expected);
+    }, expectedCompany, { timeout: CONFIG.timeoutMs });
   }
   await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs });
   await page.waitForFunction((name) => {
@@ -1592,13 +1643,14 @@ try {
       || document.querySelector(".sk-top-menu .el-menu-item");
     if (!menu) return false;
     if (name) {
+      const expected = String(name || "").trim();
       const names = Array.from(document.querySelectorAll(".enterprise-name, .company-name"))
         .filter(isVisible)
         .map((label) => String(label.innerText || label.textContent || "").trim());
-      if (!names.some((label) => label.includes(name))) return false;
+      if (!names.some((label) => label === expected)) return false;
     }
     return !!localStorage.getItem("pro_TOKEN");
-  }, CONFIG.companyName, { timeout: CONFIG.timeoutMs });
+  }, expectedCompany, { timeout: CONFIG.timeoutMs });
   await new Promise((resolve) => setTimeout(resolve, 1000));
   const tokenInfo = await page.evaluate(() => {
     const keys = [];
@@ -1744,7 +1796,7 @@ def build_ego_login_script(
         "profileId": str(profile_id),
         "loginUrl": str(login_url),
         "homeUrl": str(home_url),
-        "companyName": str(company_name),
+        "companyName": str(company_name).strip(),
         "phone": str(phone),
         "password": str(password),
         "timeoutMs": timeout,
@@ -2432,6 +2484,7 @@ def _execute_case(
     started = time.monotonic()
     case_deadline = started + float(timeout_seconds)
     stats = CaseStats()
+    effective_assertions = 0
     logs: dict[str, list[Mapping[str, Any]]] = {"browser": [], "api": [], "db": []}
     case_dir = evidence_root / case_id
     screenshot_dir = case_dir / "screenshots"
@@ -2715,7 +2768,16 @@ def _execute_case(
                 evidence_dir=case_dir,
                 screenshot_path=screenshot_path,
             )
-            entry: dict[str, Any] = {"step": step, "action": normalized}
+            screenshot_logical_path = ""
+            log_action = normalized
+            if kind == "screenshot" and screenshot_path is not None:
+                screenshot_logical_path = (
+                    f".data/evidence/tc/{run_id}/{case_id}/screenshots/"
+                    f"{screenshot_path.name}"
+                )
+                log_action = dict(normalized)
+                log_action["path"] = screenshot_logical_path
+            entry: dict[str, Any] = {"step": step, "action": log_action}
             try:
                 response = adapter.execute(normalized, context)
             except BrowserUnavailableError:
@@ -2731,7 +2793,28 @@ def _execute_case(
             output_text = response.pop("_output", None)
             if output_text:
                 logs["browser"].append({"step": step, "output": str(output_text)})
-            logs["browser"].append({**entry, "response": response})
+            response_for_log = response
+            if kind == "screenshot" and screenshot_path is not None:
+                resolved_screenshot = screenshot_path.resolve()
+                screenshot_variants = sorted(
+                    {
+                        str(screenshot_path),
+                        screenshot_path.as_posix(),
+                        str(resolved_screenshot),
+                        resolved_screenshot.as_posix(),
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                response_for_log = _replace_text_values(
+                    response,
+                    [
+                        (variant, screenshot_logical_path)
+                        for variant in screenshot_variants
+                        if variant
+                    ],
+                )
+            logs["browser"].append({**entry, "response": response_for_log})
             if kind == "screenshot":
                 assert screenshot_path is not None
                 if response.get("ok") is False or not _screenshot_from_response(
@@ -2761,6 +2844,7 @@ def _execute_case(
                 ok, message = _verify_browser_assertion(kind, normalized, response)
                 if not ok:
                     return finish("failed", f"{kind}: {message}")
+                effective_assertions += 1
             elif response.get("ok") is False:
                 return finish(
                     "failed",
@@ -2845,6 +2929,7 @@ def _execute_case(
         )
         if not ok:
             return finish("failed", message)
+        effective_assertions += 1
 
     # 4. Read-only database assertions.
     for index, assertion in enumerate(db_assertions, 1):
@@ -2880,7 +2965,13 @@ def _execute_case(
         ok, message = evaluate_db_assertion(row_list, assertion)
         if not ok:
             return finish("failed", message)
+        effective_assertions += 1
 
+    if effective_assertions == 0:
+        return finish(
+            "blocked",
+            "NO_EFFECTIVE_ASSERTION: 用例未形成任何有效断言",
+        )
     return finish("passed")
 
 

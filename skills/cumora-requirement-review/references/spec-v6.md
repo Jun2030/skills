@@ -153,7 +153,7 @@
 文档范围从文档仓库的只读快照中获取：
 
 1. 查找 `docs/` 下阶段文档，排除 `docs/_meta/`、`docs/源需求/`、`docs/审查报告/`。
-2. 解析 Markdown 文件开头首个 YAML front-matter 的 `requirements`，与目标需求集合有交集的文件纳入阶段文档范围；`requirements` 是归属唯一依据，不凭文件名覆盖。
+2. 解析 Markdown 文件开头首个 YAML front-matter 的 `requirements`，与目标需求集合有交集的文件纳入阶段文档范围；`requirements` 是归属唯一依据，不凭文件名覆盖。命中后保留文档的完整需求号，不裁剪为本次目标需求子集。
 3. 只纳入阶段一至阶段四。阶段五至阶段七不纳入文档质量审查，也不作为本次评审范围的组成。
 4. 同一需求、同一阶段出现多份命中文件时全部保留，不擅自挑选；由文档主审角色判断是否需要作为文档问题记录。
 5. 文件名带需求号但 `requirements` 缺失、占位或与实际不符，且影响本次范围判断时，按文档问题记录并给出路径证据。
@@ -162,7 +162,7 @@
 
 ### 4.2 源需求文档
 
-- 收集所有命中阶段文档的 `source` 引用，按路径去重，形成本次源需求文档范围。一个源需求文档被多份阶段文档引用时，其 `requirements` 取引用它的阶段文档需求并集。
+- 收集所有命中阶段文档的 `source` 引用，按路径去重，形成本次源需求文档范围。一个源需求文档被多份阶段文档引用时，其 `requirements` 取引用它的阶段文档需求并集，同样保留其中的跨需求号。
 - 源需求文档必须真实读取正文、标题层级、表格和关键条款；docx、PDF 按实际内容解析，不按文件标题猜测内容。
 - 引用证据写清文件名与章节、页码或段落位置。
 - 被引用的源需求文件缺失或无法读取时中止审查，不生成无源可查的残缺报告。
@@ -486,7 +486,7 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - 用例优先级只接受 `P0`、`P1`、`P2`；`P3` 仅用于历史报告兼容，不得由新阶段四文档产生；
 - 单元格非空、换行仅使用小写 `<br>`、步骤 / 预期为有序列表；
 - 正文不混入执行结果、截图、日志或归档校正覆盖章节；
-- `所属需求` 与目标需求范围一致，至少包含文档 front-matter 中的需求。
+- 每行 `所属需求` 至少包含一个本次目标需求，并在整份文档的用例间覆盖 front-matter 中的全部需求；可保留跨需求号，不要求是目标需求子集。
 
 `P3` 仅作为已发布历史报告数据的兼容值保留；新阶段四文档出现 `P3` 时按 `DOC_SCHEMA_INVALID` 处理。
 
@@ -503,12 +503,13 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - 计划按文档顺序覆盖全部用例，不按 P0 / P1 必要性筛选。
 - Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），由 `prepare-tc-plan` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
+- 未填写 `blockedReason` 的用例必须包含至少一个有效断言，来源为浏览器 `assertText` / `assertSelector`、只读 API 断言或只读 DB 断言；缺少有效断言的计划按 `PLAN_ACTION_INVALID` 拒绝，运行期仍未形成有效断言时记 `blocked`，不得判为 `passed`。
 - 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
 - 受控执行器按计划逐条调用可见的 `ego-browser` TaskSpace 执行。未配置 `execution.tc.browserProfileId` 时，每次 run 自动创建非默认专用 profile `rv6-<run-id>-<随机后缀>`；执行结束只清理本次调用创建的 profile，不删除任何既有 profile。显式配置的 profile 只复用、不删除。
-- 登录只在专用 profile 的可见页面中执行一次；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
+- 登录只在专用 profile 的可见页面中执行一次；企业名称按 trim 后的完整名称精确匹配，不使用子串匹配，企业切换后与首页回读均须确认当前企业名称一致；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
 - 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能匹配当前页面菜单时同时发送 `X-Menu-Url` 与 `X-Menu-Token`。缺少所需菜单上下文时不猜测，相关用例记 `blocked`。
 - 每条用例至少保留：`TC-NNN`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
-- 浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案。
+- 浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案；截图等证据日志使用 `.data/evidence/tc/<run-id>/...` 相对路径，不记录本机绝对路径。
 
 ### 8.3 API 造数约束
 
@@ -605,7 +606,7 @@ TC 执行结束后写入 `<run-dir>/tc-result.json`：
 - `totalCases` 等于 `plannedCases` 且等于 `cases` 长度；
 - `passed`、`failed`、`blocked`、`notRun` 与逐项状态严格一致；
 - `directWrites=0`、`retainedObjects <= createdObjects`；
-- 用例编号唯一、需求均属于本次集合、证据与测试数据摘要非空。
+- 用例编号唯一、每条用例需求至少与本次目标集合有一个交集、证据与测试数据摘要非空。
 
 ---
 
@@ -693,7 +694,7 @@ HTML 与 Markdown 顺序固定：
 
 发布前必须由脚本校验 `report-data.json`，任一项不通过就不得渲染或发布：
 
-- 所有必填字段存在且类型正确；`requirements` 非空、去重、升序，需求集合与 `meta.requirementKey` 一致。
+- 所有必填字段存在且类型正确；`requirements` 非空、去重、升序；`meta.requirements` 与 `meta.requirementKey` 一致；阶段文档、源需求文档与 TC 用例保留完整需求号且至少与目标需求集合有交集；问题 `requirements` 属于目标需求集合。
 - 文档问题有合法 `stage`、`evidenceLevel`，没有代码视角字段冲突；代码问题有合法 `perspective`、`repo`、`relatedPerspectives`，不包含文档证据等级。
 - `dimensions` 为非空且不超过 2 个的合法词表值；`severity`、`needsDecision`、`recorder` 合法；`recommendation`、`fixPlan` 非空，`acceptance` 为非空字符串数组。
 - 每条问题至少一条证据，`ref` 与 `quote` 非空，路径、行号、SHA 与本次快照可对应；发现凭据或敏感信息则阻断。

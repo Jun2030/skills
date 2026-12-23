@@ -76,6 +76,72 @@ class EvidenceHardeningTests(unittest.TestCase):
         self.assertEqual(payload["user_phone"], "[REDACTED]")
         self.assertEqual(payload["safe"], "keep-me")
 
+    def test_redacts_camel_case_header_credentials_and_local_paths(self) -> None:
+        text = json.dumps(
+            {
+                "menuToken": "menu-token-value-123",
+                "accessToken": "access-value-123",
+                "refreshToken": "refresh-value-456",
+                "X-Menu-Token": "x-menu-value-789",
+                "Set-Cookie": "set-cookie-nhlnm-gvkx",
+                "path": r"C:\Users\zijun\AppData\Local\Temp\shot.png",
+                "posix": "/home/zijun/project/shot.png",
+                "url": "https://test.example.com/warehouse/add",
+                "api": "/api/warehouse/list",
+                "relative": "docs/web_ai/仓储管理/4187-阶段四-测试用例文档.md",
+            },
+            ensure_ascii=False,
+        )
+        redacted = evidence.redact_sensitive_text(text)
+        for secret in (
+            "menu-token-value-123",
+            "access-value-123",
+            "refresh-value-456",
+            "x-menu-value-789",
+            "set-cookie-nhlnm-gvkx",
+            "C:\\Users\\zijun",
+            "/home/zijun",
+        ):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("https://test.example.com/warehouse/add", redacted)
+        self.assertIn("/api/warehouse/list", redacted)
+        self.assertIn("docs/web_ai/仓储管理/4187-阶段四-测试用例文档.md", redacted)
+        self.assertIn("[LOCAL_PATH]", redacted)
+
+        bare = evidence.redact_sensitive_text(
+            r"open C:\Users\zijun\AppData\Local\Temp\shot.png then "
+            "GET /api/warehouse/list and /home/zijun/project/shot.png "
+            "from https://test.example.com/home/warehouse"
+        )
+        self.assertNotIn("C:\\Users\\zijun", bare)
+        self.assertNotIn("/home/zijun", bare)
+        self.assertIn("/api/warehouse/list", bare)
+        self.assertIn("https://test.example.com/home/warehouse", bare)
+
+        header = evidence.redact_sensitive_text(
+            "X-Menu-Token: header-menu-secret-xyz menuToken=bare-menu-secret-xyz"
+        )
+        self.assertNotIn("header-menu-secret-xyz", header)
+        self.assertNotIn("bare-menu-secret-xyz", header)
+
+        payload = evidence.redact_sensitive_value(
+            {
+                "menuToken": "menu-token-value-123",
+                "X-Menu-Token": "x-menu-token-value-123",
+                "accessToken": "access-token-value-123",
+                "refreshToken": "refresh-token-value-123",
+                "safe": "keep-visible",
+            }
+        )
+        for key in (
+            "menuToken",
+            "X-Menu-Token",
+            "accessToken",
+            "refreshToken",
+        ):
+            self.assertEqual(payload[key], "[REDACTED]")
+        self.assertEqual(payload["safe"], "keep-visible")
+
     def test_prepare_redacts_utf16_and_unknown_text_suffix(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

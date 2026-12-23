@@ -434,7 +434,8 @@ class PureHelperTests(unittest.TestCase):
                             "type": "fill",
                             "selector": "#pwd",
                             "value": "{{env.secret}}",
-                        }
+                        },
+                        {"type": "assertText", "text": "创建成功"},
                     ]
                 }
             }
@@ -790,6 +791,11 @@ class ExecuteTcPlanTests(unittest.TestCase):
             browser_log = (case_dir / "browser.log").read_text(encoding="utf-8")
             self.assertIn("https://test.example.com/warehouse/add", browser_log)
             self.assertIn("[REDACTED]", browser_log)
+            self.assertNotIn(str(root), browser_log)
+            self.assertIn(
+                f".data/evidence/tc/{RUN_ID}/TC-001/screenshots/TC-001-10.png",
+                browser_log,
+            )
             snapshot_log = (case_dir / "snapshots" / "TC-001-09.txt").read_text(
                 encoding="utf-8"
             )
@@ -912,6 +918,51 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertIn("缺少可用测试账号", data["cases"][0]["note"])
             self.assertEqual(data["cases"][0]["evidence"], "无执行证据")
 
+    def test_case_without_effective_assertion_is_rejected_or_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [{"id": "TC-001", "title": "仅浏览器操作没有断言"}]
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "goto", "path": "/warehouse"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            plan_errors = tc_runner.validate_compiled_plan_actions(plan)
+            self.assertTrue(
+                any("缺少有效断言" in error for error in plan_errors),
+                plan_errors,
+            )
+
+            class _OkAdapter:
+                def execute(self, action, context):
+                    return {"ok": True}
+
+            payload, stats = tc_runner._execute_case(
+                plan["cases"][0],
+                manifest=manifest,
+                environment=environment,
+                capability_set=tc_runner.normalize_capability_set(
+                    make_capabilities()
+                ),
+                adapter=_OkAdapter(),
+                ensure_auth=lambda: ("unused-token", {}),
+                api_request_fn=lambda *args, **kwargs: {},
+                db_query_runner=lambda *args, **kwargs: [],
+                evidence_root=run_dir / "evidence" / "tc" / RUN_ID,
+                run_id=RUN_ID,
+                object_prefix=f"RV6-{RUN_ID}-",
+                session=f"rv6-{RUN_ID}",
+                timeout_seconds=30,
+                secret_pool=[],
+                request_timeout_seconds=10,
+            )
+            self.assertEqual(payload["status"], "blocked")
+            self.assertIn("NO_EFFECTIVE_ASSERTION", payload["note"])
+            self.assertEqual(stats.read_only_assertions, 0)
+
     def test_fixture_capability_blocked_and_unknown_field_closed(self) -> None:
         scenarios = [
             (
@@ -985,7 +1036,14 @@ class ExecuteTcPlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             cases = [{"id": "TC-001", "title": "浏览器缺失"}]
-            actions = {"TC-001": {"browser": [{"type": "goto", "path": "/warehouse"}]}}
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ]
+                }
+            }
             _, run_dir, plan, manifest, _, environment = build_case_fixture(
                 root, cases, actions
             )
@@ -1130,7 +1188,10 @@ class PlanValidationTests(unittest.TestCase):
                     "dataSummary": "API · 1 个对象",
                 },
                 "TC-002": {
-                    "browser": [{"type": "goto", "path": "/raise-exception"}],
+                    "browser": [
+                        {"type": "goto", "path": "/raise-exception"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
                     "dataSummary": "无造数",
                 },
                 "TC-003": {
@@ -1272,7 +1333,10 @@ class PlanValidationTests(unittest.TestCase):
                     ]
                 },
                 "TC-002": {
-                    "browser": [{"type": "goto", "path": "/boom"}],
+                    "browser": [
+                        {"type": "goto", "path": "/boom"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
                 },
             }
             _, run_dir, plan, manifest, _, environment = build_case_fixture(
@@ -1481,7 +1545,10 @@ class PlanValidationTests(unittest.TestCase):
             cases = [{"id": "TC-001", "title": "外站拒绝"}]
             actions = {
                 "TC-001": {
-                    "browser": [{"type": "goto", "url": "https://evil.example.org/x"}]
+                    "browser": [
+                        {"type": "goto", "url": "https://evil.example.org/x"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ]
                 }
             }
             _, run_dir, plan, manifest, _, environment = build_case_fixture(
@@ -2771,6 +2838,44 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
                 0,
                 f"script[{index}] invalid: {completed.stderr[:400]}",
             )
+
+    def test_login_company_name_matching_is_trimmed_exact_not_substring(self) -> None:
+        login_script = tc_runner.build_ego_login_script(
+            session="rv6-session",
+            profile_id="profile-1",
+            login_url="https://test.example.com/login",
+            home_url="https://test.example.com/dashboard",
+            company_name="  测试公司  ",
+            phone="fake-phone",
+            password="fake-secret",
+            timeout_ms=5000,
+        )
+        self.assertIn('"companyName": "测试公司"', login_script)
+        self.assertNotIn(".includes(name)", login_script)
+        self.assertIn(
+            'const expectedCompany = String(CONFIG.companyName || "").trim();',
+            login_script,
+        )
+        self.assertIn(
+            'const expected = String(name || "").trim();',
+            login_script,
+        )
+        self.assertIn(
+            'String(option.innerText || option.textContent || "").trim() === expected',
+            login_script,
+        )
+        self.assertIn(
+            'String(entry.innerText || entry.textContent || "").trim() === expected',
+            login_script,
+        )
+        self.assertIn(
+            'String(label.innerText || label.textContent || "").trim() === expected',
+            login_script,
+        )
+        self.assertIn(
+            "if (!names.some((label) => label === expected)) return false;",
+            login_script,
+        )
 
     @unittest.skipUnless(os.name == "nt", "Windows command invocation only")
     def test_browser_command_supports_batch_and_powershell_paths_with_spaces(

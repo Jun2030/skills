@@ -341,7 +341,11 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                             "id": "TC-001",
                             "fixtures": [],
                             "browser": [
-                                {"action": "goto", "path": "/warehouse/list"}
+                                {"action": "goto", "path": "/warehouse/list"},
+                                {
+                                    "action": "assertText",
+                                    "text": "仓库列表",
+                                },
                             ],
                             "apiAssertions": [],
                             "dbAssertions": [],

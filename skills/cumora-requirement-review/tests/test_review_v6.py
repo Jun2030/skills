@@ -297,11 +297,17 @@ def build_valid_tc_plan(
         actions_payload={
             "cases": {
                 "TC-001": {
-                    "browser": [{"type": "goto", "path": "/warehouse/list"}],
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse/list"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
                     "dataSummary": "API · 1 个对象",
                 },
                 "TC-002": {
-                    "browser": [{"type": "goto", "path": "/warehouse/list"}],
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse/list"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
                     "dataSummary": "API · 1 个对象",
                 },
             }
@@ -859,7 +865,7 @@ class TcAndStateValidationTests(unittest.TestCase):
                 lambda item: item["tcData"]["cases"][0].update(
                     requirements=["9999"]
                 ),
-                "contains unknown requirement",
+                "must intersect target requirements",
             ),
             (
                 lambda item: item["tcData"].update(
@@ -882,6 +888,112 @@ class TcAndStateValidationTests(unittest.TestCase):
                     any(expected in error for error in errors),
                     errors,
                 )
+
+    def test_shared_documents_may_carry_cross_requirement_ids(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        shared_reqs = ["4187", "4201"]
+        base["documents"][0]["requirements"] = list(shared_reqs)
+        docs_index["documents"][0]["requirements"] = list(shared_reqs)
+        shared_source = {
+            "name": "共享需求.md",
+            "path": "docs/源需求/共享需求.md",
+            "requirements": list(shared_reqs),
+        }
+        base["sourceDocuments"] = [dict(shared_source)]
+        docs_index["source_documents"] = [dict(shared_source)]
+        base["meta"]["sourceDocs"] = [shared_source["name"]]
+        errors = report.validate_report_data(
+            base,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+        )
+        self.assertEqual(errors, [])
+
+        no_doc_intersection = copy.deepcopy(base)
+        no_doc_index = copy.deepcopy(docs_index)
+        no_doc_intersection["documents"][0]["requirements"] = ["4201"]
+        no_doc_index["documents"][0]["requirements"] = ["4201"]
+        errors = report.validate_report_data(
+            no_doc_intersection,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=no_doc_index,
+        )
+        self.assertTrue(
+            any(
+                "documents[0].requirements: must intersect target requirements"
+                in error
+                for error in errors
+            ),
+            errors,
+        )
+
+        no_source_intersection = copy.deepcopy(base)
+        no_source_index = copy.deepcopy(docs_index)
+        no_source_intersection["sourceDocuments"][0]["requirements"] = ["4201"]
+        no_source_index["source_documents"][0]["requirements"] = ["4201"]
+        errors = report.validate_report_data(
+            no_source_intersection,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=no_source_index,
+        )
+        self.assertTrue(
+            any(
+                "sourceDocuments[0].requirements: must intersect target requirements"
+                in error
+                for error in errors
+            ),
+            errors,
+        )
+
+        unsorted = copy.deepcopy(base)
+        unsorted_index = copy.deepcopy(docs_index)
+        unsorted["documents"][0]["requirements"] = ["4201", "4187"]
+        unsorted_index["documents"][0]["requirements"] = ["4201", "4187"]
+        errors = report.validate_report_data(
+            unsorted,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=unsorted_index,
+        )
+        self.assertTrue(
+            any(
+                "documents[0].requirements: must be deduplicated ascending strings"
+                in error
+                for error in errors
+            ),
+            errors,
+        )
+
+        cross_case = copy.deepcopy(base)
+        cross_case["tcData"]["cases"][0]["requirements"] = ["4187", "4201"]
+        errors = report.validate_report_data(
+            cross_case,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+        )
+        self.assertEqual(errors, [])
+
+        case_outside_scope = copy.deepcopy(base)
+        case_outside_scope["tcData"]["cases"][0]["requirements"] = ["4201"]
+        errors = report.validate_report_data(
+            case_outside_scope,
+            manifest=manifest,
+            change_set=change_set,
+            docs_index=docs_index,
+        )
+        self.assertTrue(
+            any(
+                "tcData.cases[0].requirements: must intersect target requirements"
+                in error
+                for error in errors
+            ),
+            errors,
+        )
 
     def test_skip_state_requires_null_data(self) -> None:
         base, inputs = make_completed_report()

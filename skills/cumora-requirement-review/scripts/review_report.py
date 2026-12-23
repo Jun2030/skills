@@ -1367,8 +1367,10 @@ def _validate_tc_data(
             normalized = _sort_requirements(requirements)
             if list(requirements) != normalized:
                 errors.append(f"{prefix}.requirements: must be deduplicated ascending strings")
-            if not set(normalized).issubset(req_set):
-                errors.append(f"{prefix}.requirements: contains unknown requirement")
+            if not set(normalized).intersection(req_set):
+                errors.append(
+                    f"{prefix}.requirements: must intersect target requirements"
+                )
         status = case.get("status")
         if status not in V6_TC_STATUSES:
             errors.append(f"{prefix}.status: must be one of {sorted(V6_TC_STATUSES)}")
@@ -1813,8 +1815,10 @@ def validate_report_data(
                     errors.append(
                         f"documents[{index}].requirements: must be deduplicated ascending strings"
                     )
-                if not set(normalized).issubset(req_set):
-                    errors.append(f"documents[{index}].requirements: contains unknown requirement")
+                if not set(normalized).intersection(req_set):
+                    errors.append(
+                        f"documents[{index}].requirements: must intersect target requirements"
+                    )
             if stage in STAGE_ORDER and _is_nonempty_str(path):
                 sort_key = (STAGE_ORDER[stage], str(path))
                 if last_sort_key is not None and sort_key < last_sort_key:
@@ -1850,9 +1854,9 @@ def validate_report_data(
                     errors.append(
                         f"sourceDocuments[{index}].requirements: must be deduplicated ascending strings"
                     )
-                if not set(normalized).issubset(req_set):
+                if not set(normalized).intersection(req_set):
                     errors.append(
-                        f"sourceDocuments[{index}].requirements: contains unknown requirement"
+                        f"sourceDocuments[{index}].requirements: must intersect target requirements"
                     )
 
     source_docs = meta.get("sourceDocs")

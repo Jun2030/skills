@@ -63,12 +63,11 @@ BINARY_SUFFIXES = frozenset(
     }
 )
 ASSIGNMENT_KEY_TOKEN = (
-    r"(?:password|passwd|pwd|secret|token|api[_-]?key|"
-    r"access[_-]?token|refresh[_-]?token)"
+    r"(?:[A-Za-z0-9_.-]*?(?:"
+    r"password|passwd|pwd|secret|token|cookie|authorization|"
+    r"api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key))"
 )
-QUOTED_KEY_TOKEN = (
-    rf"(?:{ASSIGNMENT_KEY_TOKEN}|cookie|authorization)"
-)
+QUOTED_KEY_TOKEN = ASSIGNMENT_KEY_TOKEN
 SECRET_KEY_RE = re.compile(QUOTED_KEY_TOKEN, re.IGNORECASE)
 QUOTED_ASSIGN_PATTERNS = (
     re.compile(
@@ -105,6 +104,28 @@ BARE_ASSIGN_RE = re.compile(
     (?P=q)
     """
 )
+WINDOWS_QUOTED_PATH_PATTERNS = (
+    re.compile(
+        r"""(?i)(?P<q>")(?P<path>[A-Z]:[\\/][^"\r\n]*)(?P=q)"""
+    ),
+    re.compile(
+        r"""(?i)(?P<q>')(?P<path>[A-Z]:[\\/][^'\r\n]*)(?P=q)"""
+    ),
+)
+WINDOWS_ABSOLUTE_PATH_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])[A-Z]:[\\/]+(?:[^\\/\s"'<>|?*\r\n]+[\\/]+)*[^\\/\s"'<>|?*\r\n]*"""
+)
+POSIX_QUOTED_PATH_PATTERNS = (
+    re.compile(
+        r"""(?P<q>")(?P<path>/(?:Users|home|tmp|var|private|mnt|Volumes|opt|root|etc|usr|srv|workspace|workspaces)(?:/[^"\r\n]+)+)(?P=q)"""
+    ),
+    re.compile(
+        r"""(?P<q>')(?P<path>/(?:Users|home|tmp|var|private|mnt|Volumes|opt|root|etc|usr|srv|workspace|workspaces)(?:/[^'\r\n]+)+)(?P=q)"""
+    ),
+)
+POSIX_ABSOLUTE_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./\\~-])/(?:Users|home|tmp|var|private|mnt|Volumes|opt|root|etc|usr|srv|workspace|workspaces)(?:/[^\s"'<>|?*\r\n]+)+"""
+)
 REMAINING_SECRET_TEXT_PATTERNS = (
     (
         re.compile(
@@ -132,6 +153,20 @@ REMAINING_SECRET_TEXT_PATTERNS = (
         re.compile(r"(?i)\b(jdbc:[a-z0-9+.-]+://)[^\s\"']+"),
         r"\1[REDACTED]",
     ),
+    (
+        re.compile(r"(?i)\bfile:///[^\s\"'<>]+"),
+        "file:///[LOCAL_PATH]",
+    ),
+    *(
+        (pattern, r"\g<q>[LOCAL_PATH]\g<q>")
+        for pattern in WINDOWS_QUOTED_PATH_PATTERNS
+    ),
+    (WINDOWS_ABSOLUTE_PATH_RE, "[LOCAL_PATH]"),
+    *(
+        (pattern, r"\g<q>[LOCAL_PATH]\g<q>")
+        for pattern in POSIX_QUOTED_PATH_PATTERNS
+    ),
+    (POSIX_ABSOLUTE_PATH_RE, "[LOCAL_PATH]"),
     (
         re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
         "[REDACTED_PHONE]",
