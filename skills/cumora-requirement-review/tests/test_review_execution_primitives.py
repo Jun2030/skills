@@ -222,7 +222,6 @@ class JacocoCoverageTests(unittest.TestCase):
                 contract=contract,
                 changed_lines={
                     "src/main/java/com/acme/App.java": [10, 11, 12, 13],
-                    "src/main/java/com/acme/Other.java": [1],
                 },
             )
             changed, actual, reports = ut._parse_jacoco(
@@ -253,6 +252,42 @@ class JacocoCoverageTests(unittest.TestCase):
             actual_payload = ut._coverage_payload(actual)
             self.assertEqual(actual_payload["lineRate"], 75.0)
             self.assertEqual(actual_payload["branchRate"], 50.0)
+
+    def test_jacoco_rejects_report_missing_changed_production_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "repo"
+            (snapshot / "src/main/java/com/acme").mkdir(parents=True, exist_ok=True)
+            _write_text(
+                snapshot / "target/site/jacoco/jacoco.xml",
+                (
+                    '<report name="app">\n'
+                    '  <counter type="LINE" missed="0" covered="1"/>\n'
+                    '  <package name="com/acme">\n'
+                    '    <sourcefile name="App.java">\n'
+                    '      <line nr="10" mi="0" ci="1"/>\n'
+                    "    </sourcefile>\n"
+                    "  </package>\n"
+                    "</report>\n"
+                ),
+            )
+            contract = _java_contract([sys.executable, "-c", "pass"])
+            target = ut.UtTarget(
+                name="svc",
+                repo_name="svc",
+                snapshot=snapshot.resolve(),
+                kind="java",
+                module=".",
+                contract=contract,
+                changed_lines={
+                    "src/main/java/com/acme/App.java": [10],
+                    "src/main/java/com/acme/Missing.java": [5],
+                },
+            )
+            with self.assertRaises(ut.UtExecutionError) as ctx:
+                ut._parse_jacoco(target, ["target/site/jacoco/jacoco.xml"])
+            message = str(ctx.exception)
+            self.assertIn("遗漏含需求变更的生产文件", message)
+            self.assertIn("src/main/java/com/acme/Missing.java", message)
 
     def test_module_prefix_and_missing_branch_data_yield_null_branch_rate(
         self,

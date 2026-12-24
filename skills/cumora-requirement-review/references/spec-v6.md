@@ -382,6 +382,7 @@
 - 没有可统计行或分支时，覆盖率为 `null`，显示“无可统计代码”，不得显示 `0%`。
 - 单测断言失败但测试命令完整结束时，模块执行状态仍可为 `COMPLETED`；失败数量与失败模块保留在结果中，不形成需求级“通过 / 不通过”结论。
 - 测试命令未完整结束、报告缺失或解析失败时，UT 扩展状态为 `PARTIAL`、`FAILED` 或 `BLOCKED`，不生成主口径指标。
+- 覆盖率报告遗漏任一含需求变更的生产文件（JaCoCo 与 Istanbul 同口径）视为覆盖率报告不完整，按 `PARTIAL` / `FAILED` 处理，不得静默剔除该文件的变更行。
 
 ### 7.2 主口径与参考口径
 
@@ -704,6 +705,7 @@ HTML 与 Markdown 顺序固定：
 - `meta.scopeGroups` 与阶段文档实际路径一致；目录分桶符合 §2.4；统计数字与问题、文档、提交明细一致。
 - `execution` 中 `requested`、`requestSource`、`status`、`progress`、`evidence` 满足状态组合约束；未请求时对应结果为 `null`，已请求但非 `COMPLETED` 时不得伪造主指标。
 - UT 结果满足 §7 的归一化、模块、覆盖率与对比规则；TC 结果满足 §8 的全量计划、状态计数、API 造数与证据规则。
+- 在 run 上下文下（`build-report`、`validate --run`、`render`、`publish`），必须回读 `<run-dir>/ut-result.json`、`<run-dir>/tc-result.json` 与 `run_dir/evidence/`：结果数据须与 `utData` / `tcData` 一致；UT 模块证据目录须包含 `summary.json`、`command.json`、`run.log` 且 `summary.json` 的 `actual` 与单测计数一致；TC 证据目录须存在，`screenshots`、`browserLogs`、`createdObjects`、`readOnlyAssertions` 须与证据文件及日志条目一致；非完成态引用的 `evidence.evidencePath` 也须真实存在。仅 `validate --data` 的独立结构校验不具备该能力，不得用于替代发布前校验。
 - 问题数据中不存在结论、放行、状态、复核、负责人字段，也不存在旧模型遗留的决定字段；负责人只由 `meta.requirementOwners` 派生，`execution` 中的状态仅表示 UT / TC 扩展执行状态；`report-data.json` 是渲染唯一数据源。
 
 ### 9.8 输出路径与命名

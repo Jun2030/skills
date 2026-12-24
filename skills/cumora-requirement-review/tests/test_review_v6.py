@@ -121,7 +121,7 @@ def make_ut_data(
                 "sublabel": "业务模块 A",
                 "status": "COMPLETED",
                 "record": "ut-repo-a-01",
-                "evidencePath": ".data/evidence/ut/repo-a/",
+                "evidencePath": f".data/evidence/ut/{RUN_ID}/repo-a/",
                 "actual": {
                     "lineCovered": 800,
                     "lineTotal": 1000,
@@ -194,6 +194,126 @@ def make_tc_data() -> dict:
             },
         ],
     }
+
+
+def write_completed_evidence(
+    run_dir: Path,
+    *,
+    ut_data: dict,
+    tc_data: dict,
+) -> None:
+    run_id = RUN_ID
+    ut_root = run_dir / "evidence" / "ut" / run_id
+    for module in ut_data.get("modules") or []:
+        if not isinstance(module, dict):
+            continue
+        raw = str(module.get("evidencePath") or "")
+        prefix = f".data/evidence/ut/{run_id}/"
+        relative = (
+            raw[len(prefix):].strip("/")
+            if raw.startswith(prefix)
+            else str(module.get("name") or "module")
+        )
+        module_dir = ut_root / relative
+        module_dir.mkdir(parents=True, exist_ok=True)
+        tests = dict(module.get("tests") or {})
+        tests.setdefault("skipped", 0)
+        write_json(
+            module_dir / "summary.json",
+            {
+                "target": module.get("name"),
+                "actual": module.get("actual"),
+                "tests": tests,
+            },
+        )
+        write_json(module_dir / "command.json", {"command": ["pytest"]})
+        (module_dir / "run.log").write_text("$ pytest\n", encoding="utf-8")
+
+    tc_root = run_dir / "evidence" / "tc" / run_id
+    tc_root.mkdir(parents=True, exist_ok=True)
+    cases = [case for case in tc_data.get("cases") or [] if isinstance(case, dict)]
+    if not cases:
+        return
+    doc_ids = {
+        str(doc.get("path")): f"d{index:02d}"
+        for index, doc in enumerate(tc_data.get("stage4Documents") or [], 1)
+        if isinstance(doc, dict)
+    }
+    case_dirs = [
+        tc_root
+        / doc_ids.get(str(case.get("documentPath")), "d01")
+        / str(case.get("id") or f"TC-{index + 1:03d}")
+        for index, case in enumerate(cases)
+    ]
+    for case, case_dir in zip(cases, case_dirs):
+        if str(case.get("evidence") or "") not in {"", "无执行证据"}:
+            case_dir.mkdir(parents=True, exist_ok=True)
+
+    for index in range(int(tc_data.get("screenshots") or 0)):
+        case_dir = case_dirs[index % len(case_dirs)]
+        shot_dir = case_dir / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        (shot_dir / f"shot-{index + 1:02d}.png").write_bytes(
+            b"\x89PNG\r\n\x1a\nfake"
+        )
+
+    browser_entries: dict[Path, list[dict]] = {}
+    browser_logs = int(tc_data.get("browserLogs") or 0)
+    for index in range(browser_logs):
+        case_dir = case_dirs[index % len(case_dirs)]
+        browser_entries.setdefault(case_dir, []).append(
+            {"step": index + 1, "action": {"type": "assertText"}}
+        )
+    assertions_left = max(
+        0,
+        int(tc_data.get("readOnlyAssertions") or 0)
+        - sum(len(entries) for entries in browser_entries.values()),
+    )
+    db_entries: dict[Path, list[dict]] = {}
+    index = 0
+    while assertions_left > 0:
+        case_dir = case_dirs[index % len(case_dirs)]
+        db_entries.setdefault(case_dir, []).append(
+            {"index": index + 1, "sql": "SELECT 1"}
+        )
+        assertions_left -= 1
+        index += 1
+    for case_dir, entries in browser_entries.items():
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "browser.log").write_text(
+            "\n".join(json.dumps(entry, ensure_ascii=False) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+    for case_dir, entries in db_entries.items():
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "db.log").write_text(
+            "\n".join(json.dumps(entry, ensure_ascii=False) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+
+    api_entries: dict[Path, list[dict]] = {}
+    for index in range(int(tc_data.get("createdObjects") or 0)):
+        case_dir = case_dirs[index % len(case_dirs)]
+        api_entries.setdefault(case_dir, []).append(
+            {
+                "stage": "fixture",
+                "index": index + 1,
+                "capability": "POST /api/x",
+                "objectKey": f"RV6-{run_id}-d01-TC-{index + 1:03d}-1",
+                "method": "POST",
+                "path": "/api/x",
+                "body": {"name": "x"},
+                "query": None,
+                "status": 200,
+                "response": {"success": True, "data": {"id": index + 1}},
+            }
+        )
+    for case_dir, entries in api_entries.items():
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "api.log").write_text(
+            "\n".join(json.dumps(entry, ensure_ascii=False) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
 
 
 def make_completed_report(
@@ -1639,6 +1759,11 @@ class RenderingAndRunnerTests(unittest.TestCase):
                 "tc",
                 {"status": "COMPLETED", "data": make_tc_data()},
             )
+            write_completed_evidence(
+                run_dir,
+                ut_data=ut_raw,
+                tc_data=make_tc_data(),
+            )
             missing_plan = runner.cmd_build_report(args)
             self.assertFalse(missing_plan["ok"], missing_plan)
             self.assertEqual(missing_plan["status"], "invalid")
@@ -1769,6 +1894,27 @@ class ReportAuthenticityTests(unittest.TestCase):
             plan = build_valid_tc_plan(snapshot, run_dir, manifest)
             data, inputs = make_completed_report(sekeuitest_snapshot=snapshot)
             validation_manifest, validation_change_set, validation_docs = inputs
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": data["utData"]["finishedAt"],
+                    "data": {
+                        "finishedAt": data["utData"]["finishedAt"],
+                        "aggregate": data["utData"]["aggregate"],
+                        "modules": data["utData"]["modules"],
+                    },
+                },
+            )
+            write_json(
+                run_dir / "tc-result.json",
+                {"status": "COMPLETED", "data": data["tcData"]},
+            )
+            write_completed_evidence(
+                run_dir,
+                ut_data=data["utData"],
+                tc_data=data["tcData"],
+            )
 
             self.assertEqual(
                 report.validate_report_data(
@@ -2243,6 +2389,146 @@ class ReportAuthenticityTests(unittest.TestCase):
                 r"rendered Markdown is stale",
             ):
                 runner.cmd_publish(publish_args())
+
+
+    def test_validate_requires_result_files_and_evidence_consistency(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            write_stage4_document(snapshot)
+            data, inputs = make_completed_report(sekeuitest_snapshot=snapshot)
+            manifest, change_set, docs_index = inputs
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True)
+            manifest["paths"]["run_dir"] = str(run_dir)
+            build_valid_tc_plan(snapshot, run_dir, manifest)
+            write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "finishedAt": data["utData"]["finishedAt"],
+                    "data": {
+                        "finishedAt": data["utData"]["finishedAt"],
+                        "aggregate": data["utData"]["aggregate"],
+                        "modules": data["utData"]["modules"],
+                    },
+                },
+            )
+            write_json(
+                run_dir / "tc-result.json",
+                {"status": "COMPLETED", "data": data["tcData"]},
+            )
+            write_completed_evidence(
+                run_dir,
+                ut_data=data["utData"],
+                tc_data=data["tcData"],
+            )
+            write_json(run_dir / "run-manifest.json", manifest)
+            write_json(run_dir / "change-set.json", change_set)
+            write_json(run_dir / "docs-index.json", docs_index)
+            write_json(run_dir / "report-data.json", data)
+
+            def validate(candidate: dict | None = None) -> list[str]:
+                return runner._validate_report_with_run_context(
+                    run_dir,
+                    manifest,
+                    change_set,
+                    docs_index,
+                    candidate if candidate is not None else data,
+                )
+
+            self.assertEqual(validate(), [])
+
+            ut_result_path = run_dir / "ut-result.json"
+            ut_result_text = ut_result_path.read_text(encoding="utf-8")
+            ut_result_path.unlink()
+            errors = validate()
+            self.assertTrue(
+                any("ut-result.json" in error for error in errors), errors
+            )
+            ut_result_path.write_text(ut_result_text, encoding="utf-8")
+
+            tampered = copy.deepcopy(data)
+            tampered["utData"]["aggregate"]["lineCovered"] = 70
+            tampered["utData"]["aggregate"]["lineRate"] = 70.0
+            errors = validate(tampered)
+            self.assertTrue(
+                any(
+                    "utData.aggregate" in error and "ut-result.json" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["utData"]["modules"][0]["evidencePath"] = (
+                f".data/evidence/ut/{RUN_ID}/missing-module/"
+            )
+            errors = validate(tampered)
+            self.assertTrue(
+                any("evidence directory not found" in error for error in errors),
+                errors,
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["utData"]["modules"][0]["evidencePath"] = (
+                ".data/evidence/ut/other-run/repo-a/"
+            )
+            errors = validate(tampered)
+            self.assertTrue(
+                any("evidencePath" in error for error in errors), errors
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["tcData"]["screenshots"] = 9999
+            errors = validate(tampered)
+            self.assertTrue(
+                any("screenshot files in evidence" in error for error in errors),
+                errors,
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["tcData"]["browserLogs"] = 0
+            errors = validate(tampered)
+            self.assertTrue(
+                any("browser.log files in evidence" in error for error in errors),
+                errors,
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["tcData"]["createdObjects"] = 9999
+            tampered["tcData"]["retainedObjects"] = 9999
+            errors = validate(tampered)
+            self.assertTrue(
+                any(
+                    "successful fixture entries in evidence logs" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["tcData"]["readOnlyAssertions"] = 9999
+            errors = validate(tampered)
+            self.assertTrue(
+                any(
+                    "assertion entries in evidence logs" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
+            shot = next((run_dir / "evidence" / "tc" / RUN_ID).rglob("*.png"))
+            shot.unlink()
+            result = runner.cmd_validate(Namespace(run=str(run_dir), data=None))
+            self.assertFalse(result["ok"], result)
+            self.assertTrue(
+                any(
+                    "screenshot files in evidence" in error
+                    for error in result["errors"]
+                ),
+                result["errors"],
+            )
 
 
 class SchemaFileTests(unittest.TestCase):

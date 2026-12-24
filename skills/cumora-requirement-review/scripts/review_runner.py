@@ -2933,6 +2933,372 @@ def _load_tc_plan_for_report_validation(
     return plan, errors
 
 
+def _provenance_evidence_dir(run_dir: Path, kind: str, evidence_path: Any) -> Path | None:
+    raw = str(evidence_path or "").replace("\\", "/")
+    prefix = f".data/evidence/{kind}/"
+    if not raw.startswith(prefix):
+        return None
+    relative = raw[len(prefix):].strip("/")
+    parts = [part for part in relative.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    root = (run_dir / "evidence" / kind).resolve()
+    target = (root.joinpath(*parts)).resolve()
+    if target != root and root not in target.parents:
+        return None
+    return target
+
+
+def _load_completed_result_for_provenance(
+    run_dir: Path,
+    kind: str,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    path = run_dir / f"{kind}-result.json"
+    if not path.is_file():
+        errors.append(
+            f"{kind}-result.json: missing; cannot verify {kind} data provenance"
+        )
+        return None
+    try:
+        raw = read_json(path)
+    except ReviewError as exc:
+        errors.append(f"{kind}-result.json: {exc}")
+        return None
+    if (
+        not isinstance(raw, dict)
+        or str(raw.get("status") or "").upper() != "COMPLETED"
+        or not isinstance(raw.get("data"), dict)
+    ):
+        errors.append(
+            f"{kind}-result.json: must be a COMPLETED wrapper with object data"
+        )
+        return None
+    return raw
+
+
+def _validate_ut_provenance(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    ut_data: dict[str, Any],
+    errors: list[str],
+) -> None:
+    raw = _load_completed_result_for_provenance(run_dir, "ut", errors)
+    if raw is None:
+        return
+    run_id = str(manifest.get("run_id") or run_dir.name)
+    result_data = raw["data"]
+    result_run_id = result_data.get("runId")
+    if result_run_id not in (None, "") and result_run_id != run_id:
+        errors.append("ut-result.json: runId does not match manifest run_id")
+    expected_finished = result_data.get("finishedAt") or raw.get("finishedAt")
+    if ut_data.get("finishedAt") != expected_finished:
+        errors.append("utData.finishedAt: does not match ut-result.json")
+    for field in ("aggregate", "modules"):
+        if ut_data.get(field) != result_data.get(field):
+            errors.append(f"utData.{field}: does not match ut-result.json")
+    modules = ut_data.get("modules") if isinstance(ut_data.get("modules"), list) else []
+    for index, module in enumerate(modules):
+        if not isinstance(module, dict):
+            continue
+        evidence_path = module.get("evidencePath")
+        module_dir = _provenance_evidence_dir(run_dir, "ut", evidence_path)
+        if module_dir is None:
+            errors.append(
+                f"utData.modules[{index}].evidencePath: invalid evidence path"
+            )
+            continue
+        raw_path = str(evidence_path or "").replace("\\", "/")
+        parts = [
+            part
+            for part in raw_path[len(".data/evidence/ut/"):].strip("/").split("/")
+            if part
+        ]
+        if len(parts) < 2 or parts[0] != run_id:
+            errors.append(
+                f"utData.modules[{index}].evidencePath: must be under "
+                f".data/evidence/ut/{run_id}/"
+            )
+            continue
+        if not module_dir.is_dir():
+            errors.append(
+                f"utData.modules[{index}].evidencePath: evidence directory not found: "
+                f"{evidence_path}"
+            )
+            continue
+        missing_files = [
+            name
+            for name in ("summary.json", "command.json", "run.log")
+            if not (module_dir / name).is_file()
+        ]
+        if missing_files:
+            errors.append(
+                f"utData.modules[{index}].evidencePath: missing evidence files: "
+                + ", ".join(missing_files)
+            )
+        summary_path = module_dir / "summary.json"
+        if not summary_path.is_file():
+            continue
+        try:
+            summary = read_json(summary_path)
+        except ReviewError as exc:
+            errors.append(f"utData.modules[{index}].summary.json: {exc}")
+            continue
+        if not isinstance(summary, dict):
+            errors.append(f"utData.modules[{index}].summary.json: must be an object")
+            continue
+        if summary.get("actual") != module.get("actual"):
+            errors.append(
+                f"utData.modules[{index}].actual: does not match evidence summary.json"
+            )
+        summary_tests = (
+            summary.get("tests") if isinstance(summary.get("tests"), dict) else {}
+        )
+        module_tests = (
+            module.get("tests") if isinstance(module.get("tests"), dict) else {}
+        )
+        for key in ("total", "passed", "failed", "duration"):
+            if summary_tests.get(key) != module_tests.get(key):
+                errors.append(
+                    f"utData.modules[{index}].tests.{key}: "
+                    "does not match evidence summary.json"
+                )
+
+
+def _read_evidence_log_lines(
+    path: Path,
+    label: str,
+    errors: list[str],
+) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"{label}: cannot read log: {exc}")
+        return []
+    entries: list[dict[str, Any]] = []
+    for line_number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{label}: invalid JSON at line {line_number}: {exc}")
+            return []
+        if isinstance(value, dict):
+            entries.append(value)
+    return entries
+
+
+def _validate_tc_provenance(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    tc_data: dict[str, Any],
+    errors: list[str],
+) -> None:
+    raw = _load_completed_result_for_provenance(run_dir, "tc", errors)
+    if raw is None:
+        return
+    run_id = str(manifest.get("run_id") or run_dir.name)
+    expected = dict(raw["data"])
+    expected.setdefault("objectPrefix", f"RV6-{run_id}-")
+    if not expected.get("evidencePath"):
+        expected["evidencePath"] = f".data/evidence/tc/{run_id}/"
+    for key in sorted(set(tc_data) | set(expected)):
+        if tc_data.get(key) != expected.get(key):
+            errors.append(f"tcData.{key}: does not match tc-result.json")
+    evidence_path = tc_data.get("evidencePath")
+    evidence_root = _provenance_evidence_dir(run_dir, "tc", evidence_path)
+    if evidence_root is None:
+        errors.append("tcData.evidencePath: invalid evidence path")
+        return
+    raw_path = str(evidence_path or "").replace("\\", "/")
+    parts = [
+        part
+        for part in raw_path[len(".data/evidence/tc/"):].strip("/").split("/")
+        if part
+    ]
+    if not parts or parts[0] != run_id:
+        errors.append(
+            f"tcData.evidencePath: must be under .data/evidence/tc/{run_id}/"
+        )
+        return
+    if not evidence_root.is_dir():
+        errors.append(
+            f"tcData.evidencePath: evidence directory not found: {evidence_path}"
+        )
+        return
+    doc_ids: dict[str, str] = {}
+    for index, doc in enumerate(tc_data.get("stage4Documents") or [], 1):
+        if isinstance(doc, dict):
+            doc_path = str(doc.get("path") or "").replace("\\", "/")
+            if doc_path:
+                doc_ids[doc_path] = f"d{index:02d}"
+    cases = tc_data.get("cases") if isinstance(tc_data.get("cases"), list) else []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            continue
+        evidence_text = str(case.get("evidence") or "")
+        if not evidence_text or evidence_text == "无执行证据":
+            continue
+        doc_path = str(case.get("documentPath") or "").replace("\\", "/")
+        doc_id = doc_ids.get(doc_path)
+        case_id = str(case.get("id") or "")
+        if not doc_id or not case_id or not (evidence_root / doc_id / case_id).is_dir():
+            errors.append(
+                f"tcData.cases[{index}].evidence: evidence directory not found "
+                f"for {case_id}"
+            )
+    screenshot_files = [
+        path
+        for path in evidence_root.rglob("*")
+        if path.is_file()
+        and path.parent.name == "screenshots"
+        and path.stat().st_size > 0
+    ]
+    expected_screenshots = (
+        tc_data.get("screenshots")
+        if isinstance(tc_data.get("screenshots"), int)
+        and not isinstance(tc_data.get("screenshots"), bool)
+        else 0
+    )
+    if expected_screenshots != len(screenshot_files):
+        errors.append(
+            f"tcData.screenshots: {expected_screenshots} does not match "
+            f"{len(screenshot_files)} screenshot files in evidence"
+        )
+    browser_log_files = sorted(evidence_root.rglob("browser.log"))
+    expected_browser_logs = (
+        tc_data.get("browserLogs")
+        if isinstance(tc_data.get("browserLogs"), int)
+        and not isinstance(tc_data.get("browserLogs"), bool)
+        else 0
+    )
+    if expected_browser_logs != len(browser_log_files):
+        errors.append(
+            f"tcData.browserLogs: {expected_browser_logs} does not match "
+            f"{len(browser_log_files)} browser.log files in evidence"
+        )
+    created_objects = 0
+    assertion_entries = 0
+    for log_path in sorted(evidence_root.rglob("api.log")):
+        label = log_path.relative_to(run_dir).as_posix()
+        for entry in _read_evidence_log_lines(log_path, label, errors):
+            stage = entry.get("stage")
+            if stage == "fixture":
+                status = entry.get("status")
+                payload = entry.get("response")
+                failed_flag = isinstance(payload, dict) and (
+                    payload.get("success") is False or payload.get("ok") is False
+                )
+                if isinstance(status, int) and 200 <= status < 300 and not failed_flag:
+                    created_objects += 1
+            elif stage == "assertion":
+                assertion_entries += 1
+    for log_path in sorted(evidence_root.rglob("browser.log")):
+        label = log_path.relative_to(run_dir).as_posix()
+        for entry in _read_evidence_log_lines(log_path, label, errors):
+            action = entry.get("action")
+            if isinstance(action, dict) and action.get("type") in {
+                "assertText",
+                "assertSelector",
+            }:
+                assertion_entries += 1
+    for log_path in sorted(evidence_root.rglob("db.log")):
+        label = log_path.relative_to(run_dir).as_posix()
+        assertion_entries += len(_read_evidence_log_lines(log_path, label, errors))
+    expected_created = (
+        tc_data.get("createdObjects")
+        if isinstance(tc_data.get("createdObjects"), int)
+        and not isinstance(tc_data.get("createdObjects"), bool)
+        else 0
+    )
+    if expected_created != created_objects:
+        errors.append(
+            f"tcData.createdObjects: {expected_created} does not match "
+            f"{created_objects} successful fixture entries in evidence logs"
+        )
+    expected_assertions = (
+        tc_data.get("readOnlyAssertions")
+        if isinstance(tc_data.get("readOnlyAssertions"), int)
+        and not isinstance(tc_data.get("readOnlyAssertions"), bool)
+        else 0
+    )
+    if expected_assertions != assertion_entries:
+        errors.append(
+            f"tcData.readOnlyAssertions: {expected_assertions} does not match "
+            f"{assertion_entries} assertion entries in evidence logs"
+        )
+
+
+def _validate_partial_evidence_paths(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    execution: dict[str, Any],
+    errors: list[str],
+) -> None:
+    run_id = str(manifest.get("run_id") or run_dir.name)
+    for kind in ("ut", "tc"):
+        extension = execution.get(kind)
+        if not isinstance(extension, dict):
+            continue
+        if str(extension.get("status") or "") == "COMPLETED":
+            continue
+        evidence = extension.get("evidence")
+        if not isinstance(evidence, dict) or not evidence.get("evidencePath"):
+            continue
+        evidence_path = evidence.get("evidencePath")
+        target = _provenance_evidence_dir(run_dir, kind, evidence_path)
+        if target is None:
+            errors.append(
+                f"execution.{kind}.evidence.evidencePath: invalid evidence path"
+            )
+            continue
+        raw_path = str(evidence_path or "").replace("\\", "/")
+        parts = [
+            part
+            for part in raw_path[len(f".data/evidence/{kind}/"):].strip("/").split("/")
+            if part
+        ]
+        if not parts or parts[0] != run_id:
+            errors.append(
+                f"execution.{kind}.evidence.evidencePath: must be under "
+                f".data/evidence/{kind}/{run_id}/"
+            )
+            continue
+        if not target.is_dir():
+            errors.append(
+                f"execution.{kind}.evidence.evidencePath: evidence directory not found: "
+                f"{evidence_path}"
+            )
+
+
+def _validate_extension_provenance(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    data: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    execution = (
+        data.get("execution") if isinstance(data.get("execution"), dict) else {}
+    )
+    _validate_partial_evidence_paths(run_dir, manifest, execution, errors)
+    for kind, data_key in (("ut", "utData"), ("tc", "tcData")):
+        extension = execution.get(kind)
+        status = (
+            str(extension.get("status") or "")
+            if isinstance(extension, dict)
+            else ""
+        )
+        payload = data.get(data_key)
+        if status != "COMPLETED" or not isinstance(payload, dict):
+            continue
+        if kind == "ut":
+            _validate_ut_provenance(run_dir, manifest, payload, errors)
+        else:
+            _validate_tc_provenance(run_dir, manifest, payload, errors)
+    return errors
+
+
 def _validate_report_with_run_context(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -2958,6 +3324,8 @@ def _validate_report_with_run_context(
             tc_plan=tc_plan,
         )
     )
+    if not errors:
+        errors.extend(_validate_extension_provenance(run_dir, manifest, data))
     return errors
 
 

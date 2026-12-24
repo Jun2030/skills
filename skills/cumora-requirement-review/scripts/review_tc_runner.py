@@ -2571,6 +2571,7 @@ def _execute_case(
 
     def finish(status: str, note: str = "") -> tuple[dict[str, Any], CaseStats]:
         counts = _flush_case_logs(case_dir, logs, environment, secret_pool)
+        stats.browser_logs = counts["browser"]
         log_count = counts["browser"] + counts["api"] + counts["db"]
         evidence = (
             f"{stats.screenshots} 截图 · {log_count} 日志"
@@ -2783,7 +2784,6 @@ def _execute_case(
     if browser_actions:
         case_dir.mkdir(parents=True, exist_ok=True)
         screenshot_dir.mkdir(parents=True, exist_ok=True)
-        stats.browser_logs = 1
         for step, raw_action in enumerate(browser_actions, 1):
             remaining_ms = int((case_deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
@@ -2817,8 +2817,6 @@ def _execute_case(
                 normalized["timeout"] = min(normalized["timeout"], remaining_ms)
             if isinstance(normalized.get("ms"), int):
                 normalized["ms"] = min(normalized["ms"], remaining_ms)
-            if kind in {"assertText", "assertSelector"}:
-                stats.read_only_assertions += 1
             context = BrowserActionContext(
                 session=session,
                 run_id=run_id,
@@ -2838,6 +2836,8 @@ def _execute_case(
                 log_action = dict(normalized)
                 log_action["path"] = screenshot_logical_path
             entry: dict[str, Any] = {"step": step, "action": log_action}
+            if kind in {"assertText", "assertSelector"}:
+                stats.read_only_assertions += 1
             try:
                 response = adapter.execute(normalized, context)
             except BrowserUnavailableError:
@@ -2880,6 +2880,7 @@ def _execute_case(
                 if response.get("ok") is False or not _screenshot_from_response(
                     response, screenshot_path
                 ):
+                    screenshot_path.unlink(missing_ok=True)
                     return finish(
                         "failed",
                         str(response.get("error") or "SCREENSHOT_MISSING: 截图未生成文件"),
@@ -2918,7 +2919,6 @@ def _execute_case(
         remaining_seconds = case_deadline - time.monotonic()
         if remaining_seconds <= 0:
             return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
-        stats.read_only_assertions += 1
         method = "GET"
         path = str(assertion.get("path") or "")
         capability_id = f"{method} {path}"
@@ -2950,6 +2950,7 @@ def _execute_case(
                 "blocked",
                 note,
             )
+        stats.read_only_assertions += 1
         try:
             response = api_request_fn(
                 environment,
@@ -2995,11 +2996,11 @@ def _execute_case(
     for index, assertion in enumerate(db_assertions, 1):
         if case_deadline - time.monotonic() <= 0:
             return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
-        stats.read_only_assertions += 1
         try:
             safe_sql = validate_readonly_sql(str(assertion.get("sql") or ""))
         except TcEnvironmentError as exc:
             return finish("failed", f"DB_ASSERTION_INVALID: {exc}")
+        stats.read_only_assertions += 1
         try:
             rows = db_query_runner(environment, safe_sql)
         except Exception as exc:

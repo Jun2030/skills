@@ -640,6 +640,7 @@ def _parse_jacoco(
             f"未生成 JaCoCo XML 覆盖率报告: {', '.join(report_patterns)}"
         )
     executable: dict[tuple[str, int], dict[str, int]] = {}
+    reported_paths: set[str] = set()
     actual: dict[str, int] | None = None
     module_prefix = "" if target.module == "." else target.module
     for report_path in report_paths:
@@ -668,6 +669,7 @@ def _parse_jacoco(
                     )
                     if part
                 )
+                reported_paths.add(source_path)
                 for line in source.findall("line"):
                     number = _coerce_non_negative_int(
                         line.attrib.get("nr", "0"),
@@ -697,6 +699,14 @@ def _parse_jacoco(
                         "branchCovered": cb,
                         "branchTotal": cb + mb,
                     }
+    missing_changed = sorted(
+        path for path in target.changed_lines if path not in reported_paths
+    )
+    if missing_changed:
+        raise UtExecutionError(
+            "JaCoCo 报告遗漏含需求变更的生产文件，无法形成完整覆盖率: "
+            + ", ".join(missing_changed[:10])
+        )
     candidates = [
         (path, line)
         for path, lines in target.changed_lines.items()
