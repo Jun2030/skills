@@ -125,6 +125,17 @@ def _is_production_path(path: str, contract: Mapping[str, Any]) -> bool:
     return _path_matches(path, include) and not _path_matches(path, exclude)
 
 
+def _is_web_test_path(relative_path: str) -> bool:
+    normalized = relative_path.replace("\\", "/").removeprefix("./")
+    if Path(normalized).suffix.lower() in STYLE_SUFFIXES:
+        return False
+    segments = [segment.lower() for segment in normalized.split("/")]
+    if any(segment in {"test", "tests", "__test__", "__tests__"} for segment in segments[:-1]):
+        return True
+    name = segments[-1] if segments else ""
+    return bool(re.search(r"\.(?:test|spec)\.[^/]+$", name))
+
+
 def _load_contract(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise UtExecutionError(f"缺少单元测试契约: {path}")
@@ -244,13 +255,19 @@ def _git_blame_changed_lines(
 
 
 def _java_module_for_path(relative_path: str) -> str | None:
-    marker = "/src/main/java/"
     normalized = relative_path.replace("\\", "/")
-    if normalized.startswith("src/main/java/"):
-        return "."
-    if marker not in normalized:
-        return None
-    return normalized.split(marker, 1)[0] or "."
+    for root in ("src/main/java/", "src/test/java/"):
+        if normalized.startswith(root):
+            return "."
+        marker = f"/{root}"
+        if marker in normalized:
+            return normalized.split(marker, 1)[0] or "."
+    return None
+
+
+def _is_java_test_path(relative_path: str) -> bool:
+    normalized = relative_path.replace("\\", "/")
+    return normalized.startswith("src/test/java/") or "/src/test/java/" in normalized
 
 
 def _prepare_targets(
@@ -293,8 +310,6 @@ def _prepare_targets(
             for path in repo_files
             if _is_production_path(path, contract)
         )
-        if not production_paths:
-            continue
         commit_shas = commits_by_repo.get(repo_name, set())
         changed_by_file = _git_blame_changed_lines(
             snapshot,
@@ -302,12 +317,25 @@ def _prepare_targets(
             production_paths,
         )
         if kind == "web":
+            relevant_production = [
+                path
+                for path in production_paths
+                if Path(path).suffix.lower() not in STYLE_SUFFIXES
+            ]
+            test_paths = [
+                path for path in sorted(repo_files) if _is_web_test_path(path)
+            ]
+            deleted_production = [
+                path
+                for path in relevant_production
+                if not (snapshot / path).is_file()
+            ]
             changed = {
                 path: lines
                 for path, lines in changed_by_file.items()
                 if lines and Path(path).suffix.lower() not in STYLE_SUFFIXES
             }
-            if changed:
+            if changed or deleted_production or test_paths:
                 targets.append(
                     UtTarget(
                         name=repo_name,
@@ -322,6 +350,16 @@ def _prepare_targets(
             continue
 
         modules: dict[str, dict[str, list[int]]] = {}
+        for path in production_paths:
+            module = _java_module_for_path(path)
+            if module is not None:
+                modules.setdefault(module, {})
+        for path in sorted(repo_files):
+            if not _is_java_test_path(path):
+                continue
+            module = _java_module_for_path(path)
+            if module is not None:
+                modules.setdefault(module, {})
         for path, lines in changed_by_file.items():
             if not lines:
                 continue
@@ -453,7 +491,7 @@ def _full_test_command(target: UtTarget) -> list[str]:
 
 def _parse_junit(patterns: Sequence[str], snapshot: Path) -> dict[str, Any]:
     report_paths = _report_paths(snapshot, patterns)
-    cases: dict[str, str] = {}
+    cases: list[tuple[str, str]] = []
     test_seconds = 0.0
     for report_path in report_paths:
         try:
@@ -476,18 +514,18 @@ def _parse_junit(patterns: Sequence[str], snapshot: Path) -> dict[str, Any]:
                 status = "skipped"
             else:
                 status = "passed"
-            cases[case_id] = status
+            cases.append((case_id, status))
             try:
                 test_seconds += float(case.attrib.get("time") or 0)
             except ValueError:
                 pass
-    passed = sum(status == "passed" for status in cases.values())
+    passed = sum(status == "passed" for _, status in cases)
     failed_names = sorted(
         case_id
-        for case_id, status in cases.items()
+        for case_id, status in cases
         if status in {"failed", "error"}
     )
-    skipped = sum(status == "skipped" for status in cases.values())
+    skipped = sum(status == "skipped" for _, status in cases)
     return {
         "reports": report_paths,
         "total": passed + len(failed_names),
@@ -805,20 +843,19 @@ def _parse_istanbul(
         for line in numbers
         if (path, line) in lines
     ]
-    candidate_set = set(candidates)
+    changed_lines_by_path = {
+        path: set(numbers) for path, numbers in target.changed_lines.items()
+    }
+    changed_branch_values = [
+        covered
+        for (path, line, _, _), covered in branches.items()
+        if line in changed_lines_by_path.get(path, set())
+    ]
     changed = {
         "lineCovered": sum(lines[(path, line)] for path, line in candidates),
         "lineTotal": len(candidates),
-        "branchCovered": sum(
-            covered
-            for (path, line, _, _), covered in branches.items()
-            if (path, line) in candidate_set
-        ),
-        "branchTotal": sum(
-            1
-            for (path, line, _, _) in branches
-            if (path, line) in candidate_set
-        ),
+        "branchCovered": sum(changed_branch_values),
+        "branchTotal": len(changed_branch_values),
     }
     actual = {
         "lineCovered": sum(lines.values()),

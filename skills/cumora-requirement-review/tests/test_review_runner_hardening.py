@@ -96,6 +96,106 @@ class ExecutionConfigurationTests(unittest.TestCase):
             self.assertNotIn("--no-tc", tc["message"])
 
 
+class DoctorPrerequisiteTests(unittest.TestCase):
+    def _run_doctor(
+        self,
+        *,
+        no_ut: bool = False,
+        no_tc: bool = False,
+        execution: dict | None = None,
+    ) -> tuple[dict, object]:
+        config = {
+            "_config_path": "synthetic-review.config.json",
+            "sekeuitest": {"path": "synthetic-sekeuitest"},
+            "timezone": "Asia/Shanghai",
+            "repos": [],
+            "execution": execution
+            or {
+                "ut": {"enabledByDefault": True},
+                "tc": {"enabledByDefault": True},
+            },
+        }
+        tools = {
+            "ego-browser": {"path": "", "ok": False},
+            "node": {"path": "", "ok": False},
+            "pnpm": {"path": "", "ok": False},
+            "npm": {"path": "", "ok": False},
+            "mvn": {"path": "", "ok": False},
+            "mysql": {"path": "", "ok": False},
+        }
+        completed = subprocess.CompletedProcess(["git"], 0, "git version 2", "")
+        with patch.object(runner, "load_config", return_value=config), patch.object(
+            runner, "_snapshot_repos", return_value=[]
+        ), patch.object(
+            runner, "tool_info", return_value={"git": {"path": "git"}}
+        ), patch.object(
+            runner, "run", return_value=completed
+        ), patch.object(
+            runner, "_execution_tool_info", return_value=tools
+        ), patch.object(
+            runner, "_python_module_available", return_value=True
+        ), patch.object(
+            runner,
+            "load_tc_environment",
+            side_effect=runner.TcEnvironmentError("missing tc environment"),
+        ) as tc_environment:
+            result = runner.cmd_doctor(
+                Namespace(
+                    config="synthetic-review.config.json",
+                    json=True,
+                    no_ut=no_ut,
+                    no_tc=no_tc,
+                )
+            )
+        return result, tc_environment
+
+    def test_optional_tc_and_ut_failures_are_warnings_not_blocking_errors(self) -> None:
+        result, tc_environment = self._run_doctor()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(tc_environment.call_count, 1)
+        self.assertTrue(
+            any("ego-browser" in warning for warning in result["warnings"])
+        )
+        self.assertTrue(
+            any("TC test environment invalid" in warning for warning in result["warnings"])
+        )
+        self.assertTrue(any("node" in warning for warning in result["warnings"]))
+        self.assertEqual(
+            result["checks"]["execution_request"]["tc"]["requestSource"], "default"
+        )
+
+    def test_skip_flags_and_config_skip_avoid_extension_prerequisites(self) -> None:
+        result, tc_environment = self._run_doctor(no_ut=True, no_tc=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["errors"], [])
+        tc_environment.assert_not_called()
+        self.assertEqual(result["warnings"], [])
+        self.assertTrue(result["checks"]["tc_environment"]["skipped"])
+        self.assertEqual(
+            result["checks"]["execution_request"]["tc"]["requestSource"],
+            "command:--no-tc",
+        )
+        self.assertEqual(
+            result["checks"]["execution_request"]["ut"]["requestSource"],
+            "command:--no-ut",
+        )
+
+        config_result, config_environment = self._run_doctor(
+            execution={
+                "ut": {"enabledByDefault": True},
+                "tc": {"enabledByDefault": False},
+            }
+        )
+        self.assertTrue(config_result["ok"], config_result)
+        config_environment.assert_not_called()
+        self.assertTrue(config_result["checks"]["tc_environment"]["skipped"])
+        self.assertEqual(
+            config_result["checks"]["execution_request"]["tc"]["requestSource"],
+            "config:enabledByDefault=false",
+        )
+
+
 class ExtensionResultHardeningTests(unittest.TestCase):
     def _manifest(self, root: Path) -> tuple[Path, dict]:
         run_dir = root / "run"
@@ -582,6 +682,39 @@ class PublishSafetyTests(unittest.TestCase):
             self.assertTrue((publish_root / summary2["index"]).is_file())
             self.assertEqual(len(staged1), 2)
             self.assertEqual(len(staged2), 3)
+
+    def test_git_add_paths_batches_long_staging_commands(self) -> None:
+        repo = Path("C:/synthetic/publish")
+        paths = [
+            f"docs/审查报告/端/模块/.data/evidence/ut/{RUN_ID}/item-{index:04d}-"
+            + ("x" * 120)
+            for index in range(260)
+        ]
+        calls: list[list] = []
+
+        def fake_run(args: list, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(runner, "run", side_effect=fake_run):
+            runner._git_add_paths(repo, paths)
+
+        self.assertGreater(len(calls), 1)
+        flattened: list[str] = []
+        for args in calls:
+            self.assertEqual(args[:2], ["git", "-C"])
+            self.assertEqual(Path(args[2]), repo)
+            self.assertEqual(args[3:5], ["add", "--"])
+            batch = args[5:]
+            self.assertLessEqual(sum(len(item) + 4 for item in batch), 12000)
+            flattened.extend(batch)
+        self.assertEqual(flattened, paths)
+
+    def test_git_add_paths_preserves_failure_details(self) -> None:
+        failed = subprocess.CompletedProcess(["git"], 128, "", "index locked")
+        with patch.object(runner, "run", return_value=failed):
+            with self.assertRaisesRegex(runner.ReviewError, "index locked"):
+                runner._git_add_paths(Path("C:/synthetic/publish"), ["report.html"])
 
     def test_remote_verification_accepts_commit_reachable_after_concurrent_push(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

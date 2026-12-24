@@ -56,9 +56,10 @@ compatibility: Windows 10/11; Python 3.10+; Git; PyYAML recommended; python-docx
 
 ```powershell
 python scripts\review_runner.py doctor --config review.config.json --json
+python scripts\review_runner.py doctor --config review.config.json --no-tc --json
 ```
 
-`doctor` 检查 Python/Git、模板、配置仓库远端可达性与 Python 文档解析依赖；`errors` 非空时停止，`warnings` 可按实际情况继续。
+`doctor` 检查 Python/Git、模板、配置仓库远端可达性与 Python 文档解析依赖；`errors` 非空时停止，`warnings` 可按实际情况继续。UT/TC 可选依赖或 TC 环境异常仅记 `warnings`，可用 `--no-ut` / `--no-tc` 显式跳过对应前置检查，不阻断核心审查。
 
 配置优先级：`--config <path>` → 环境变量 `REVIEW_CONFIG` → 技能根目录 `review.config.json` → `config/review.config.example.json`。关键配置块：
 

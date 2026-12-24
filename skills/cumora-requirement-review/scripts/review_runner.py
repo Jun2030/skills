@@ -351,6 +351,12 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     tc_config = _execution_config(config, "tc")
     ut_default = bool(ut_config.get("enabledByDefault", True))
     tc_default = bool(tc_config.get("enabledByDefault", True))
+    execution_request = build_execution_request(
+        no_ut=bool(getattr(args, "no_ut", False)),
+        no_tc=bool(getattr(args, "no_tc", False)),
+        config=config,
+    )
+    checks["execution_request"] = execution_request
     checks["execution_config"] = {
         "ut": {
             "enabledByDefault": ut_default,
@@ -366,7 +372,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
             "runAllCases": bool(tc_config.get("runAllCases", True)),
         },
     }
-    if ut_default:
+    if execution_request["ut"]["requested"]:
         for name, reason in (
             ("node", "Web 单测与构建"),
             ("pnpm", "Web 单测与构建"),
@@ -377,18 +383,26 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                     f"{name} not found on PATH; affected repositories requiring {reason} cannot run UT"
                 )
             elif execution_tools.get(name, {}).get("ok") is False:
-                errors.append(f"{name} is present on PATH but failed to run")
-    if tc_default:
+                warnings.append(
+                    f"{name} is present on PATH but failed to run; affected UT execution will be blocked"
+                )
+    if execution_request["tc"]["requested"]:
         if not execution_tools.get("ego-browser", {}).get("path"):
-            errors.append("ego-browser not found on PATH; default TC execution cannot start")
+            warnings.append(
+                "ego-browser not found on PATH; TC execution will be blocked"
+            )
         elif execution_tools.get("ego-browser", {}).get("ok") is False:
-            errors.append("ego-browser is present on PATH but failed to run")
+            warnings.append(
+                "ego-browser is present on PATH but failed to run; TC execution will be blocked"
+            )
         if not execution_tools.get("mysql", {}).get("path"):
             warnings.append(
                 "mysql CLI not found on PATH; read-only database assertions will be blocked"
             )
         elif execution_tools.get("mysql", {}).get("ok") is False:
-            errors.append("mysql is present on PATH but failed to run")
+            warnings.append(
+                "mysql is present on PATH but failed to run; read-only database assertions will be blocked"
+            )
         sekeuitest_path = Path(str((config.get("sekeuitest") or {}).get("path") or ""))
         try:
             environment = load_tc_environment(
@@ -404,8 +418,10 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                 "companyName": environment.company_name,
             }
         except TcEnvironmentError as exc:
-            errors.append(f"TC test environment invalid: {exc}")
+            warnings.append(f"TC test environment invalid: {exc}")
             checks["tc_environment"] = {"valid": False}
+    else:
+        checks["tc_environment"] = {"skipped": True}
 
     for filename in (
         "report.template.html",
@@ -3432,6 +3448,33 @@ def _stage_publish_evidence(
             shutil.rmtree(stage_root)
 
 
+def _git_add_paths(repo: Path, paths: Sequence[str]) -> None:
+    budget = 12000
+    batch: list[str] = []
+    size = 0
+
+    def flush() -> None:
+        if not batch:
+            return
+        add = run(
+            ["git", "-C", repo, "add", "--", *batch],
+            check=False,
+        )
+        if add.returncode != 0:
+            raise ReviewError((add.stderr or add.stdout or "git add failed").strip())
+        batch.clear()
+
+    for raw_path in paths:
+        path = str(raw_path)
+        cost = len(path.encode("utf-16-le")) // 2 + 4
+        if batch and size + cost > budget:
+            flush()
+            size = 0
+        batch.append(path)
+        size += cost
+    flush()
+
+
 def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     config = load_config(getattr(args, "config", None))
@@ -3591,12 +3634,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     extra_secrets=extra_secrets,
                 )
             add_paths = [rel_html, rel_data, *evidence_staged]
-            add = run(
-                ["git", "-C", publish_root, "add", "--", *add_paths],
-                check=False,
-            )
-            if add.returncode != 0:
-                raise ReviewError((add.stderr or add.stdout or "git add failed").strip())
+            _git_add_paths(publish_root, add_paths)
             staged_paths = git_paths(
                 publish_root, "diff", "--cached", "--name-only", "-z"
             )
@@ -3914,6 +3952,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="check v6 prerequisites and remote reachability")
     doctor.add_argument("--config")
+    doctor.add_argument("--no-ut", action="store_true", help="skip UT prerequisite checks")
+    doctor.add_argument("--no-tc", action="store_true", help="skip TC prerequisite checks")
     doctor.add_argument("--json", action="store_true")
     doctor.set_defaults(func=cmd_doctor)
 

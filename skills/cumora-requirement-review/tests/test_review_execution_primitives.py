@@ -511,8 +511,8 @@ class IstanbulCoverageTests(unittest.TestCase):
                 {
                     "lineCovered": 3,
                     "lineTotal": 4,
-                    "branchCovered": 1,
-                    "branchTotal": 4,
+                    "branchCovered": 3,
+                    "branchTotal": 6,
                 },
             )
             self.assertEqual(
@@ -526,7 +526,7 @@ class IstanbulCoverageTests(unittest.TestCase):
             )
             changed_payload = ut._coverage_payload(changed)
             self.assertEqual(changed_payload["lineRate"], 75.0)
-            self.assertEqual(changed_payload["branchRate"], 25.0)
+            self.assertEqual(changed_payload["branchRate"], 50.0)
             actual_payload = ut._coverage_payload(actual)
             self.assertEqual(actual_payload["lineRate"], 60.0)
             self.assertEqual(actual_payload["branchRate"], 62.5)
@@ -1164,6 +1164,87 @@ class UtScopeTests(unittest.TestCase):
             self.assertEqual(result["progress"], {"completed": 0, "total": 0})
             self.assertIn("NO_AFFECTED_PRODUCTION_MODULES", result["message"])
 
+    def test_deleted_production_files_still_target_affected_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "svc"
+            _write_java_contract(repo)
+            manifest = {
+                "run_id": RUN_ID,
+                "timezone": "Asia/Shanghai",
+                "repos": [
+                    {
+                        "name": "svc",
+                        "snapshot_path": str(repo.resolve()),
+                        "is_document_repo": False,
+                    }
+                ],
+            }
+            change_set = {
+                "commits": [{"repo": "svc", "sha": "a" * 40}],
+                "files": [
+                    {
+                        "repo": "svc",
+                        "path": "src/main/java/com/acme/DeletedService.java",
+                    }
+                ],
+            }
+            targets = ut._prepare_targets(manifest, change_set)
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(targets[0].name, "svc")
+            self.assertEqual(targets[0].module, ".")
+            self.assertEqual(targets[0].changed_lines, {})
+
+    def test_test_only_changes_still_target_affected_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            web = base / "web"
+            _write_web_contract(web, _web_contract(["pnpm", "test:unit"]))
+            web_targets = ut._prepare_targets(
+                {
+                    "repos": [
+                        {
+                            "name": "web",
+                            "snapshot_path": str(web.resolve()),
+                            "is_document_repo": False,
+                        }
+                    ]
+                },
+                {
+                    "files": [
+                        {"repo": "web", "path": "src/utils/price.spec.ts"}
+                    ]
+                },
+            )
+            self.assertEqual(len(web_targets), 1)
+            self.assertEqual(web_targets[0].kind, "web")
+            self.assertEqual(web_targets[0].changed_lines, {})
+
+            service = base / "svc"
+            _write_java_contract(service)
+            java_targets = ut._prepare_targets(
+                {
+                    "repos": [
+                        {
+                            "name": "svc",
+                            "snapshot_path": str(service.resolve()),
+                            "is_document_repo": False,
+                        }
+                    ]
+                },
+                {
+                    "files": [
+                        {
+                            "repo": "svc",
+                            "path": "order-service/src/test/java/com/acme/OrderTest.java",
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(len(java_targets), 1)
+            self.assertEqual(java_targets[0].module, "order-service")
+            self.assertEqual(java_targets[0].changed_lines, {})
+
     def test_web_scope_excludes_style_lines_and_stylesheet_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1607,6 +1688,21 @@ class Stage4DocumentValidationTests(unittest.TestCase):
                 "归档校正",
             ),
             (
+                "forbidden_execution_result_section",
+                _stage4_doc(extra="\n## 执行结果\n\n全部通过。\n"),
+                "执行结果",
+            ),
+            (
+                "forbidden_screenshot_section",
+                _stage4_doc(extra="\n## 截图\n\n截图路径。\n"),
+                "截图",
+            ),
+            (
+                "forbidden_log_section",
+                _stage4_doc(extra="\n## 日志\n\n运行日志。\n"),
+                "日志",
+            ),
+            (
                 "duplicate_section",
                 valid_text + "\n## 用例清单\n",
                 "用例清单模块只能出现一次",
@@ -1633,6 +1729,49 @@ class Stage4DocumentValidationTests(unittest.TestCase):
                 )
                 messages = " | ".join(error["message"] for error in parsed["errors"])
                 self.assertIn(fragment, messages, label)
+
+    def test_body_error_lines_include_front_matter_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            text = _stage4_doc(
+                [_case_row(priority="P3")],
+                extra="\n## 执行结果\n\n全部通过。\n",
+            )
+            lines = text.splitlines()
+            case_line = next(
+                number
+                for number, line in enumerate(lines, start=1)
+                if line.startswith("| TC-001 |")
+            )
+            heading_line = next(
+                number
+                for number, line in enumerate(lines, start=1)
+                if line.strip() == "## 执行结果"
+            )
+            doc_path = _write_text(Path(tmp) / DOC_REL, text)
+            parsed = stage4.parse_stage4_document(
+                doc_path,
+                relative_path=DOC_REL,
+                target_requirements=["4187"],
+            )
+            priority_error = next(
+                error for error in parsed["errors"] if "优先级" in error["message"]
+            )
+            heading_error = next(
+                error for error in parsed["errors"] if "执行结果" in error["message"]
+            )
+            self.assertEqual(priority_error["line"], case_line)
+            self.assertEqual(heading_error["line"], heading_line)
+
+    def test_log_wording_inside_case_content_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            text = _stage4_doc([_case_row(title="查看操作日志")])
+            doc_path = _write_text(Path(tmp) / DOC_REL, text)
+            parsed = stage4.parse_stage4_document(
+                doc_path,
+                relative_path=DOC_REL,
+                target_requirements=["4187"],
+            )
+            self.assertTrue(parsed["valid"], parsed["errors"])
 
     def test_case_rows_with_errors_are_not_emitted_as_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

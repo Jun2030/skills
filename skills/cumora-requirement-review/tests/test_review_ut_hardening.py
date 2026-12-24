@@ -223,6 +223,29 @@ class CoverageParsingHardeningTests(unittest.TestCase):
                     ["coverage/coverage-final.json"],
                 )
 
+    def test_duplicate_junit_cases_are_counted_individually(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            snapshot = Path(raw)
+            write_text(
+                snapshot / "reports/junit.xml",
+                (
+                    '<testsuite name="com.acme.AppTest" tests="2" failures="1" '
+                    'errors="0" skipped="0">\n'
+                    '  <testcase classname="com.acme.AppTest" name="testRetry" '
+                    'time="0.2"><failure message="first"/></testcase>\n'
+                    '  <testcase classname="com.acme.AppTest" name="testRetry" '
+                    'time="0.1"/>\n'
+                    "</testsuite>\n"
+                ),
+            )
+            result = ut._parse_junit(["reports/junit.xml"], snapshot)
+            self.assertEqual(result["total"], 2)
+            self.assertEqual(result["passed"], 1)
+            self.assertEqual(result["failed"], 1)
+            self.assertEqual(
+                result["failed_names"], ["com.acme.AppTest#testRetry"]
+            )
+
 
 class ProcessHardeningTests(unittest.TestCase):
     def test_timeout_kills_descendant_process_tree(self) -> None:

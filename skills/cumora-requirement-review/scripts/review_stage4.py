@@ -31,6 +31,9 @@ CASE_ID_RE = re.compile(r"^TC-\d{3,}$")
 REQUIREMENTS_RE = re.compile(r"^\d+(?:、\d+)*$")
 LIST_ITEM_RE = re.compile(r"^\d+\.\s+\S")
 SEPARATOR_RE = re.compile(r"^:?-{3,}:?$")
+ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$")
+FORBIDDEN_OVERRIDE_RE = re.compile(r"(?:归档校正|口径修正)")
+FORBIDDEN_HEADING_RE = re.compile(r"(?:执行结果|截图|归档校正|口径修正)")
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -41,6 +44,26 @@ def _canonical_sha256(value: Any) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _front_matter_line_offset(text: str) -> int:
+    if not text.startswith("---"):
+        return 0
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return 0
+    end = next(
+        (index for index in range(1, len(lines)) if lines[index].strip() == "---"),
+        None,
+    )
+    return 0 if end is None else end + 1
+
+
+def _is_forbidden_heading(title: str) -> bool:
+    normalized = re.sub(r"\s+", "", title)
+    if FORBIDDEN_HEADING_RE.search(normalized):
+        return True
+    return "日志" in normalized and normalized != "版本变更日志"
 
 
 def _is_separator_row(cells: Sequence[str]) -> bool:
@@ -366,6 +389,7 @@ def parse_stage4_document(
     errors: list[dict[str, Any]] = []
     text = path.read_text(encoding="utf-8")
     metadata, body = parse_front_matter(text)
+    body_offset = _front_matter_line_offset(text)
     if not metadata:
         errors.append(
             {
@@ -397,7 +421,7 @@ def parse_stage4_document(
                     "message": "front-matter requirements 只能包含需求号。",
                 }
             )
-    lines = body.splitlines()
+    lines = [""] * body_offset + body.splitlines()
     first_content = next(
         ((index + 1, line.strip()) for index, line in enumerate(lines) if line.strip()),
         (None, ""),
@@ -488,16 +512,22 @@ def parse_stage4_document(
                 + " | ".join(CASE_HEADERS),
             }
         )
-    if any(
-        re.search(r"(?:归档校正|口径修正)", line)
-        for line in lines
-    ):
+    forbidden_line: int | None = None
+    for line_number, line in enumerate(lines, start=1):
+        if FORBIDDEN_OVERRIDE_RE.search(line):
+            forbidden_line = line_number
+            break
+        heading = ATX_HEADING_RE.match(line)
+        if heading and _is_forbidden_heading(heading.group(1)):
+            forbidden_line = line_number
+            break
+    if forbidden_line is not None:
         errors.append(
             {
                 "code": "DOC_SCHEMA_INVALID",
                 "path": relative_path,
-                "line": None,
-                "message": "正文不得包含“归档校正/口径修正”反向覆盖章节。",
+                "line": forbidden_line,
+                "message": "正文不得包含执行结果、截图、日志或归档校正/口径修正章节。",
             }
         )
 
