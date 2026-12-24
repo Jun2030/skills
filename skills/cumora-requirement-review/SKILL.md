@@ -190,11 +190,11 @@ python scripts\review_runner.py execute-tc --run <run-dir> --config review.confi
 
 执行前置与约束：
 
-1. `prepare-tc-plan --emit-actions-template` 在本次 `sekeuitest` 快照定位目标需求的全部阶段四文档，按 `docs/_meta/STAGE4_TEST_CASE_SPEC.md` 与模板校验版本日志、9 列结构和 `TC-NNN`，并列出全部用例。任一目标文档不合格即标 `DOC_SCHEMA_INVALID`，只阻断 TC；不改写文档。
-2. Nova 按 `references/schemas/tc-actions.schema.json` 为全部用例编写 `tc-actions.json`：从 `api-capabilities.json` 中 `allowed=true` 的能力选择造数接口，映射受控浏览器动作与只读断言；无法可靠映射的用例保留并填写 `blockedReason`。不得按 P0/P1 筛选、删除用例、执行时改写步骤/预期或另写独立脚本。
+1. `prepare-tc-plan --emit-actions-template` 在本次 `sekeuitest` 快照定位目标需求的全部阶段四文档，按 `docs/_meta/STAGE4_TEST_CASE_SPEC.md` 与模板校验版本日志、9 列结构和 `TC-NNN`（单文档内唯一、跨文档可重名），并列出全部用例。任一目标文档不合格即标 `DOC_SCHEMA_INVALID`，只阻断 TC；不改写文档。
+2. Nova 按 `references/schemas/tc-actions.schema.json` 为全部用例编写 `tc-actions.json`：每条用例必须填写与阶段四文档一致的 `documentPath`（与 `id` 组成唯一键）；从 `api-capabilities.json` 中 `allowed=true` 的能力选择造数接口，映射受控浏览器动作与只读断言；无法可靠映射的用例保留并填写 `blockedReason`。不得按 P0/P1 筛选、删除用例、执行时改写步骤/预期或另写独立脚本。
 3. `prepare-tc-plan --actions` 校验全部用例覆盖、来源摘要和动作结构后生成 `tc-plan.json`。受控执行器按计划逐条调用可见 `ego-browser` TaskSpace，保存截图、浏览器日志、API/DB 断言日志与结果。
 4. 默认每次 run 自动创建非默认专用 `ego-browser` profile，在可见页面中只登录一次，内存复用 token 与菜单上下文，结束时只清理本次自建 profile。不得另走独立 API 登录；凭据、cookie、token 不落盘、不回显。
-5. 测试对象只能通过业务 API 创建；禁止直接写库。`%USERPROFILE%\.config\recircle\test-db.json` 仅用于测试环境识别和只读断言，凭据不得输出。创建对象使用 `RV6-<run-id>-<TC编号>-<序号>` 前缀，可保留不删除；fixture 禁止系统/身份字段。
+5. 测试对象只能通过业务 API 创建；禁止直接写库。`%USERPROFILE%\.config\recircle\test-db.json` 仅用于测试环境识别和只读断言，凭据不得输出。创建对象使用 `RV6-<run-id>-<文档短标识>-<TC编号>-<序号>` 前缀（文档短标识按计划文档顺序为 `d01`、`d02`…），可保留不删除；fixture 禁止系统/身份字段。
 6. 将计划用例与逐项结果、通过/失败/阻塞/未执行计数、API 创建/保留对象数、`directWrites=0`、只读断言数、截图/日志数、TaskSpace 会话、对象前缀和证据目录写入 `<run-dir>/tc-result.json`，格式见 `references/spec-v6.md` §8.6。
 7. API 准入采用自动发现 + 确定性规则 + 失败关闭，无人工白名单环节；缺少可靠创建能力或所需菜单上下文时记 `BLOCKED`/用例 `blocked`，不猜测造数。
 
@@ -216,10 +216,10 @@ python scripts\review_runner.py validate --run <run-dir> --json
 
 `build-report` 从 `manifest`、`change-set.json`、`docs-index.json` 自动计算需求标题、负责人、每需求代码统计、全局统计和端/模块分组，并读取请求对应的 `ut-result.json` / `tc-result.json`：
 
-- 为 UT 计算 `scopeKey`，扫描本次 `sekeuitest` 快照内已发布报告的 `*-data/report-data.json`，计算基线（该需求集合首次 v6 执行）与上次；统计范围不一致或无数据时对应项置空。
+- 为 UT 计算 `scopeKey`，扫描本次 `sekeuitest` 快照内已发布报告的 `*-data/report-data.json`，在同一 `scopeKey` 的历史记录中计算基线（首次 v6 执行）与上次（最近一次 v6 执行）；无同范围数据时对应项置空。
 - 已请求但缺少结果文件时写 `BLOCKED`，未请求时强制 `SKIPPED_BY_USER` 且数据为 `null`。
 - 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。
-- TC 校验计划用例数、明细汇总、`directWrites=0`、对象数量关系和证据字段。
+- TC 校验计划用例数、明细汇总、`(documentPath, id)` 唯一性、`directWrites=0`、对象数量关系和证据字段；跨文档重名时报告“用例执行明细”增加“归属文档”整列，无重名时不显示该列。
 
 最终写入唯一 `<run-dir>/report-data.json`。`validate` 必须 `ok=true`；任何字段、词表、统计、范围、敏感信息或禁用字段校验失败都不得渲染或发布。
 

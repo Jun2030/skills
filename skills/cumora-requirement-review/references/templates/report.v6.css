@@ -463,6 +463,7 @@
 .tc-table-scroll::-webkit-scrollbar{width:9px;height:9px}
 .tc-table-scroll::-webkit-scrollbar-thumb{border:2px solid var(--paper-raised);border-radius:999px;background:#b9c9c1}
 .tc-cases-table{min-width:1060px;table-layout:fixed}
+.tc-cases-table.has-doc-col{min-width:1160px}
 .tc-cases-table thead th{
   position:sticky;
   top:0;
@@ -475,6 +476,7 @@
 }
 .tc-cases-table tbody tr:hover{background:#f2f8f5}
 .tc-cases-table .col-case{width:74px}
+.tc-cases-table .col-doc{width:104px}
 .tc-cases-table .col-req{width:98px}
 .tc-cases-table .col-priority{width:68px}
 .tc-cases-table .col-title{width:auto}
@@ -482,6 +484,17 @@
 .tc-cases-table .col-data{width:150px}
 .tc-cases-table .col-status{width:68px}
 .tc-cases-table .col-evidence{width:122px}
+.tc-doc-name{
+  display:block;
+  overflow:hidden;
+  color:var(--muted);
+  font-family:var(--font-mono);
+  font-size:10px;
+  font-weight:500;
+  line-height:1.4;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
 .tc-case-title{
   overflow:hidden;
   text-overflow:ellipsis;

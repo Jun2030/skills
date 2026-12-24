@@ -46,6 +46,25 @@ def _canonical_sha256(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def normalize_document_path(value: Any, *, label: str = "documentPath") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} 必须是非空相对路径")
+    raw = value.strip()
+    if "\x00" in raw or "//" in raw:
+        raise ValueError(f"{label} 含无效路径字符")
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise ValueError(f"{label} 必须是相对仓库路径")
+    parts = normalized.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"{label} 含无效路径片段")
+    return normalized
+
+
+def case_ref(document_path: str, case_id: str) -> str:
+    return f"{case_id}（{document_path}）"
+
+
 def _front_matter_line_offset(text: str) -> int:
     if not text.startswith("---"):
         return 0
@@ -719,7 +738,6 @@ def parse_stage4_documents(
     documents: list[dict[str, Any]] = []
     cases: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    seen_case_ids: dict[str, str] = {}
     for entry in stage4_documents:
         raw_path = entry.get("path")
         relative_path = str(raw_path or "")
@@ -756,22 +774,7 @@ def parse_stage4_documents(
         )
         documents.append(parsed)
         errors.extend(parsed["errors"])
-        for case in parsed["cases"]:
-            if case["id"] in seen_case_ids:
-                errors.append(
-                    {
-                        "code": "DOC_SCHEMA_INVALID",
-                        "path": relative_path,
-                        "line": None,
-                        "message": (
-                            f"用例编号跨文档重复: {case['id']} "
-                            f"（另见 {seen_case_ids[case['id']]}）。"
-                        ),
-                    }
-                )
-            else:
-                seen_case_ids[case["id"]] = relative_path
-                cases.append(case)
+        cases.extend(parsed["cases"])
     return {
         "valid": not errors,
         "documents": documents,
@@ -780,7 +783,7 @@ def parse_stage4_documents(
     }
 
 
-def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
+def _normalize_actions(payload: Any) -> dict[tuple[str, str], dict[str, Any]]:
     if not isinstance(payload, dict):
         raise ValueError("tc-actions 顶层必须是对象")
     if payload.get("schemaVersion") != "6.0":
@@ -790,6 +793,7 @@ def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
         raise ValueError("tc-actions cases 必须是数组")
     allowed_case_keys = {
         "id",
+        "documentPath",
         "blockedReason",
         "fixtures",
         "browser",
@@ -797,7 +801,7 @@ def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
         "dbAssertions",
         "dataSummary",
     }
-    result: dict[str, dict[str, Any]] = {}
+    result: dict[tuple[str, str], dict[str, Any]] = {}
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"tc-actions cases[{index}] 必须是对象")
@@ -814,8 +818,15 @@ def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
             raise ValueError(
                 f"tc-actions cases[{index}].id 必须是合法用例编号"
             )
-        if case_id in result:
-            raise ValueError(f"tc-actions 用例编号重复: {case_id}")
+        try:
+            document_path = normalize_document_path(item.get("documentPath"))
+        except ValueError as exc:
+            raise ValueError(f"tc-actions cases[{index}].{exc}") from exc
+        case_key = (document_path, case_id)
+        if case_key in result:
+            raise ValueError(
+                f"tc-actions 用例编号重复: {case_ref(document_path, case_id)}"
+            )
         for key in ("fixtures", "browser", "apiAssertions", "dbAssertions"):
             if key in item and not isinstance(item[key], list):
                 raise ValueError(
@@ -826,7 +837,9 @@ def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
                 raise ValueError(
                     f"tc-actions {case_id}.{key} 必须是字符串"
                 )
-        result[case_id] = dict(item)
+        normalized = dict(item)
+        normalized["documentPath"] = document_path
+        result[case_key] = normalized
     return result
 
 
@@ -836,6 +849,7 @@ def build_actions_template(parsed: Mapping[str, Any]) -> dict[str, Any]:
         "cases": [
             {
                 "id": case["id"],
+                "documentPath": case["documentPath"],
                 "blockedReason": "",
                 "fixtures": [],
                 "browser": [],
@@ -858,27 +872,38 @@ def compile_tc_plan(
     object_prefix: str,
     session_name: str,
 ) -> dict[str, Any]:
-    source_cases = {
-        str(case["id"]): case
-        for case in parsed.get("cases") or []
-        if isinstance(case, dict)
-    }
+    source_cases: dict[tuple[str, str], dict[str, Any]] = {}
+    for case in parsed.get("cases") or []:
+        if not isinstance(case, dict):
+            continue
+        document_path = normalize_document_path(
+            case.get("documentPath"),
+            label="阶段四用例 documentPath",
+        )
+        source_cases[(document_path, str(case["id"]))] = case
     action_map = _normalize_actions(actions_payload)
     missing = sorted(set(source_cases) - set(action_map))
     extra = sorted(set(action_map) - set(source_cases))
     errors: list[str] = []
     if missing:
-        errors.append("tc-actions 缺少用例: " + ", ".join(missing))
+        errors.append(
+            "tc-actions 缺少用例: "
+            + ", ".join(case_ref(doc, cid) for doc, cid in missing)
+        )
     if extra:
-        errors.append("tc-actions 含未知用例: " + ", ".join(extra))
+        errors.append(
+            "tc-actions 含未知用例: "
+            + ", ".join(case_ref(doc, cid) for doc, cid in extra)
+        )
     compiled_cases: list[dict[str, Any]] = []
-    for case_id, source in source_cases.items():
-        action = action_map.get(case_id) or {}
+    for (document_path, case_id), source in source_cases.items():
+        action = action_map.get((document_path, case_id)) or {}
         browser = action.get("browser") or []
         blocked_reason = str(action.get("blockedReason") or "").strip()
         if not browser and not blocked_reason:
             errors.append(
-                f"{case_id} 未提供 browser 动作，也未说明 blockedReason"
+                f"{case_ref(document_path, case_id)} 未提供 browser 动作，"
+                "也未说明 blockedReason"
             )
         compiled_cases.append(
             {
@@ -887,7 +912,7 @@ def compile_tc_plan(
                 "title": source["title"],
                 "requirements": source["requirements"],
                 "sourceDigest": source["sourceDigest"],
-                "documentPath": source["documentPath"],
+                "documentPath": document_path,
                 "fixtures": list(action.get("fixtures") or []),
                 "browser": list(browser),
                 "apiAssertions": list(action.get("apiAssertions") or []),
@@ -908,7 +933,7 @@ def compile_tc_plan(
         "documents": [
             {
                 "name": document["name"],
-                "path": document["path"],
+                "path": str(document["path"]).replace("\\", "/"),
                 "sha256": document["sha256"],
                 "caseCount": document["caseCount"],
             }
@@ -931,7 +956,7 @@ def validate_compiled_plan(
         errors.append("tc-plan 缺少 documents")
     else:
         by_path = {
-            str(doc.get("path")): doc
+            str(doc.get("path") or "").replace("\\", "/"): doc
             for doc in parsed.get("documents") or []
             if isinstance(doc, dict)
         }
@@ -940,7 +965,7 @@ def validate_compiled_plan(
             if not isinstance(doc, dict):
                 errors.append("tc-plan documents 项必须是对象")
                 continue
-            plan_path = str(doc.get("path") or "")
+            plan_path = str(doc.get("path") or "").replace("\\", "/")
             if plan_path in plan_paths:
                 errors.append(f"tc-plan documents 含重复文档: {plan_path}")
                 continue
@@ -955,40 +980,57 @@ def validate_compiled_plan(
                 errors.append(f"阶段四文档在编译后发生变化: {doc.get('path')}")
         for source_path in sorted(set(by_path) - plan_paths):
             errors.append(f"tc-plan 缺少阶段四文档: {source_path}")
-    source_cases = {
-        str(case["id"]): case
-        for case in parsed.get("cases") or []
-        if isinstance(case, dict)
-    }
+    source_cases: dict[tuple[str, str], dict[str, Any]] = {}
+    for case in parsed.get("cases") or []:
+        if not isinstance(case, dict):
+            continue
+        document_path = normalize_document_path(
+            case.get("documentPath"),
+            label="阶段四用例 documentPath",
+        )
+        source_cases[(document_path, str(case["id"]))] = case
     plan_cases = plan.get("cases")
     if not isinstance(plan_cases, list):
         return errors + ["tc-plan cases 必须是数组"]
-    plan_ids = [
-        str(case.get("id"))
-        for case in plan_cases
-        if isinstance(case, dict)
-    ]
-    if len(plan_ids) != len(set(plan_ids)):
-        errors.append("tc-plan 用例编号重复")
-    if plan_ids != list(source_cases):
-        errors.append("tc-plan 必须按文档顺序覆盖全部阶段四用例")
-    for case in plan_cases:
+    plan_keys: list[tuple[str, str]] = []
+    resolved_cases: list[tuple[tuple[str, str], dict[str, Any]]] = []
+    for index, case in enumerate(plan_cases):
         if not isinstance(case, dict):
-            errors.append("tc-plan cases 项必须是对象")
+            errors.append(f"tc-plan cases[{index}] 必须是对象")
             continue
         case_id = str(case.get("id"))
-        source = source_cases.get(case_id)
+        raw_document_path = case.get("documentPath")
+        if not isinstance(raw_document_path, str) or not raw_document_path.strip():
+            errors.append(f"{case_id} 缺少 documentPath")
+            document_path = ""
+        else:
+            try:
+                document_path = normalize_document_path(raw_document_path)
+            except ValueError as exc:
+                errors.append(f"{case_id} {exc}")
+                document_path = str(raw_document_path).replace("\\", "/")
+        key = (document_path, case_id)
+        plan_keys.append(key)
+        resolved_cases.append((key, case))
+    if len(plan_keys) != len(set(plan_keys)):
+        errors.append("tc-plan 同一文档内用例编号重复")
+    if plan_keys != list(source_cases):
+        errors.append("tc-plan 必须按文档顺序覆盖全部阶段四用例")
+    for key, case in resolved_cases:
+        document_path, case_id = key
+        source = source_cases.get(key)
         if source is None:
             continue
+        reference = case_ref(document_path, case_id)
         if case.get("sourceDigest") != source.get("sourceDigest"):
-            errors.append(f"{case_id} 来源步骤或预期在编译后发生变化")
+            errors.append(f"{reference} 来源步骤或预期在编译后发生变化")
         browser = case.get("browser")
         blocked_reason = str(case.get("blockedReason") or "").strip()
         if not isinstance(browser, list) or (not browser and not blocked_reason):
-            errors.append(f"{case_id} 缺少 browser 动作或 blockedReason")
-        for key in ("fixtures", "apiAssertions", "dbAssertions"):
-            if not isinstance(case.get(key), list):
-                errors.append(f"{case_id}.{key} 必须是数组")
+            errors.append(f"{reference} 缺少 browser 动作或 blockedReason")
+        for field in ("fixtures", "apiAssertions", "dbAssertions"):
+            if not isinstance(case.get(field), list):
+                errors.append(f"{reference}.{field} 必须是数组")
     return errors
 
 

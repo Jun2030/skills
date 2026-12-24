@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +152,7 @@ V6_EXTENSION_KEYS = {
 }
 V6_TC_CASE_KEYS = {
     "id",
+    "documentPath",
     "priority",
     "title",
     "requirements",
@@ -626,6 +628,12 @@ def _check_relative_path(value: str) -> bool:
     return ".." not in parts
 
 
+def _check_evidence_path(value: Any, kind: str) -> bool:
+    if not _is_nonempty_str(value) or not _check_relative_path(str(value)):
+        return False
+    return bool(re.fullmatch(rf"\.data/evidence/{kind}/.+", str(value)))
+
+
 def _scan_sensitive(value: Any, path: str, errors: list[str]) -> None:
     if isinstance(value, str):
         for pattern in SENSITIVE_PATTERNS:
@@ -931,11 +939,7 @@ def _validate_execution_extension(
                 evidence_path = evidence.get("evidencePath")
                 kind = path.rsplit(".", 1)[-1]
                 expected_prefix = f".data/evidence/{kind}/"
-                if (
-                    not _is_nonempty_str(evidence_path)
-                    or not _check_relative_path(str(evidence_path))
-                    or not str(evidence_path).replace("\\", "/").startswith(expected_prefix)
-                ):
+                if not _check_evidence_path(evidence_path, kind):
                     errors.append(
                         f"{path}.evidence.evidencePath: must be under {expected_prefix}"
                     )
@@ -1084,11 +1088,7 @@ def _validate_ut_data(
         if not _is_nonempty_str(module.get("record")):
             errors.append(f"{prefix}.record: must be a non-empty string")
         evidence_path = module.get("evidencePath")
-        if (
-            not _is_nonempty_str(evidence_path)
-            or not _check_relative_path(str(evidence_path))
-            or not str(evidence_path).replace("\\", "/").startswith(".data/evidence/ut/")
-        ):
+        if not _check_evidence_path(evidence_path, "ut"):
             errors.append(f"{prefix}.evidencePath: must be under .data/evidence/ut/")
 
         actual = module.get("actual")
@@ -1274,11 +1274,7 @@ def _validate_tc_data(
     if not isinstance(prefix, str) or not re.fullmatch(r"RV6-[A-Za-z0-9._-]+-$", prefix):
         errors.append("tcData.objectPrefix: must match RV6-<run-id>-")
     evidence_path = data.get("evidencePath")
-    if (
-        not _is_nonempty_str(evidence_path)
-        or not _check_relative_path(str(evidence_path))
-        or not str(evidence_path).replace("\\", "/").startswith(".data/evidence/tc/")
-    ):
+    if not _check_evidence_path(evidence_path, "tc"):
         errors.append("tcData.evidencePath: must be under .data/evidence/tc/")
     if data.get("directWrites") != 0:
         errors.append("tcData.directWrites: must be 0; test data may only be created through APIs")
@@ -1291,6 +1287,7 @@ def _validate_tc_data(
 
     docs = data.get("stage4Documents")
     docs_total = 0
+    stage4_doc_paths: set[str] = set()
     if not isinstance(docs, list) or not docs:
         errors.append("tcData.stage4Documents: must be a non-empty array")
         docs = []
@@ -1310,6 +1307,7 @@ def _validate_tc_data(
                 errors.append(f"{doc_prefix}.path: duplicate stage4 document")
             else:
                 seen_paths.add(str(path))
+                stage4_doc_paths.add(str(path))
             count = doc.get("caseCount")
             if not _is_int(count) or count < 0:
                 errors.append(f"{doc_prefix}.caseCount: must be a non-negative integer")
@@ -1333,7 +1331,7 @@ def _validate_tc_data(
     if _is_int(data.get("totalCases")) and len(cases) != data.get("totalCases"):
         errors.append("tcData.cases: length must equal totalCases")
     status_counts = {status: 0 for status in V6_TC_STATUSES}
-    seen_ids: set[str] = set()
+    seen_case_keys: set[tuple[str, str]] = set()
     for index, case in enumerate(cases):
         prefix = f"tcData.cases[{index}]"
         if not isinstance(case, dict):
@@ -1347,12 +1345,29 @@ def _validate_tc_data(
         if extra:
             errors.append(f"{prefix}: unexpected fields: {', '.join(extra)}")
         case_id = case.get("id")
+        document_path = case.get("documentPath")
+        document_path_ok = (
+            _is_nonempty_str(document_path)
+            and _check_relative_path(str(document_path))
+        )
+        if not document_path_ok:
+            errors.append(
+                f"{prefix}.documentPath: must be a relative repository path"
+            )
+        elif stage4_doc_paths and str(document_path) not in stage4_doc_paths:
+            errors.append(
+                f"{prefix}.documentPath: must match a stage4Documents path"
+            )
         if not isinstance(case_id, str) or not re.fullmatch(r"TC-\d{3,}", case_id):
             errors.append(f"{prefix}.id: must match TC-NNN")
-        elif case_id in seen_ids:
-            errors.append(f"{prefix}.id: duplicate {case_id}")
-        else:
-            seen_ids.add(case_id)
+        elif document_path_ok:
+            case_key = (str(document_path), case_id)
+            if case_key in seen_case_keys:
+                errors.append(
+                    f"{prefix}.id: duplicate {case_id} in {document_path}"
+                )
+            else:
+                seen_case_keys.add(case_key)
         if case.get("priority") not in {"P0", "P1", "P2", "P3"}:
             errors.append(f"{prefix}.priority: must be P0-P3")
         for field in ("title", "data", "duration", "evidence"):
@@ -1512,6 +1527,7 @@ def _validate_tc_against_plan(
         [
             {
                 "id": case.get("id"),
+                "documentPath": case.get("documentPath"),
                 "priority": case.get("priority"),
                 "title": case.get("title"),
                 "requirements": case.get("requirements"),
@@ -1525,6 +1541,7 @@ def _validate_tc_against_plan(
     plan_case_rows = [
         {
             "id": case.get("id"),
+            "documentPath": case.get("documentPath"),
             "priority": case.get("priority"),
             "title": case.get("title"),
             "requirements": case.get("requirements"),
@@ -1533,7 +1550,8 @@ def _validate_tc_against_plan(
     ]
     if plan_case_rows != actual_case_rows:
         errors.append(
-            "tcData.cases: does not match tc-plan ids, order, priority, title and requirements"
+            "tcData.cases: does not match tc-plan documentPath, ids, order, "
+            "priority, title and requirements"
         )
 
     if manifest is None:
@@ -1585,14 +1603,20 @@ def _validate_tc_against_plan(
                 "does not match the current stage-4 document"
             )
 
-    parsed_cases_by_id = {
-        str(case.get("id") or ""): case
-        for case in parsed.get("cases") or []
-        if isinstance(case, dict)
-    }
+    parsed_cases_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for case in parsed.get("cases") or []:
+        if not isinstance(case, dict):
+            continue
+        document_path = str(case.get("documentPath") or "").replace("\\", "/")
+        parsed_cases_by_key[
+            (document_path, str(case.get("id") or ""))
+        ] = case
     for index, plan_case in enumerate(plan_cases):
         case_id = str(plan_case.get("id") or "")
-        source_case = parsed_cases_by_id.get(case_id)
+        case_document_path = str(plan_case.get("documentPath") or "").replace(
+            "\\", "/"
+        )
+        source_case = parsed_cases_by_key.get((case_document_path, case_id))
         if source_case is None:
             continue
         mismatched = [
@@ -1680,6 +1704,12 @@ def validate_report_data(
             if not isinstance(item, dict):
                 errors.append(f"meta.requirements[{index}]: must be an object")
                 continue
+            extra_requirement_fields = sorted(set(item) - {"id", "title"})
+            if extra_requirement_fields:
+                errors.append(
+                    f"meta.requirements[{index}]: unexpected fields: "
+                    f"{', '.join(extra_requirement_fields)}"
+                )
             req_id = str(item.get("id") or "")
             title = item.get("title")
             if not req_id.isdigit():
@@ -2268,15 +2298,45 @@ def render_scope_summary(data: dict[str, Any]) -> str:
     return _scope_summary(data["meta"].get("scopeGroups") or [])
 
 
+def _round_half_up_1(value: Any) -> Decimal | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        return None
+    rounded = Decimal(str(numeric)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return Decimal("0.0") if rounded == 0 else rounded
+
+
+def _count_rate(covered: Any, total: Any) -> float | None:
+    if (
+        isinstance(covered, (int, float))
+        and not isinstance(covered, bool)
+        and isinstance(total, (int, float))
+        and not isinstance(total, bool)
+        and total > 0
+    ):
+        return float(covered) / float(total) * 100
+    return None
+
+
 def _rate_text(value: Any) -> str:
-    return f"{float(value):.1f}%" if _is_rate(value) else "—"
+    if not _is_rate(value):
+        return "—"
+    rounded = _round_half_up_1(value)
+    return "—" if rounded is None else f"{rounded:.1f}%"
 
 
 def _delta_text(current: Any, base: Any) -> str:
     if not _is_rate(current) or not _is_rate(base):
         return "—"
-    delta = float(current) - float(base)
-    return f"{delta:+.1f}%"
+    rounded = _round_half_up_1(float(current) - float(base))
+    if rounded is None:
+        return "—"
+    if rounded == 0:
+        return "0.0%"
+    sign = "+" if rounded > 0 else ""
+    return f"{sign}{rounded:.1f}%"
 
 
 def _execution_status_label(status: Any) -> str:
@@ -2366,7 +2426,10 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
         ("行覆盖率", "line", "行"),
         ("分支覆盖率", "branch", "分支"),
     ):
-        current_rate = aggregate.get(f"{prefix}Rate")
+        current_rate = _count_rate(
+            aggregate.get(f"{prefix}Covered"),
+            aggregate.get(f"{prefix}Total"),
+        )
         base_rate = (baseline.get("main") or {}).get(f"{prefix}Rate")
         previous_rate = (previous.get("main") or {}).get(f"{prefix}Rate")
         lines.append(
@@ -2415,8 +2478,14 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
                     _table_cell(
                         f"{module['record']} · {module['evidencePath']}"
                     ),
-                    _rate_text(actual.get("lineRate")),
-                    _rate_text(actual.get("branchRate")),
+                    _rate_text(
+                        _count_rate(actual.get("lineCovered"), actual.get("lineTotal"))
+                    ),
+                    _rate_text(
+                        _count_rate(
+                            actual.get("branchCovered"), actual.get("branchTotal")
+                        )
+                    ),
                     str(tests["total"]),
                     f"{tests['passed']} / {tests['failed']}",
                     _table_cell(tests["duration"]),
@@ -2448,6 +2517,25 @@ def _tc_case_owner_label(case: dict[str, Any], meta: dict[str, Any]) -> str:
     return " / ".join(owners)
 
 
+def _tc_document_short_name(document_path: Any) -> str:
+    raw = str(document_path or "").replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1]
+    name = re.sub(r"\.md$", "", base, flags=re.IGNORECASE)
+    suffix_index = name.find("-阶段四-测试用例文档")
+    if suffix_index >= 0:
+        name = name[:suffix_index]
+    return name or base or raw or "未标注文档"
+
+
+def _tc_has_cross_document_duplicate_ids(cases: list[dict[str, Any]]) -> bool:
+    docs_by_id: dict[str, set[str]] = {}
+    for case in cases:
+        docs_by_id.setdefault(str(case.get("id") or ""), set()).add(
+            str(case.get("documentPath") or "")
+        )
+    return any(len(docs) > 1 for docs in docs_by_id.values())
+
+
 def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     lines = ["## 04 TC 真实执行", ""]
     execution = data["execution"]["tc"]
@@ -2477,6 +2565,18 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
         f"{tc['notRun']} 未执行" if tc["notRun"] else "",
     ]
     extra = [item for item in extra if item]
+    tc_cases = tc["cases"]
+    has_doc_column = _tc_has_cross_document_duplicate_ids(tc_cases)
+    tc_header = (
+        "| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |"
+        if has_doc_column
+        else "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |"
+    )
+    tc_divider = (
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        if has_doc_column
+        else "| --- | --- | --- | --- | --- | --- | --- | --- |"
+    )
     lines.extend(
         [
             "### 执行范围与结果",
@@ -2487,7 +2587,7 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             "| --- | --- |",
             f"| 阶段四文档 | {tc['stage4Docs']} 份 · {tc['plannedCases']} 条用例 |",
             f"| 用例总数 | {tc['totalCases']} 条（无优先级筛选） |",
-            f"| TC 通过率 | **{rate:.1f}%** · {tc['passed']} 通过 / {tc['failed']} 失败"
+            f"| TC 通过率 | **{_rate_text(rate)}** · {tc['passed']} 通过 / {tc['failed']} 失败"
             + (f" / {' / '.join(extra)}" if extra else "")
             + " |",
             f"| API 造数 | {tc['apiCapabilities']} 个 API · 创建 {created} 个对象 · "
@@ -2500,8 +2600,8 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             "",
             "### 用例执行明细",
             "",
-            "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            tc_header,
+            tc_divider,
         ]
     )
     status_label = {
@@ -2516,27 +2616,25 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
         "blocked": "执行前置未满足，未形成有效断言",
         "not_run": "本次未进入执行",
     }
-    for case in tc["cases"]:
+    for case in tc_cases:
         status = case["status"]
         note = case.get("note") or default_notes[status]
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    _table_cell(case["id"]),
-                    _table_cell(" / ".join(case["requirements"])),
-                    _table_cell(case["priority"]),
-                    _table_cell(f"{case['title']}；{note}"),
-                    _table_cell(_tc_case_owner_label(case, meta)),
-                    _table_cell(case["data"]),
-                    status_label[status],
-                    _table_cell(
-                        f"{case['evidence']} · {case['duration']}"
-                    ),
-                ]
-            )
-            + " |"
-        )
+        row_cells = [
+            _table_cell(case["id"]),
+            *(
+                [_table_cell(_tc_document_short_name(case.get("documentPath")))]
+                if has_doc_column
+                else []
+            ),
+            _table_cell(" / ".join(case["requirements"])),
+            _table_cell(case["priority"]),
+            _table_cell(f"{case['title']}；{note}"),
+            _table_cell(_tc_case_owner_label(case, meta)),
+            _table_cell(case["data"]),
+            status_label[status],
+            _table_cell(f"{case['evidence']} · {case['duration']}"),
+        ]
+        lines.append("| " + " | ".join(row_cells) + " |")
     lines.append("")
     return lines
 
@@ -2561,8 +2659,8 @@ def render_markdown(data: dict[str, Any]) -> str:
     if ut_execution["status"] == "COMPLETED" and isinstance(data.get("utData"), dict):
         ut_aggregate = data["utData"]["aggregate"]
         ut_summary = (
-            f"行 {_rate_text(ut_aggregate.get('lineRate'))} · "
-            f"分支 {_rate_text(ut_aggregate.get('branchRate'))}"
+            f"行 {_rate_text(_count_rate(ut_aggregate.get('lineCovered'), ut_aggregate.get('lineTotal')))} · "
+            f"分支 {_rate_text(_count_rate(ut_aggregate.get('branchCovered'), ut_aggregate.get('branchTotal')))}"
         )
         ut_note = (
             f"{len(data['utData']['modules'])} 个模块 · "
@@ -2576,7 +2674,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         tc = data["tcData"]
         if tc["totalCases"]:
             tc_rate = tc["passed"] / tc["totalCases"] * 100
-            tc_summary = f"{tc_rate:.1f}%"
+            tc_summary = _rate_text(tc_rate)
             tc_note = (
                 f"{tc['totalCases']} 条用例 · {tc['passed']} 通过 · "
                 f"{tc['failed']} 失败"

@@ -171,6 +171,7 @@ def make_tc_data() -> dict:
         "cases": [
             {
                 "id": "TC-001",
+                "documentPath": DOC_PATH,
                 "priority": "P0",
                 "title": "正常创建后列表可见",
                 "requirements": ["4187"],
@@ -181,6 +182,7 @@ def make_tc_data() -> dict:
             },
             {
                 "id": "TC-002",
+                "documentPath": DOC_PATH,
                 "priority": "P1",
                 "title": "重复提交返回明确提示",
                 "requirements": ["4187"],
@@ -299,6 +301,7 @@ def build_valid_tc_plan(
             "cases": [
                 {
                     "id": "TC-001",
+                    "documentPath": DOC_PATH,
                     "browser": [
                         {"type": "goto", "path": "/warehouse/list"},
                         {"type": "assertText", "text": "创建成功"},
@@ -307,6 +310,7 @@ def build_valid_tc_plan(
                 },
                 {
                     "id": "TC-002",
+                    "documentPath": DOC_PATH,
                     "browser": [
                         {"type": "goto", "path": "/warehouse/list"},
                         {"type": "assertText", "text": "创建成功"},
@@ -697,6 +701,16 @@ class UtValidationTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
+    def test_rate_text_uses_half_up_rounding(self) -> None:
+        self.assertEqual(report._rate_text(6.25), "6.3%")
+        self.assertEqual(report._rate_text(6.24), "6.2%")
+        self.assertEqual(report._rate_text(None), "—")
+        self.assertEqual(report._delta_text(6.25, 3.75), "+2.5%")
+        self.assertEqual(report._delta_text(6.25, 7.5), "-1.3%")
+        self.assertEqual(report._delta_text(80.0, 80.0), "0.0%")
+        self.assertEqual(report._rate_text(report._count_rate(1, 29)), "3.4%")
+        self.assertIsNone(report._count_rate(0, 0))
+
     def test_history_uses_first_and_latest_matching_scope(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -891,6 +905,69 @@ class TcAndStateValidationTests(unittest.TestCase):
                     any(expected in error for error in errors),
                     errors,
                 )
+
+    def test_validation_matches_schema_for_requirement_fields_and_evidence_paths(
+        self,
+    ) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        manifest["execution"] = base["execution"]
+
+        def errors_for(candidate: dict) -> list[str]:
+            return report.validate_report_data(
+                candidate,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            )
+
+        extra_requirement = copy.deepcopy(base)
+        extra_requirement["meta"]["requirements"][0]["extra"] = "x"
+        self.assertTrue(
+            any(
+                "meta.requirements[0]: unexpected fields: extra" in error
+                for error in errors_for(extra_requirement)
+            )
+        )
+
+        for mutate, expected in (
+            (
+                lambda item: item["tcData"].update(evidencePath=".data/evidence/tc/"),
+                "tcData.evidencePath: must be under .data/evidence/tc/",
+            ),
+            (
+                lambda item: item["utData"]["modules"][0].update(
+                    evidencePath=".data/evidence/ut/"
+                ),
+                "utData.modules[0].evidencePath: must be under .data/evidence/ut/",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                self.assertTrue(
+                    any(expected in error for error in errors_for(candidate))
+                )
+
+        partial = copy.deepcopy(base)
+        partial["utData"] = None
+        partial["execution"]["ut"] = {
+            "requested": True,
+            "requestSource": "default",
+            "status": "PARTIAL",
+            "evidence": {
+                "summary": "已完成 1/2 个模块。",
+                "evidencePath": ".data/evidence/ut/",
+            },
+        }
+        manifest["execution"] = partial["execution"]
+        self.assertTrue(
+            any(
+                "execution.ut.evidence.evidencePath: must be under .data/evidence/ut/"
+                in error
+                for error in errors_for(partial)
+            )
+        )
 
     def test_shared_documents_may_carry_cross_requirement_ids(self) -> None:
         base, inputs = make_completed_report()
@@ -1173,6 +1250,102 @@ class RenderingAndRunnerTests(unittest.TestCase):
         self.assertIn("单测失败 1 项：入库导入失败 1 项。", markdown)
         self.assertNotIn("不形成需求级", markdown)
 
+    def test_tc_validation_allows_cross_document_duplicate_ids_by_document_path(
+        self,
+    ) -> None:
+        base, _ = make_completed_report()
+        second_doc = "docs/web_ai/仓储管理/复核/4201-阶段四-测试用例文档.md"
+        candidate = copy.deepcopy(base)
+        tc = candidate["tcData"]
+        tc["stage4Docs"] = 2
+        tc["plannedCases"] = 3
+        tc["totalCases"] = 3
+        tc["passed"] = 2
+        tc["stage4Documents"].append(
+            {
+                "name": Path(second_doc).name,
+                "path": second_doc,
+                "caseCount": 1,
+            }
+        )
+        extra_case = copy.deepcopy(tc["cases"][0])
+        extra_case["documentPath"] = second_doc
+        tc["cases"].append(extra_case)
+        self.assertEqual(report.validate_report_data(candidate), [])
+
+        bad_document = copy.deepcopy(candidate)
+        bad_document["tcData"]["cases"][0]["documentPath"] = "docs/other.md"
+        errors = report.validate_report_data(bad_document)
+        self.assertTrue(
+            any(
+                "documentPath: must match a stage4Documents path" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+        duplicate_in_document = copy.deepcopy(candidate)
+        duplicate_in_document["tcData"]["cases"][2]["documentPath"] = DOC_PATH
+        errors = report.validate_report_data(duplicate_in_document)
+        self.assertTrue(
+            any(
+                f"duplicate TC-001 in {DOC_PATH}" in error for error in errors
+            ),
+            errors,
+        )
+
+    def test_markdown_rates_use_counts_and_half_up_rounding(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        scope_key = base["utData"]["scopeKey"]
+        base["utData"]["aggregate"].update(
+            lineCovered=1,
+            lineTotal=16,
+            lineRate=6.25,
+            branchCovered=1,
+            branchTotal=16,
+            branchRate=6.25,
+        )
+        base["utData"]["modules"][0]["actual"].update(
+            lineCovered=1,
+            lineTotal=29,
+            lineRate=3.45,
+            branchCovered=1,
+            branchTotal=16,
+            branchRate=6.25,
+        )
+        base["utData"]["comparison"] = {
+            "baseline": {
+                "run": "run-baseline",
+                "finishedAt": "2026-12-18 16:20",
+                "scopeKey": scope_key,
+                "main": {"lineRate": 3.75, "branchRate": 7.5},
+                "modules": {
+                    "repo-a": {
+                        "actualLineRate": 3.75,
+                        "actualBranchRate": 7.5,
+                    }
+                },
+            },
+            "previous": None,
+        }
+        manifest["execution"] = base["execution"]
+        self.assertEqual(
+            report.validate_report_data(
+                base,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(base)
+        self.assertIn("| 行覆盖率 | 6.3% | +2.5% | — |", markdown)
+        self.assertIn("| 分支覆盖率 | 6.3% | -1.3% | — |", markdown)
+        self.assertIn("| 3.4% | 6.3% |", markdown)
+        self.assertNotIn("3.5%", markdown)
+        self.assertIn("行 6.3% · 分支 6.3%", markdown)
+
     def test_skipped_markdown_has_no_metrics(self) -> None:
         manifest, change_set, docs_index = build_inputs()
         execution = runner.build_execution_request(no_ut=True, no_tc=True)
@@ -1281,6 +1454,69 @@ class RenderingAndRunnerTests(unittest.TestCase):
         self.assertIn('"requirementKey":"4187"', html)
         self.assertIn('id="utContent"', html)
         self.assertIn('id="tcExplorer"', html)
+
+    def test_markdown_tc_detail_adds_document_column_only_for_cross_document_duplicates(
+        self,
+    ) -> None:
+        self.assertEqual(
+            report._tc_document_short_name(
+                "docs/a/4184-4189-4190-阶段四-测试用例文档.md"
+            ),
+            "4184-4189-4190",
+        )
+        self.assertEqual(report._tc_document_short_name("docs/a/custom.md"), "custom")
+
+        base, _ = make_completed_report()
+        original = report.render_markdown(base)
+        self.assertIn(
+            "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
+            original,
+        )
+        self.assertNotIn("归属文档", original)
+
+        second_doc = "docs/web_ai/仓储管理/复核/4201-阶段四-测试用例文档.md"
+        duplicated = copy.deepcopy(base)
+        tc = duplicated["tcData"]
+        tc["stage4Docs"] = 2
+        tc["plannedCases"] = 3
+        tc["totalCases"] = 3
+        tc["passed"] = 2
+        tc["stage4Documents"].append(
+            {
+                "name": Path(second_doc).name,
+                "path": second_doc,
+                "caseCount": 1,
+            }
+        )
+        extra_case = copy.deepcopy(tc["cases"][0])
+        extra_case["documentPath"] = second_doc
+        tc["cases"].append(extra_case)
+
+        markdown = report.render_markdown(duplicated)
+        self.assertIn(
+            "| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
+            markdown,
+        )
+        self.assertIn("| TC-001 | 4187 | 4187 | P0 |", markdown)
+        self.assertIn("| TC-002 | 4187 | 4187 | P1 |", markdown)
+        self.assertIn("| TC-001 | 4201 | 4187 | P0 |", markdown)
+        self.assertIn(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            markdown,
+        )
+
+    def test_html_template_supports_full_document_column_for_duplicate_ids(
+        self,
+    ) -> None:
+        data, _ = make_completed_report()
+        html = report.render_html(data)
+        self.assertIn("function tcDocShortNameV6", html)
+        self.assertIn("function tcDuplicateIdSetV6", html)
+        self.assertIn('tc-cases-table${hasDocColumn ? \' has-doc-col\' : \'\'}', html)
+        self.assertIn("<th>归属文档</th>", html)
+        self.assertIn('hasDocColumn ? `<td><span class="tc-doc-name"', html)
+        self.assertNotIn("duplicateIds.has(item.id)", html)
+        self.assertIn(".tc-cases-table.has-doc-col{min-width:1160px}", html)
 
     def test_html_injects_report_data_after_css_and_js_assets(self) -> None:
         data, _ = make_completed_report()
@@ -1584,6 +1820,8 @@ class ReportAuthenticityTests(unittest.TestCase):
             bad_docs["tcData"]["stage4Documents"][0]["path"] = (
                 "docs/other/4187-阶段四-测试用例文档.md"
             )
+            for case in bad_docs["tcData"]["cases"]:
+                case["documentPath"] = "docs/other/4187-阶段四-测试用例文档.md"
             errors = report.validate_report_data(
                 bad_docs,
                 manifest=validation_manifest,
@@ -1797,6 +2035,121 @@ class ReportAuthenticityTests(unittest.TestCase):
                         any(expected in error for error in errors),
                         errors,
                     )
+
+    def test_tc_plan_cross_validation_supports_cross_document_duplicate_ids(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            second_doc = "docs/web_ai/仓储管理/复核/4201-阶段四-测试用例文档.md"
+            for doc_path in (DOC_PATH, second_doc):
+                path = snapshot / doc_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(stage4_document_text(), encoding="utf-8")
+
+            manifest, change_set, docs_index = build_inputs(
+                sekeuitest_snapshot=snapshot
+            )
+            docs_index["documents"].append(
+                {
+                    "stage": "阶段四-测试用例",
+                    "name": Path(second_doc).name,
+                    "path": second_doc,
+                    "requirements": ["4187"],
+                }
+            )
+            parsed = stage4.parse_stage4_documents(
+                snapshot,
+                [{"path": DOC_PATH}, {"path": second_doc}],
+                ["4187"],
+            )
+            self.assertTrue(parsed["valid"], parsed["errors"])
+            plan = stage4.compile_tc_plan(
+                parsed=parsed,
+                actions_payload={
+                    "schemaVersion": "6.0",
+                    "cases": [
+                        {
+                            "id": case_id,
+                            "documentPath": doc_path,
+                            "browser": [
+                                {"type": "assertText", "text": "创建成功"}
+                            ],
+                            "dataSummary": "API · 1 个对象",
+                        }
+                        for doc_path in (DOC_PATH, second_doc)
+                        for case_id in ("TC-001", "TC-002")
+                    ],
+                },
+                run_id=RUN_ID,
+                requirement_key_value="4187",
+                generated_at="2026-12-22 16:00",
+                object_prefix=f"RV6-{RUN_ID}-",
+                session_name="rv6-session-01",
+            )
+
+            execution = {
+                "ut": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "COMPLETED",
+                },
+                "tc": {
+                    "requested": True,
+                    "requestSource": "default",
+                    "status": "COMPLETED",
+                },
+            }
+            manifest["execution"] = copy.deepcopy(execution)
+            tc_data = make_tc_data()
+            tc_data.update(
+                stage4Docs=2,
+                plannedCases=4,
+                totalCases=4,
+                passed=4,
+                failed=0,
+                blocked=0,
+                notRun=0,
+            )
+            tc_data["stage4Documents"] = [
+                {
+                    "name": Path(doc_path).name,
+                    "path": doc_path,
+                    "caseCount": 2,
+                }
+                for doc_path in (DOC_PATH, second_doc)
+            ]
+            base_cases = copy.deepcopy(tc_data["cases"])
+            tc_data["cases"] = []
+            for doc_path in (DOC_PATH, second_doc):
+                for base_case in base_cases:
+                    case = copy.deepcopy(base_case)
+                    case["documentPath"] = doc_path
+                    case["status"] = "passed"
+                    case.pop("note", None)
+                    tc_data["cases"].append(case)
+            data = report.build_report_data(
+                manifest,
+                change_set,
+                docs_index,
+                [],
+                "Asia/Shanghai",
+                "2026-12-22 16:00",
+                execution=execution,
+                ut_data=make_ut_data(manifest, docs_index),
+                tc_data=tc_data,
+            )
+            self.assertEqual(
+                report.validate_report_data(
+                    data,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                    tc_plan=plan,
+                ),
+                [],
+            )
 
     def test_publish_rejects_tampered_rendered_html_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

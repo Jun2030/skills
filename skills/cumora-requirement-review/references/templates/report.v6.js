@@ -49,15 +49,31 @@ function resolvedComparisonV6(){
 function hasRateV6(value){
   return typeof value === 'number' && Number.isFinite(value);
 }
+function roundRate1V6(value){
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  const text = String(Math.abs(num));
+  if (text.includes('e')) return Math.round(num * 10) / 10;
+  const [whole, fraction = ''] = text.split('.');
+  const digits = (fraction + '00').slice(0, 2);
+  let scaled = Number(whole) * 10 + Number(digits[0]);
+  if (Number(digits[1]) >= 5) scaled += 1;
+  const rounded = scaled / 10;
+  return num < 0 ? -rounded : rounded;
+}
+function pctTextV6(value){
+  const rounded = roundRate1V6(value);
+  return rounded === null ? '—' : `${rounded.toFixed(1)}%`;
+}
 function rateFromCountsV6(covered, total){
   const numerator = Number(covered);
   const denominator = Number(total);
   if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) return null;
-  return Number((numerator / denominator * 100).toFixed(1));
+  return numerator / denominator * 100;
 }
 function deltaValueV6(current, base){
   if (!hasRateV6(current) || !hasRateV6(base)) return null;
-  return Number((Number(current) - Number(base)).toFixed(1));
+  return roundRate1V6(Number(current) - Number(base));
 }
 function deltaTextV6(current, base){
   const value = deltaValueV6(current, base);
@@ -89,8 +105,8 @@ function deltaInlineV6(current, base, kind){
 function comparisonHistoryMetaV6(metricKey){
   const state = resolvedComparisonV6();
   const items = [];
-  if (hasRateV6(state.baseline?.main?.[metricKey])) items.push(`首次跑完 ${Number(state.baseline.main[metricKey]).toFixed(1)}%`);
-  if (hasRateV6(state.previous?.main?.[metricKey])) items.push(`上次跑完 ${Number(state.previous.main[metricKey]).toFixed(1)}%`);
+  if (hasRateV6(state.baseline?.main?.[metricKey])) items.push(`首次跑完 ${pctTextV6(state.baseline.main[metricKey])}`);
+  if (hasRateV6(state.previous?.main?.[metricKey])) items.push(`上次跑完 ${pctTextV6(state.previous.main[metricKey])}`);
   return items.length ? `<div class="v6-core-metric-history"><span>${items.join(' · ')}</span></div>` : '';
 }
 function stateMetaV6(extension){
@@ -139,7 +155,7 @@ function tcSummaryV6(tc){
     priority.total += 1;
     priority[meta.key] += 1;
   });
-  summary.rate = summary.total > 0 ? Number((summary.passed / summary.total * 100).toFixed(1)) : null;
+  summary.rate = summary.total > 0 ? summary.passed / summary.total * 100 : null;
   return summary;
 }
 function utAggregateViewV6(){
@@ -192,9 +208,9 @@ function enhanceSummaryV6(scenario){
       const aggregate = utAggregateViewV6();
       const modules = REPORT_V6.utData.modules || [];
       if (hasRateV6(aggregate.lineRate)) {
-        const branchText = hasRateV6(aggregate.branchRate) ? `分支 ${aggregate.branchRate.toFixed(1)}% · ` : '分支无可统计代码 · ';
+        const branchText = hasRateV6(aggregate.branchRate) ? `分支 ${pctTextV6(aggregate.branchRate)} · ` : '分支无可统计代码 · ';
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
-          <div class="summary-value">${aggregate.lineRate.toFixed(1)}<small>% · 行</small></div>
+          <div class="summary-value">${pctTextV6(aggregate.lineRate)}<small> · 行</small></div>
           <span class="summary-note">${branchText}${modules.length} 个模块执行完成</span>`;
       } else {
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
@@ -212,7 +228,7 @@ function enhanceSummaryV6(scenario){
           summary.other ? `${summary.other} 待确认` : ''
         ].filter(Boolean);
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
-          <div class="summary-value">${summary.rate.toFixed(1)}<small>% · 通过率</small></div>
+          <div class="summary-value">${pctTextV6(summary.rate)}<small> · 通过率</small></div>
           <span class="summary-note">${summary.total} 条用例 · ${summary.passed} 通过 · ${summary.failed} 失败${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`;
       } else {
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
@@ -290,9 +306,9 @@ function renderUTChartV6(){
   ];
   host.innerHTML = metrics.map(item => {
     const current = item.current;
-    const tipLines = [hasRateV6(current) ? `${item.label} ${current.toFixed(1)}%` : `${item.label}：无可统计${item.unit}`];
-    if (hasRateV6(current) && hasRateV6(item.baseline)) tipLines.push(`首次跑完 ${item.baseline.toFixed(1)}% · 较基线 ${deltaTextV6(current, item.baseline)}`);
-    if (hasRateV6(current) && hasRateV6(item.previous)) tipLines.push(`上次跑完 ${item.previous.toFixed(1)}% · 较上次 ${deltaTextV6(current, item.previous)}`);
+    const tipLines = [hasRateV6(current) ? `${item.label} ${pctTextV6(current)}` : `${item.label}：无可统计${item.unit}`];
+    if (hasRateV6(current) && hasRateV6(item.baseline)) tipLines.push(`首次跑完 ${pctTextV6(item.baseline)} · 较基线 ${deltaTextV6(current, item.baseline)}`);
+    if (hasRateV6(current) && hasRateV6(item.previous)) tipLines.push(`上次跑完 ${pctTextV6(item.previous)} · 较上次 ${deltaTextV6(current, item.previous)}`);
     tipLines.push(`${Number(item.covered || 0)} / ${Number(item.total || 0)} ${item.unit}被覆盖`);
     const tip = tipLines.join('\n');
     const markers = [
@@ -305,7 +321,7 @@ function renderUTChartV6(){
         <div class="v6-cov-track"><i class="v6-cov-fill" style="width:${hasRateV6(current) ? current : 0}%"></i>${markers}</div>
         <div class="v6-cov-caption">${hasRateV6(current) ? `${item.covered} / ${item.total} ${esc(item.unit)}被覆盖` : `无可统计${esc(item.unit)}`}</div>
       </div>
-      <div class="v6-cov-value">${hasRateV6(current) ? `${current.toFixed(1)}%` : '—'}</div>
+      <div class="v6-cov-value">${hasRateV6(current) ? pctTextV6(current) : '—'}</div>
     </div>`;
   }).join('');
   const legend = document.getElementById('utChartLegend');
@@ -338,7 +354,7 @@ function renderTCChartV6(){
     const meta = key === 'notRun' ? V6_TC_STATUS.not_run : V6_TC_STATUS[key];
     const length = circumference * count / summary.total;
     const priorityText = ['P0', 'P1', 'P2', 'P3'].map(req => `${req} ${summary.byPriority[req][key]}`).join(' · ');
-    const tip = `${meta.label} · ${count} 条\n占全部用例 ${(count / summary.total * 100).toFixed(1)}%\n${priorityText}`;
+    const tip = `${meta.label} · ${count} 条\n占全部用例 ${pctTextV6(count / summary.total * 100)}\n${priorityText}`;
     const segment = `<circle class="v6-donut-seg ${meta.tone}" cx="62" cy="62" r="${radius}" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}" stroke-dasharray="${length.toFixed(2)} ${(circumference - length).toFixed(2)}" stroke-dashoffset="${(-offsetLength).toFixed(2)}"></circle>`;
     offsetLength += length;
     return segment;
@@ -348,11 +364,11 @@ function renderTCChartV6(){
   );
   host.innerHTML = `
     <div class="v6-donut-wrap">
-      <svg class="v6-donut" viewBox="0 0 124 124" aria-label="TC 通过率 ${rate.toFixed(1)}%">
+      <svg class="v6-donut" viewBox="0 0 124 124" aria-label="TC 通过率 ${pctTextV6(rate)}">
         <circle class="v6-donut-track" cx="62" cy="62" r="${radius}"></circle>
         ${segments}
       </svg>
-      <div class="v6-donut-center"><b>${rate.toFixed(1)}%</b><span>TC通过率</span></div>
+      <div class="v6-donut-center"><b>${pctTextV6(rate)}</b><span>TC通过率</span></div>
     </div>
     <div class="v6-tc-breakdown">
       <div class="v6-tc-status-row">
@@ -360,7 +376,7 @@ function renderTCChartV6(){
           const meta = key === 'notRun' ? V6_TC_STATUS.not_run : V6_TC_STATUS[key];
           const count = summary[key] || 0;
           const priorityText = ['P0', 'P1', 'P2', 'P3'].map(req => `${req} ${summary.byPriority[req][key]}`).join(' · ');
-          const tip = `${meta.label} · ${count} 条\n占全部用例 ${summary.total ? (count / summary.total * 100).toFixed(1) : '0.0'}%\n${priorityText}`;
+          const tip = `${meta.label} · ${count} 条\n占全部用例 ${summary.total ? pctTextV6(count / summary.total * 100) : '0.0%'}\n${priorityText}`;
           return `<div class="v6-tc-status ${meta.tone === 'unexecuted' ? 'unexecuted' : meta.tone}" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}"><span>${esc(meta.label)}</span><b>${count}</b></div>`;
         }).join('')}
       </div>
@@ -381,7 +397,7 @@ function renderTCChartV6(){
           return `<div class="v6-priority-item" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
             <span class="pri-label"><i style="background:${colors[key]}"></i>${key}</span>
             <b>${item.passed}/${item.total}</b>
-            <small>${problemParts.length ? problemParts.join(' · ') : '全部通过'}</small>
+            <small>${item.total === 0 ? '暂无用例' : problemParts.length ? problemParts.join(' · ') : '全部通过'}</small>
           </div>`;
         }).join('')}
       </div>
@@ -508,8 +524,8 @@ function renderUTV6(scenario){
     return `<tr>
       <td><b>${esc(module.name)}</b><span class="v6-case-note">${esc(module.sublabel)}</span></td>
       <td><span class="v6-proof-record">${esc(module.record)}</span><span class="v6-case-note">${esc(module.evidencePath)}</span></td>
-      <td class="v6-module-coverage-cell"><b>${hasRateV6(lineRate) ? `${lineRate.toFixed(1)}%` : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.lineCovered || 0)}/${Number(module.actual?.lineTotal || 0)}</span>${lineDeltas.length ? `<br>${lineDeltas.join(' · ')}` : ''}</td>
-      <td class="v6-module-coverage-cell"><b>${hasRateV6(branchRate) ? `${branchRate.toFixed(1)}%` : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.branchCovered || 0)}/${Number(module.actual?.branchTotal || 0)}</span>${branchDeltas.length ? `<br>${branchDeltas.join(' · ')}` : ''}</td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(lineRate) ? pctTextV6(lineRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.lineCovered || 0)}/${Number(module.actual?.lineTotal || 0)}</span>${lineDeltas.length ? `<br>${lineDeltas.join(' · ')}` : ''}</td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(branchRate) ? pctTextV6(branchRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.branchCovered || 0)}/${Number(module.actual?.branchTotal || 0)}</span>${branchDeltas.length ? `<br>${branchDeltas.join(' · ')}` : ''}</td>
       <td>${testsTotal.toLocaleString()}</td>
       <td>${testsPassed.toLocaleString()} / <b style="${testsFailed ? 'color:var(--p0)' : ''}">${testsFailed}</b></td>
       <td>${esc(module.tests?.duration || '—')}</td>
@@ -525,7 +541,7 @@ function renderUTV6(scenario){
         ${statusPillV6(available ? 'done' : 'skipped', available ? '已采集' : '无可统计代码')}
       </div>
       <div class="v6-core-metric-value-row">
-        <div class="v6-core-metric-value">${available ? `${current.toFixed(1)}%` : '—'}</div>
+        <div class="v6-core-metric-value">${available ? pctTextV6(current) : '—'}</div>
         ${available ? deltaBadgeV6(current, params.baseline, 'baseline') : ''}
         ${available ? deltaBadgeV6(current, params.previous, 'previous') : ''}
       </div>
@@ -583,15 +599,17 @@ function renderPipelineV6(){
   const created = Number(d.createdObjects || 0);
   const retained = Number(d.retainedObjects ?? created);
   const removed = Math.max(0, created - retained);
+  const executed = summary.passed + summary.failed;
   const extraFailures = [
     summary.blocked ? `${summary.blocked} 阻塞` : '',
-    summary.notRun ? `${summary.notRun} 未执行` : ''
+    summary.notRun ? `${summary.notRun} 未执行` : '',
+    summary.other ? `${summary.other} 待确认` : ''
   ].filter(Boolean);
   return `<div class="v6-pipeline">
     <div class="v6-pipeline-step"><div class="v6-step-no">01 · 规范校验</div><h4>${d.stage4Docs} 份阶段四文档通过</h4><p>9 列 · TC-NNN · 版本日志 · ${summary.total} 条用例</p></div>
     <div class="v6-pipeline-step"><div class="v6-step-no">02 · 编译执行计划</div><h4>${summary.total} 条全部用例</h4><p>阶段四文档用例全量编译，不再按优先级筛选</p></div>
     <div class="v6-pipeline-step"><div class="v6-step-no">03 · API 造数</div><h4>${d.apiCapabilities} 个 API · ${created} 个对象</h4><p>测试业务对象仅通过 API 创建 · 保留 ${retained} · 移除 ${removed} · 直接写库 ${d.directWrites} 次</p></div>
-    <div class="v6-pipeline-step"><div class="v6-step-no">04 · ego-browser</div><h4>${summary.total} 条真实执行</h4><p>可见 TaskSpace · ${summary.passed} 通过 / ${summary.failed} 失败${extraFailures.length ? ` / ${extraFailures.join(' / ')}` : ''}</p></div>
+    <div class="v6-pipeline-step"><div class="v6-step-no">04 · ego-browser</div><h4>${executed} / ${summary.total} 条已执行</h4><p>可见 TaskSpace · ${summary.passed} 通过 / ${summary.failed} 失败${extraFailures.length ? ` / ${extraFailures.join(' / ')}` : ''}</p></div>
   </div>`;
 }
 function caseStatusLabelV6(status){
@@ -607,6 +625,27 @@ function tcCaseOwnersV6(item){
     label: owners.join(' / '),
     detail: item.requirements.map(req => `${req} ${ownerMap[req] || '未指定'}`).join(' · ')
   };
+}
+function tcDocShortNameV6(documentPath){
+  const base = String(documentPath || '').split('/').pop() || '';
+  const name = base.replace(/\.md$/i, '');
+  const suffix = '-阶段四-测试用例文档';
+  const index = name.indexOf(suffix);
+  const short = index >= 0 ? name.slice(0, index) : name;
+  return short || name || base || '未标注文档';
+}
+function tcDuplicateIdSetV6(cases){
+  const docsById = new Map();
+  cases.forEach(item => {
+    if (!item || !item.documentPath) return;
+    if (!docsById.has(item.id)) docsById.set(item.id, new Set());
+    docsById.get(item.id).add(item.documentPath);
+  });
+  return new Set(
+    [...docsById.entries()]
+      .filter(([, docs]) => docs.size > 1)
+      .map(([id]) => id)
+  );
 }
 function tcCaseMatchesV6(item){
   const state = tcExplorerStateV6;
@@ -625,6 +664,8 @@ function tcCaseMatchesV6(item){
     item.data,
     item.evidence,
     item.duration,
+    item.documentPath || '',
+    item.documentPath ? tcDocShortNameV6(item.documentPath) : '',
     item.requirements.join(' '),
     owner.label,
     owner.detail,
@@ -633,7 +674,10 @@ function tcCaseMatchesV6(item){
   return haystack.includes(query);
 }
 function renderCaseRowsV6(){
-  const cases = (REPORT_V6.tcData.cases || []).filter(tcCaseMatchesV6);
+  const allCases = REPORT_V6.tcData.cases || [];
+  const cases = allCases.filter(tcCaseMatchesV6);
+  const duplicateIds = tcDuplicateIdSetV6(allCases);
+  const hasDocColumn = duplicateIds.size > 0;
   return cases.map(item => {
     const owner = tcCaseOwnersV6(item);
     const status = caseMetaV6(item.status);
@@ -648,8 +692,9 @@ function renderCaseRowsV6(){
             : '实际结果与阶段四预期不一致';
     const resultNote = item.note || defaultNote;
     const noteClass = status.tone === 'pass' ? '' : ` ${status.tone === 'other' ? 'blocked' : status.tone}`;
-    return `<tr data-tc-case-id="${esc(item.id)}">
+    return `<tr data-tc-case-id="${esc(item.id)}" data-tc-document-path="${esc(item.documentPath || '')}">
       <td><span class="issue-id">${esc(item.id)}</span></td>
+      ${hasDocColumn ? `<td><span class="tc-doc-name" title="${esc(item.documentPath)}">${esc(tcDocShortNameV6(item.documentPath))}</span></td>` : ''}
       <td>${reqChips(item.requirements)}</td>
       <td>${sevBadge(item.priority)}</td>
       <td>
@@ -682,6 +727,8 @@ function renderTcExplorerResultV6(){
   const explorer = document.getElementById('tcExplorer');
   if (!explorer) return;
   const allCases = REPORT_V6.tcData.cases || [];
+  const duplicateIds = tcDuplicateIdSetV6(allCases);
+  const hasDocColumn = duplicateIds.size > 0;
   const cases = allCases.filter(tcCaseMatchesV6);
   const searchEl = explorer.querySelector('[data-tc-role="search"]');
   const requirementEl = explorer.querySelector('[data-tc-role="requirement"]');
@@ -706,9 +753,10 @@ function renderTcExplorerResultV6(){
   }
   bodyEl.innerHTML = `
     <div class="table-scroll tc-table-scroll">
-      <table class="data-table issues-table tc-cases-table">
+      <table class="data-table issues-table tc-cases-table${hasDocColumn ? ' has-doc-col' : ''}">
         <colgroup>
           <col class="col-case">
+          ${hasDocColumn ? '<col class="col-doc">' : ''}
           <col class="col-req">
           <col class="col-priority">
           <col class="col-title">
@@ -720,6 +768,7 @@ function renderTcExplorerResultV6(){
         <thead>
           <tr>
             <th>用例</th>
+            ${hasDocColumn ? '<th>归属文档</th>' : ''}
             <th>需求</th>
             <th>优先级</th>
             <th>场景与结果说明</th>
@@ -838,7 +887,7 @@ function renderTCV6(scenario){
     </div>
     <div class="subhead v6-tc-list-head">
       <h3>用例执行明细</h3>
-      <span>通过 ${summary.rate.toFixed(1)}% · 按执行状态、需求与优先级筛选</span>
+      <span>通过 ${pctTextV6(summary.rate)} · 按执行状态、需求与优先级筛选</span>
     </div>
     <article class="explorer v6-tc-explorer" id="tcExplorer">
       <div class="explorer-head">

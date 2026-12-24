@@ -581,6 +581,7 @@
       "additionalProperties": false,
       "required": [
         "id",
+        "documentPath",
         "priority",
         "title",
         "requirements",
@@ -591,6 +592,7 @@
       ],
       "properties": {
         "id": { "type": "string", "pattern": "^TC-[0-9]{3,}$" },
+        "documentPath": { "type": "string", "minLength": 1 },
         "priority": {
           "enum": ["P0", "P1", "P2", "P3"],
           "description": "P3 is retained for historical report compatibility; new stage-four documents allow P0-P2 only."

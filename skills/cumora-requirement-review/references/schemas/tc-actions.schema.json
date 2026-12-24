@@ -14,9 +14,10 @@
   "$defs": {
     "case": {
       "type": "object",
-      "required": ["id"],
+      "required": ["id", "documentPath"],
       "properties": {
         "id": { "type": "string", "pattern": "^TC-[0-9]{3,}$" },
+        "documentPath": { "type": "string", "minLength": 1 },
         "blockedReason": { "type": "string" },
         "fixtures": {
           "type": "array",

@@ -210,7 +210,12 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             "schemaVersion": "6.0",
             "runId": RUN_ID,
             "generatedAt": generated_at,
-            "cases": [{"id": "TC-001"}],
+            "cases": [
+                {
+                    "id": "TC-001",
+                    "documentPath": "docs/web/仓储/4187-阶段四-测试用例文档.md",
+                }
+            ],
         }
         plan_path = run_dir / "tc-plan.json"
         write_json(plan_path, plan)
@@ -340,6 +345,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                     "cases": [
                         {
                             "id": "TC-001",
+                            "documentPath": "docs/web/仓储/4187-阶段四-测试用例文档.md",
                             "fixtures": [],
                             "browser": [
                                 {"type": "goto", "path": "/warehouse/list"},
@@ -760,6 +766,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                     "cases": [
                         {
                             "id": "TC-001",
+                            "documentPath": "docs/web/仓储/4187-阶段四-测试用例文档.md",
                             "browser": [{"type": "click"}],
                         }
                     ],

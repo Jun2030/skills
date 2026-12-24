@@ -151,6 +151,8 @@
 | {{id}} | {{requirements_joined}} | {{priority}} | {{title}}；{{result_note}} | {{owner_label}} | {{data}} | {{status_label}} | {{evidence}} · {{duration}} |
 {{/each}}
 
+> 仅当同一 `TC-NNN` 出现在多份阶段四文档时，在“用例”后增加“归属文档”列，并整列填充每条用例的文档短名；不存在跨文档重名时保持 8 列。
+
 > 当 `execution.tc.status` 为 `SKIPPED_BY_USER`、`PARTIAL`、`FAILED` 或 `BLOCKED` 时，本节只展示状态、请求来源、原因、进度与已保留证据摘要（如有），不生成通过率、空图或伪造明细。阶段四规范不合格时保留 `DOC_SCHEMA_INVALID` 与具体错误，且只阻断 TC。
 
 ## 05 评审范围

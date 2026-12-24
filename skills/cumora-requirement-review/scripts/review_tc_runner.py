@@ -48,7 +48,12 @@ from review_evidence import (
     redact_sensitive_text as redact_evidence_text,
     redact_sensitive_value as redact_evidence_value,
 )
-from review_stage4 import load_json_file, parse_stage4_document
+from review_stage4 import (
+    case_ref,
+    load_json_file,
+    normalize_document_path,
+    parse_stage4_document,
+)
 from review_tc_env import (
     TcEnvironment,
     TcEnvironmentError,
@@ -194,14 +199,6 @@ def _validate_assert_text_target(target: str) -> None:
         raise PlanValidationError(
             "assertText.target 仅支持 CSS selector，不支持 ego-browser/Playwright 定位语法"
         )
-
-
-def _relative_safe_path(value: str) -> bool:
-    normalized = value.replace("\\", "/")
-    if not normalized or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        return False
-    parts = [part for part in normalized.split("/") if part not in ("", ".")]
-    return bool(parts) and all(part != ".." for part in parts)
 
 
 def validate_browser_action(action: Any) -> None:
@@ -450,7 +447,13 @@ def _normalize_requirement_list(values: Sequence[Any]) -> list[str] | None:
     return normalized
 
 
-def _validate_case_actions(case: Mapping[str, Any], case_id: str) -> list[str]:
+def _validate_case_actions(
+    case: Mapping[str, Any],
+    case_id: str,
+    *,
+    reference: str | None = None,
+) -> list[str]:
+    label = reference or case_id
     errors: list[str] = []
     fixtures = case.get("fixtures")
     browser = case.get("browser")
@@ -458,24 +461,24 @@ def _validate_case_actions(case: Mapping[str, Any], case_id: str) -> list[str]:
     db_assertions = case.get("dbAssertions")
     blocked_reason = case.get("blockedReason")
     if not isinstance(fixtures, list):
-        errors.append(f"PLAN_ACTION_INVALID: {case_id}.fixtures 必须是数组")
+        errors.append(f"PLAN_ACTION_INVALID: {label}.fixtures 必须是数组")
         fixtures = []
     if not isinstance(browser, list):
-        errors.append(f"PLAN_ACTION_INVALID: {case_id}.browser 必须是数组")
+        errors.append(f"PLAN_ACTION_INVALID: {label}.browser 必须是数组")
         browser = []
     if not isinstance(api_assertions, list):
-        errors.append(f"PLAN_ACTION_INVALID: {case_id}.apiAssertions 必须是数组")
+        errors.append(f"PLAN_ACTION_INVALID: {label}.apiAssertions 必须是数组")
         api_assertions = []
     if not isinstance(db_assertions, list):
-        errors.append(f"PLAN_ACTION_INVALID: {case_id}.dbAssertions 必须是数组")
+        errors.append(f"PLAN_ACTION_INVALID: {label}.dbAssertions 必须是数组")
         db_assertions = []
     if blocked_reason is not None and not isinstance(blocked_reason, str):
-        errors.append(f"PLAN_INVALID: {case_id}.blockedReason 必须是字符串")
+        errors.append(f"PLAN_INVALID: {label}.blockedReason 必须是字符串")
     if "dataSummary" in case and not isinstance(case.get("dataSummary"), str):
-        errors.append(f"PLAN_INVALID: {case_id}.dataSummary 必须是字符串")
+        errors.append(f"PLAN_INVALID: {label}.dataSummary 必须是字符串")
     if not browser and not str(blocked_reason or "").strip():
         errors.append(
-            f"PLAN_ACTION_INVALID: {case_id} 缺少 browser 动作且无 blockedReason"
+            f"PLAN_ACTION_INVALID: {label} 缺少 browser 动作且无 blockedReason"
         )
     if not str(blocked_reason or "").strip():
         has_browser_assertion = False
@@ -498,28 +501,28 @@ def _validate_case_actions(case: Mapping[str, Any], case_id: str) -> list[str]:
         )
         if not has_effective_assertion:
             errors.append(
-                f"PLAN_ACTION_INVALID: {case_id} 缺少有效断言且无 blockedReason"
+                f"PLAN_ACTION_INVALID: {label} 缺少有效断言且无 blockedReason"
             )
     for fixture in fixtures:
         try:
             validate_fixture(fixture)
         except PlanValidationError as exc:
-            errors.append(f"PLAN_ACTION_INVALID: {case_id}: {exc}")
+            errors.append(f"PLAN_ACTION_INVALID: {label}: {exc}")
     for action in browser:
         try:
             validate_browser_action(action)
         except PlanValidationError as exc:
-            errors.append(f"PLAN_ACTION_INVALID: {case_id}: {exc}")
+            errors.append(f"PLAN_ACTION_INVALID: {label}: {exc}")
     for assertion in api_assertions:
         try:
             validate_api_assertion(assertion)
         except PlanValidationError as exc:
-            errors.append(f"PLAN_ACTION_INVALID: {case_id}: {exc}")
+            errors.append(f"PLAN_ACTION_INVALID: {label}: {exc}")
     for assertion in db_assertions:
         try:
             validate_db_assertion(assertion)
         except PlanValidationError as exc:
-            errors.append(f"PLAN_ACTION_INVALID: {case_id}: {exc}")
+            errors.append(f"PLAN_ACTION_INVALID: {label}: {exc}")
     return errors
 
 
@@ -532,7 +535,19 @@ def validate_compiled_plan_actions(plan: Any) -> list[str]:
             errors.append(f"PLAN_INVALID: cases[{index}] 必须是对象")
             continue
         case_id = str(case.get("id") or f"cases[{index}]")
-        errors.extend(_validate_case_actions(case, case_id))
+        raw_document_path = case.get("documentPath")
+        document_path = ""
+        if not isinstance(raw_document_path, str) or not raw_document_path.strip():
+            errors.append(f"PLAN_INVALID: {case_id} 缺少 documentPath")
+        else:
+            try:
+                document_path = normalize_document_path(raw_document_path)
+            except ValueError as exc:
+                errors.append(f"PLAN_INVALID: {case_id} {exc}")
+        reference = (
+            case_ref(document_path, case_id) if document_path else case_id
+        )
+        errors.extend(_validate_case_actions(case, case_id, reference=reference))
     return errors
 
 
@@ -584,20 +599,24 @@ def validate_plan(
         cases = []
 
     parsed_cases: list[dict[str, Any]] = []
-    parsed_by_id: dict[str, dict[str, Any]] = {}
+    parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     seen_doc_paths: set[str] = set()
     total_documented = 0
     for doc in documents:
         if not isinstance(doc, Mapping):
             errors.append("PLAN_INVALID: documents 项必须是对象")
             continue
-        path_value = str(doc.get("path") or "").replace("\\", "/")
+        try:
+            path_value = normalize_document_path(
+                doc.get("path"),
+                label="阶段四文档路径",
+            )
+        except ValueError as exc:
+            errors.append(f"PLAN_INVALID: {exc}")
+            continue
         name = doc.get("name")
         sha = doc.get("sha256")
         case_count = doc.get("caseCount")
-        if not _relative_safe_path(path_value):
-            errors.append(f"PLAN_INVALID: 阶段四文档路径无效: {path_value!r}")
-            continue
         if path_value in seen_doc_paths:
             errors.append(f"PLAN_INVALID: 阶段四文档重复: {path_value}")
             continue
@@ -649,10 +668,10 @@ def validate_plan(
             errors.append(f"DOC_HASH_MISMATCH: 阶段四文档哈希不一致: {path_value}")
         for parsed_case in parsed.get("cases") or []:
             parsed_cases.append(parsed_case)
-            parsed_by_id[str(parsed_case["id"])] = parsed_case
+            parsed_by_key[(path_value, str(parsed_case["id"]))] = parsed_case
 
-    plan_ids: list[str] = []
-    seen_plan_ids: set[str] = set()
+    plan_keys: list[tuple[str, str]] = []
+    seen_plan_keys: set[tuple[str, str]] = set()
     for index, case in enumerate(cases):
         if not isinstance(case, Mapping):
             errors.append(f"PLAN_INVALID: cases[{index}] 必须是对象")
@@ -660,23 +679,43 @@ def validate_plan(
         case_id = str(case.get("id") or "")
         if not CASE_ID_RE.fullmatch(case_id):
             errors.append(f"PLAN_INVALID: 用例编号无效: {case_id!r}")
-        if case_id in seen_plan_ids:
-            errors.append(f"PLAN_SOURCE_MISMATCH: 用例编号重复: {case_id}")
-        seen_plan_ids.add(case_id)
-        plan_ids.append(case_id)
-        source = parsed_by_id.get(case_id)
-        if source is None:
-            errors.append(f"PLAN_SOURCE_MISMATCH: 计划含文档中不存在的用例: {case_id}")
+        raw_document_path = case.get("documentPath")
+        document_path = ""
+        if not isinstance(raw_document_path, str) or not raw_document_path.strip():
+            errors.append(f"PLAN_INVALID: {case_id} 缺少 documentPath")
         else:
-            document_path = str(case.get("documentPath") or "").replace("\\", "/")
-            if document_path != str(source.get("documentPath") or "").replace("\\", "/"):
-                errors.append(f"PLAN_SOURCE_MISMATCH: {case_id} 文档来源不一致")
+            try:
+                document_path = normalize_document_path(raw_document_path)
+            except ValueError as exc:
+                errors.append(f"PLAN_INVALID: {case_id} {exc}")
+        reference = (
+            case_ref(document_path, case_id) if document_path else case_id
+        )
+        case_key = (document_path, case_id)
+        if case_key in seen_plan_keys:
+            errors.append(
+                f"PLAN_SOURCE_MISMATCH: 同一文档内用例编号重复: {reference}"
+            )
+        seen_plan_keys.add(case_key)
+        plan_keys.append(case_key)
+        source = parsed_by_key.get(case_key)
+        if source is None:
+            errors.append(
+                f"PLAN_SOURCE_MISMATCH: 计划含文档中不存在的用例: {reference}"
+            )
+        else:
             if case.get("sourceDigest") != source.get("sourceDigest"):
-                errors.append(f"PLAN_SOURCE_MISMATCH: {case_id} 来源步骤或预期已变化")
+                errors.append(
+                    f"PLAN_SOURCE_MISMATCH: {reference} 来源步骤或预期已变化"
+                )
             if case.get("priority") != source.get("priority"):
-                errors.append(f"PLAN_SOURCE_MISMATCH: {case_id} 优先级与文档不一致")
+                errors.append(
+                    f"PLAN_SOURCE_MISMATCH: {reference} 优先级与文档不一致"
+                )
             if case.get("title") != source.get("title"):
-                errors.append(f"PLAN_SOURCE_MISMATCH: {case_id} 标题与文档不一致")
+                errors.append(
+                    f"PLAN_SOURCE_MISMATCH: {reference} 标题与文档不一致"
+                )
             requirements = case.get("requirements")
             normalized = (
                 _normalize_requirement_list(requirements)
@@ -684,23 +723,29 @@ def validate_plan(
                 else None
             )
             if normalized is None:
-                errors.append(f"PLAN_SOURCE_MISMATCH: {case_id} requirements 无效")
+                errors.append(
+                    f"PLAN_SOURCE_MISMATCH: {reference} requirements 无效"
+                )
             else:
                 if normalized != [
                     str(item) for item in source.get("requirements") or []
                 ]:
                     errors.append(
-                        f"PLAN_SOURCE_MISMATCH: {case_id} requirements 与文档不一致"
+                        f"PLAN_SOURCE_MISMATCH: {reference} requirements 与文档不一致"
                     )
                 if not set(normalized).issubset(target_set):
                     errors.append(
-                        f"PLAN_SOURCE_MISMATCH: {case_id} 所属需求超出本次范围"
+                        f"PLAN_SOURCE_MISMATCH: {reference} 所属需求超出本次范围"
                     )
         if not isinstance(case.get("title"), str) or not str(case.get("title")).strip():
-            errors.append(f"PLAN_INVALID: {case_id} title 不能为空")
-        errors.extend(_validate_case_actions(case, case_id))
+            errors.append(f"PLAN_INVALID: {reference} title 不能为空")
+        errors.extend(_validate_case_actions(case, case_id, reference=reference))
 
-    if [str(item.get("id")) for item in parsed_cases] != plan_ids:
+    parsed_keys = [
+        (str(item.get("documentPath") or "").replace("\\", "/"), str(item.get("id")))
+        for item in parsed_cases
+    ]
+    if parsed_keys != plan_keys:
         errors.append(
             "PLAN_SOURCE_MISMATCH: tc-plan 必须按文档顺序覆盖全部阶段四用例"
         )
@@ -1173,6 +1218,8 @@ def _build_runtime_variables(
     object_prefix: str,
     session: str,
     case_id: str,
+    doc_id: str = "",
+    document_path: str = "",
 ) -> dict[str, Any]:
     env_variables = {
         "webOrigin": environment.web_origin,
@@ -1185,6 +1232,8 @@ def _build_runtime_variables(
         "objectPrefix": object_prefix,
         "session": session,
         "caseId": case_id,
+        "docId": doc_id,
+        "documentPath": document_path,
         "env": env_variables,
     }
 
@@ -2377,6 +2426,7 @@ def _verify_browser_assertion(
 def _case_payload(
     *,
     case_id: str,
+    document_path: str,
     priority: str,
     title: str,
     requirements: Sequence[str],
@@ -2388,6 +2438,7 @@ def _case_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": case_id,
+        "documentPath": document_path,
         "priority": priority,
         "title": title,
         "requirements": list(requirements),
@@ -2454,6 +2505,7 @@ def _failure_payload(
 ) -> dict[str, Any]:
     return _case_payload(
         case_id=str(case["id"]),
+        document_path=str(case.get("documentPath") or ""),
         priority=str(case["priority"]),
         title=str(case["title"]),
         requirements=[str(item) for item in case.get("requirements") or []],
@@ -2479,24 +2531,28 @@ def _execute_case(
     run_id: str,
     object_prefix: str,
     session: str,
+    doc_id: str,
     timeout_seconds: int,
     secret_pool: list[str],
     request_timeout_seconds: int,
     stats: CaseStats | None = None,
 ) -> tuple[dict[str, Any], CaseStats]:
     case_id = str(case["id"])
+    document_path = str(case.get("documentPath") or "")
     started = time.monotonic()
     case_deadline = started + float(timeout_seconds)
     stats = stats if stats is not None else CaseStats()
     effective_assertions = 0
     logs: dict[str, list[Mapping[str, Any]]] = {"browser": [], "api": [], "db": []}
-    case_dir = evidence_root / case_id
+    case_dir = evidence_root / doc_id / case_id
     screenshot_dir = case_dir / "screenshots"
     variables = _build_runtime_variables(
         environment,
         run_id=run_id,
         object_prefix=object_prefix,
         session=session,
+        doc_id=doc_id,
+        document_path=document_path,
         case_id=case_id,
     )
     blocked_reason = str(case.get("blockedReason") or "").strip()
@@ -2575,7 +2631,7 @@ def _execute_case(
                 {"stage": "fixture", "index": index, "capability": capability_id, "error": "FIXTURE_FIELDS_UNRESOLVED"}
             )
             return finish("blocked", f"FIXTURE_FIELDS_UNRESOLVED: {capability_id}")
-        object_key = f"{object_prefix}{case_id}-{index}"
+        object_key = f"{object_prefix}{doc_id}-{case_id}-{index}"
         variables["objectKey"] = object_key
         variables["identifier"] = object_key
         variables["fixtureIndex"] = index
@@ -2776,7 +2832,7 @@ def _execute_case(
             log_action = normalized
             if kind == "screenshot" and screenshot_path is not None:
                 screenshot_logical_path = (
-                    f".data/evidence/tc/{run_id}/{case_id}/screenshots/"
+                    f".data/evidence/tc/{run_id}/{doc_id}/{case_id}/screenshots/"
                     f"{screenshot_path.name}"
                 )
                 log_action = dict(normalized)
@@ -3052,6 +3108,7 @@ def build_tc_data(
             results.append(
                 _case_payload(
                     case_id=str(case["id"]),
+                    document_path=str(case.get("documentPath") or ""),
                     priority=str(case.get("priority") or ""),
                     title=str(case["title"]),
                     requirements=[str(item) for item in case.get("requirements") or []],
@@ -3170,6 +3227,18 @@ def execute_tc_plan(
 
     documents = list(plan.get("documents") or [])
     cases = list(plan.get("cases") or [])
+    doc_id_by_path: dict[str, str] = {}
+    for index, doc in enumerate(documents, 1):
+        if not isinstance(doc, Mapping):
+            continue
+        try:
+            path_key = normalize_document_path(
+                doc.get("path"),
+                label="阶段四文档路径",
+            )
+        except ValueError:
+            continue
+        doc_id_by_path[path_key] = f"d{index:02d}"
     object_prefix = str(plan.get("objectPrefix") or f"RV6-{run_id}-")
     session = str(plan.get("session") or f"rv6-{run_id}")
     evidence_rel = f".data/evidence/tc/{run_id}/"
@@ -3296,6 +3365,12 @@ def execute_tc_plan(
                 )
         for case in cases:
             active_stats = CaseStats()
+            document_path = str(case.get("documentPath") or "")
+            try:
+                normalized_document_path = normalize_document_path(document_path)
+            except ValueError:
+                normalized_document_path = ""
+            doc_id = doc_id_by_path.get(normalized_document_path, "d00")
             try:
                 result, stats = _execute_case(
                     case,
@@ -3310,6 +3385,7 @@ def execute_tc_plan(
                     run_id=run_id,
                     object_prefix=object_prefix,
                     session=session,
+                    doc_id=doc_id,
                     timeout_seconds=timeout_seconds,
                     secret_pool=secret_pool,
                     request_timeout_seconds=request_timeout_seconds,

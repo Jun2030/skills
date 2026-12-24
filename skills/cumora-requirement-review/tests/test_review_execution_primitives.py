@@ -1786,7 +1786,9 @@ class Stage4DocumentValidationTests(unittest.TestCase):
             self.assertEqual([case["id"] for case in parsed["cases"]], ["TC-001"])
             self.assertIn("优先级只能为 P0、P1、P2", parsed["errors"][0]["message"])
 
-    def test_parse_documents_detects_missing_and_cross_document_duplicates(self) -> None:
+    def test_parse_documents_allows_cross_document_duplicate_ids_and_reports_missing(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = Path(tmp) / "sekeuitest"
             doc1 = "docs/a.md"
@@ -1802,21 +1804,19 @@ class Stage4DocumentValidationTests(unittest.TestCase):
             combined = stage4.parse_stage4_documents(
                 snapshot, [{"path": doc1}, {"path": doc2}], ["4187"]
             )
-            self.assertFalse(combined["valid"])
+            self.assertTrue(combined["valid"], combined["errors"])
             self.assertEqual(
                 [case["id"] for case in combined["cases"]],
-                ["TC-001", "TC-002", "TC-003"],
+                ["TC-001", "TC-002", "TC-001", "TC-003"],
             )
-            messages = " | ".join(error["message"] for error in combined["errors"])
-            self.assertIn("用例编号跨文档重复: TC-001", messages)
-            self.assertIn(doc1, messages)
-            self.assertTrue(
-                any(
-                    error["path"] == doc2
-                    and "用例编号跨文档重复: TC-001" in error["message"]
-                    for error in combined["errors"]
-                ),
-                combined["errors"],
+            self.assertEqual(
+                [(case["documentPath"], case["id"]) for case in combined["cases"]],
+                [
+                    (doc1, "TC-001"),
+                    (doc1, "TC-002"),
+                    (doc2, "TC-001"),
+                    (doc2, "TC-003"),
+                ],
             )
             missing = stage4.parse_stage4_documents(
                 snapshot, [{"path": "docs/missing.md"}], ["4187"]
@@ -1964,17 +1964,20 @@ def _actions_payload() -> dict:
         "cases": [
             {
                 "id": "TC-001",
+                "documentPath": "docs/req-4187-a.md",
                 "browser": [{"action": "open", "url": "/warehouse"}],
                 "fixtures": [{"api": "warehouse.create"}],
                 "dataSummary": "仓库 1 个",
             },
             {
                 "id": "TC-002",
+                "documentPath": "docs/req-4187-a.md",
                 "blockedReason": "缺少重复提交测试数据",
                 "dataSummary": "无",
             },
             {
                 "id": "TC-003",
+                "documentPath": "docs/req-4187-b.md",
                 "browser": [{"action": "open", "url": "/warehouse"}],
                 "apiAssertions": [{"method": "GET", "path": "/api/warehouses"}],
                 "dbAssertions": [{"sql": "SELECT id FROM warehouse LIMIT 1"}],
@@ -2063,30 +2066,85 @@ class Stage4PlanTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 _compile(parsed, missing)
             message = str(ctx.exception)
-            self.assertIn("tc-actions 缺少用例: TC-002", message)
             self.assertIn(
-                "TC-002 未提供 browser 动作，也未说明 blockedReason", message
+                "tc-actions 缺少用例: TC-002（docs/req-4187-a.md）", message
+            )
+            self.assertIn(
+                "TC-002（docs/req-4187-a.md） 未提供 browser 动作，也未说明 blockedReason",
+                message,
             )
             extra = _actions_payload()
             extra["cases"].append(
                 {
                     "id": "TC-999",
+                    "documentPath": "docs/req-4187-b.md",
                     "browser": [{"action": "open"}],
                     "dataSummary": "未知",
                 }
             )
             with self.assertRaises(ValueError) as ctx:
                 _compile(parsed, extra)
-            self.assertIn("tc-actions 含未知用例: TC-999", str(ctx.exception))
+            self.assertIn(
+                "tc-actions 含未知用例: TC-999（docs/req-4187-b.md）",
+                str(ctx.exception),
+            )
             unactionable = _actions_payload()
             unactionable["cases"][0]["browser"] = []
             unactionable["cases"][0]["blockedReason"] = "   "
             with self.assertRaises(ValueError) as ctx:
                 _compile(parsed, unactionable)
             self.assertIn(
-                "TC-001 未提供 browser 动作，也未说明 blockedReason",
+                "TC-001（docs/req-4187-a.md） 未提供 browser 动作，也未说明 blockedReason",
                 str(ctx.exception),
             )
+
+    def test_compile_plan_allows_cross_document_duplicate_case_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "sekeuitest"
+            _write_text(
+                snapshot / "docs/a.md",
+                _stage4_doc([_case_row("TC-001")]),
+            )
+            _write_text(
+                snapshot / "docs/b.md",
+                _stage4_doc([_case_row("TC-001", title="另一文档同名用例")]),
+            )
+            parsed = stage4.parse_stage4_documents(
+                snapshot,
+                [{"path": "docs/a.md"}, {"path": "docs/b.md"}],
+                ["4187"],
+            )
+            self.assertTrue(parsed["valid"], parsed["errors"])
+            plan = stage4.compile_tc_plan(
+                parsed=parsed,
+                actions_payload={
+                    "schemaVersion": "6.0",
+                    "cases": [
+                        {
+                            "id": "TC-001",
+                            "documentPath": "docs/a.md",
+                            "browser": [{"type": "goto", "path": "/a"}],
+                            "dataSummary": "文档 A",
+                        },
+                        {
+                            "id": "TC-001",
+                            "documentPath": "docs/b.md",
+                            "browser": [{"type": "goto", "path": "/b"}],
+                            "dataSummary": "文档 B",
+                        },
+                    ],
+                },
+                run_id=RUN_ID,
+                requirement_key_value="4187",
+                generated_at="2026-12-22 16:30",
+                object_prefix=f"RV6-{RUN_ID}-",
+                session_name="rv6-session-01",
+            )
+            self.assertEqual(
+                [(case["documentPath"], case["id"]) for case in plan["cases"]],
+                [("docs/a.md", "TC-001"), ("docs/b.md", "TC-001")],
+            )
+            self.assertEqual(stage4.validate_compiled_plan(plan, parsed), [])
 
     def test_normalize_actions_requires_strict_schema_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2095,7 +2153,35 @@ class Stage4PlanTests(unittest.TestCase):
             normalized = stage4._normalize_actions(payload)
             self.assertEqual(
                 list(normalized),
-                ["TC-001", "TC-002", "TC-003"],
+                [
+                    ("docs/req-4187-a.md", "TC-001"),
+                    ("docs/req-4187-a.md", "TC-002"),
+                    ("docs/req-4187-b.md", "TC-003"),
+                ],
+            )
+            cross_document = stage4._normalize_actions(
+                {
+                    "schemaVersion": "6.0",
+                    "cases": [
+                        {
+                            "id": "TC-001",
+                            "documentPath": "docs/req-4187-a.md",
+                            "browser": [],
+                        },
+                        {
+                            "id": "TC-001",
+                            "documentPath": "docs/req-4187-b.md",
+                            "browser": [],
+                        },
+                    ],
+                }
+            )
+            self.assertEqual(
+                list(cross_document),
+                [
+                    ("docs/req-4187-a.md", "TC-001"),
+                    ("docs/req-4187-b.md", "TC-001"),
+                ],
             )
             cases = payload["cases"]
             invalid_payloads = [
@@ -2122,11 +2208,26 @@ class Stage4PlanTests(unittest.TestCase):
                     {
                         "schemaVersion": "6.0",
                         "cases": [
-                            {"id": "TC-001", "browser": []},
-                            {"id": "TC-001", "browser": []},
+                            {
+                                "id": "TC-001",
+                                "documentPath": "docs/req-4187-a.md",
+                                "browser": [],
+                            },
+                            {
+                                "id": "TC-001",
+                                "documentPath": "docs/req-4187-a.md",
+                                "browser": [],
+                            },
                         ],
                     },
                     "用例编号重复",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [{"id": "TC-001", "browser": []}],
+                    },
+                    "documentPath 必须是非空相对路径",
                 ),
                 (
                     {
@@ -2140,14 +2241,53 @@ class Stage4PlanTests(unittest.TestCase):
                 (
                     {
                         "schemaVersion": "6.0",
-                        "cases": [{"id": "TC-001", "browser": {}}],
+                        "cases": [
+                            {
+                                "id": "TC-001",
+                                "documentPath": "docs/req-4187-a.md",
+                                "browser": [],
+                                "extra": True,
+                            }
+                        ],
+                    },
+                    "未声明字段",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [
+                            {
+                                "id": "TC-001",
+                                "documentPath": "../escape.md",
+                                "browser": [],
+                            }
+                        ],
+                    },
+                    "含无效路径片段",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [
+                            {
+                                "id": "TC-001",
+                                "documentPath": "docs/req-4187-a.md",
+                                "browser": {},
+                            }
+                        ],
                     },
                     "browser 必须是数组",
                 ),
                 (
                     {
                         "schemaVersion": "6.0",
-                        "cases": [{"id": "TC-001", "blockedReason": 1}],
+                        "cases": [
+                            {
+                                "id": "TC-001",
+                                "documentPath": "docs/req-4187-a.md",
+                                "blockedReason": 1,
+                            }
+                        ],
                     },
                     "blockedReason 必须是字符串",
                 ),
@@ -2194,13 +2334,14 @@ class Stage4PlanTests(unittest.TestCase):
             duplicated = copy.deepcopy(plan)
             duplicated["cases"].append(copy.deepcopy(duplicated["cases"][0]))
             errors = stage4.validate_compiled_plan(duplicated, parsed)
-            self.assertIn("tc-plan 用例编号重复", " | ".join(errors))
+            self.assertIn("tc-plan 同一文档内用例编号重复", " | ".join(errors))
 
             digest_changed = copy.deepcopy(plan)
             digest_changed["cases"][0]["sourceDigest"] = "0" * 64
             errors = stage4.validate_compiled_plan(digest_changed, parsed)
             self.assertIn(
-                "TC-001 来源步骤或预期在编译后发生变化", " | ".join(errors)
+                "TC-001（docs/req-4187-a.md） 来源步骤或预期在编译后发生变化",
+                " | ".join(errors),
             )
 
             unactionable = copy.deepcopy(plan)
@@ -2208,18 +2349,25 @@ class Stage4PlanTests(unittest.TestCase):
             unactionable["cases"][0]["blockedReason"] = "  "
             errors = stage4.validate_compiled_plan(unactionable, parsed)
             self.assertIn(
-                "TC-001 缺少 browser 动作或 blockedReason", " | ".join(errors)
+                "TC-001（docs/req-4187-a.md） 缺少 browser 动作或 blockedReason",
+                " | ".join(errors),
             )
 
             bad_fixtures = copy.deepcopy(plan)
             bad_fixtures["cases"][0]["fixtures"] = {}
             errors = stage4.validate_compiled_plan(bad_fixtures, parsed)
-            self.assertIn("TC-001.fixtures 必须是数组", " | ".join(errors))
+            self.assertIn(
+                "TC-001（docs/req-4187-a.md）.fixtures 必须是数组",
+                " | ".join(errors),
+            )
 
             bad_assertions = copy.deepcopy(plan)
             bad_assertions["cases"][2]["apiAssertions"] = "nope"
             errors = stage4.validate_compiled_plan(bad_assertions, parsed)
-            self.assertIn("TC-003.apiAssertions 必须是数组", " | ".join(errors))
+            self.assertIn(
+                "TC-003（docs/req-4187-b.md）.apiAssertions 必须是数组",
+                " | ".join(errors),
+            )
 
             bad_schema = copy.deepcopy(plan)
             bad_schema["schemaVersion"] = "5.0"

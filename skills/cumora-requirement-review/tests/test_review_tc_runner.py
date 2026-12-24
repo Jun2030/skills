@@ -232,7 +232,7 @@ def build_case_fixture(
         actions_payload={
             "schemaVersion": "6.0",
             "cases": [
-                {"id": case_id, **action}
+                {"id": case_id, "documentPath": DOC_PATH, **action}
                 for case_id, action in actions_by_id.items()
             ],
         },
@@ -419,6 +419,8 @@ class PureHelperTests(unittest.TestCase):
                 object_prefix=f"RV6-{RUN_ID}-",
                 session=f"rv6-{RUN_ID}",
                 case_id="TC-001",
+                doc_id="d01",
+                document_path=DOC_PATH,
             )
             rendered = json.dumps(variables, ensure_ascii=False)
             self.assertNotIn("auth", variables)
@@ -777,18 +779,21 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertEqual(
                 fixture_calls[0]["body"],
                 {
-                    "name": f"RV6-{RUN_ID}-TC-001-1",
-                    "code": f"RV6-{RUN_ID}-TC-001-1",
+                    "name": f"RV6-{RUN_ID}-d01-TC-001-1",
+                    "code": f"RV6-{RUN_ID}-d01-TC-001-1",
                 },
             )
             list_calls = [call for call in api.calls if call["method"] == "GET"]
-            self.assertEqual(list_calls[0]["query"]["keyword"], f"RV6-{RUN_ID}-TC-001-1")
+            self.assertEqual(
+                list_calls[0]["query"]["keyword"],
+                f"RV6-{RUN_ID}-d01-TC-001-1",
+            )
             self.assertEqual(len(db.calls), 1)
             self.assertTrue(db.calls[0].startswith("SELECT "))
             self.assertIn("LIMIT 20", db.calls[0])
 
             evidence_root = run_dir / "evidence" / "tc" / RUN_ID
-            case_dir = evidence_root / "TC-001"
+            case_dir = evidence_root / "d01" / "TC-001"
             shot = case_dir / "screenshots" / "TC-001-10.png"
             self.assertTrue(shot.is_file())
             self.assertGreater(shot.stat().st_size, 0)
@@ -799,7 +804,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertIn("[REDACTED]", browser_log)
             self.assertNotIn(str(root), browser_log)
             self.assertIn(
-                f".data/evidence/tc/{RUN_ID}/TC-001/screenshots/TC-001-10.png",
+                f".data/evidence/tc/{RUN_ID}/d01/TC-001/screenshots/TC-001-10.png",
                 browser_log,
             )
             snapshot_log = (case_dir / "snapshots" / "TC-001-09.txt").read_text(
@@ -835,6 +840,113 @@ class ExecuteTcPlanTests(unittest.TestCase):
                     api.menu_token,
                 ):
                     self.assertNotIn(secret, text, log_file.name)
+
+    def test_cross_document_duplicate_tc_ids_use_distinct_document_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / "sekeuitest"
+            run_dir = root / "run"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            second_doc = "docs/web_ai/仓储管理/复核/4201-阶段四-测试用例文档.md"
+            for doc_path in (DOC_PATH, second_doc):
+                path = snapshot / doc_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    stage4_document_text(
+                        [{"id": "TC-001", "title": "跨文档同名用例"}]
+                    ),
+                    encoding="utf-8",
+                )
+            parsed = stage4.parse_stage4_documents(
+                snapshot,
+                [{"path": DOC_PATH}, {"path": second_doc}],
+                ["4187"],
+            )
+            self.assertTrue(parsed["valid"], parsed["errors"])
+            plan = stage4.compile_tc_plan(
+                parsed=parsed,
+                actions_payload={
+                    "schemaVersion": "6.0",
+                    "cases": [
+                        {
+                            "id": "TC-001",
+                            "documentPath": doc_path,
+                            "fixtures": [
+                                {
+                                    "capability": f"POST {API_PATH}",
+                                    "body": {
+                                        "name": "{{objectKey}}",
+                                        "code": "{{objectKey}}",
+                                    },
+                                }
+                            ],
+                            "browser": [
+                                {"type": "screenshot", "name": "created"},
+                                {"type": "assertText", "text": "创建成功"},
+                            ],
+                            "dataSummary": f"文档 {index}",
+                        }
+                        for index, doc_path in enumerate((DOC_PATH, second_doc), 1)
+                    ],
+                },
+                run_id=RUN_ID,
+                requirement_key_value="4187",
+                generated_at="2026-12-22 16:36:54",
+                object_prefix=f"RV6-{RUN_ID}-",
+                session_name=f"rv6-{RUN_ID}",
+            )
+            tc_runner.write_json(run_dir / "tc-plan.json", plan)
+            manifest = make_manifest(run_dir, snapshot)
+            manifest["execution"]["tc"]["status"] = "PENDING"
+            plan_path = run_dir / "tc-plan.json"
+            manifest["paths"].update(
+                {
+                    "tc_plan": str(plan_path),
+                    "tc_plan_sha256": hashlib.sha256(
+                        plan_path.read_bytes()
+                    ).hexdigest(),
+                    "tc_plan_generated_at": str(plan.get("generatedAt") or ""),
+                }
+            )
+            environment = make_environment(root)
+            api = FakeApi()
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+                timeout_seconds=30,
+                ui_login_fn=api.login,
+                api_request_fn=api.request,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["totalCases"], 2)
+            self.assertEqual(data["passed"], 2)
+            self.assertEqual(
+                [(item["documentPath"], item["id"]) for item in data["cases"]],
+                [(DOC_PATH, "TC-001"), (second_doc, "TC-001")],
+            )
+            fixture_calls = [call for call in api.calls if call["method"] == "POST"]
+            self.assertEqual(
+                [call["body"]["name"] for call in fixture_calls],
+                [
+                    f"RV6-{RUN_ID}-d01-TC-001-1",
+                    f"RV6-{RUN_ID}-d02-TC-001-1",
+                ],
+            )
+            evidence_root = run_dir / "evidence" / "tc" / RUN_ID
+            for doc_id in ("d01", "d02"):
+                case_dir = evidence_root / doc_id / "TC-001"
+                self.assertTrue((case_dir / "browser.log").is_file(), doc_id)
+                self.assertTrue((case_dir / "api.log").is_file(), doc_id)
+                self.assertTrue(
+                    (case_dir / "screenshots" / "TC-001-01.png").is_file(),
+                    doc_id,
+                )
 
     def test_failed_case_continues_and_extension_completes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -887,6 +999,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
                     / "evidence"
                     / "tc"
                     / RUN_ID
+                    / "d01"
                     / "TC-002"
                     / "screenshots"
                     / "TC-002-01.png"
@@ -961,6 +1074,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
                 run_id=RUN_ID,
                 object_prefix=f"RV6-{RUN_ID}-",
                 session=f"rv6-{RUN_ID}",
+                doc_id="d01",
                 timeout_seconds=30,
                 secret_pool=[],
                 request_timeout_seconds=10,
@@ -1082,7 +1196,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertEqual(api.login_calls, 0)
             self.assertTrue((run_dir / "tc-result.json").is_file())
             self.assertFalse(
-                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+                (run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001").exists()
             )
 
     def test_zero_cases_completes_without_browser(self) -> None:
@@ -1269,12 +1383,13 @@ class PlanValidationTests(unittest.TestCase):
                     / "evidence"
                     / "tc"
                     / RUN_ID
+                    / "d01"
                     / "TC-001"
                     / "screenshots"
                     / "TC-001-02.png"
                 ).is_file()
             )
-            tc1_dir = run_dir / "evidence" / "tc" / RUN_ID / "TC-001"
+            tc1_dir = run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001"
             for name in ("browser.log", "api.log"):
                 self.assertTrue((tc1_dir / name).is_file(), name)
             self.assertEqual(
@@ -1413,6 +1528,7 @@ class PlanValidationTests(unittest.TestCase):
                     / "evidence"
                     / "tc"
                     / RUN_ID
+                    / "d01"
                     / "TC-001"
                     / "screenshots"
                     / "TC-001-01.png"
@@ -2183,7 +2299,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             self.assertEqual(api.login_calls, 0)
             self.assertEqual(api.calls, [])
             self.assertFalse(
-                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+                (run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001").exists()
             )
 
     def test_fixture_requires_resolved_object_key(self) -> None:
@@ -2262,7 +2378,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             fixture_calls = [call for call in api.calls if call["method"] == "POST"]
             self.assertEqual(
                 fixture_calls[0]["query"]["keyword"],
-                f"prefix-RV6-{RUN_ID}-TC-001-1",
+                f"prefix-RV6-{RUN_ID}-d01-TC-001-1",
             )
 
     def test_fixture_query_field_must_be_explicitly_admitted(self) -> None:
@@ -2533,7 +2649,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             self.assertEqual(runtime.events, ["probe"])
             self.assertEqual(runtime.login_calls, 0)
             self.assertFalse(
-                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+                (run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001").exists()
             )
 
     def test_ego_profile_create_failure_blocks_without_login(self) -> None:
@@ -2617,7 +2733,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             self.assertEqual(runtime.deleted, runtime.created)
             self.assertEqual(runtime.profiles, [])
             self.assertFalse(
-                (run_dir / "evidence" / "tc" / RUN_ID / "TC-001").exists()
+                (run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001").exists()
             )
 
     def test_ego_missing_menu_context_blocks_fixture_and_assertion_requests(

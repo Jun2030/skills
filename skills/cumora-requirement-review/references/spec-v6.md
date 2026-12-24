@@ -391,10 +391,10 @@
 
 ### 7.3 基线与上次
 
-- **基线**：这批需求集合首次 v6 执行得到的主口径结果。
-- **上次**：这批需求集合最近一次 v6 执行得到的主口径结果。
+- **基线**：与本次 `scopeKey` 一致的历史 v6 执行中最早一次的主口径结果。
+- **上次**：与本次 `scopeKey` 一致的历史 v6 执行中最近一次的主口径结果。
 - 历史只读取已发布到 `sekeuitest` 报告目录中的 `*-data/report-data.json`；同一需求集合、`execution.ut.status=COMPLETED` 且具备完整 `utData` 的记录才算一次有效 v6 执行。
-- `scopeKey` 由需求集合、端 / 模块范围与 UT 执行模块集合生成规范哈希。统计范围不一致时，仅隐藏范围不一致的对比项。
+- `scopeKey` 由需求集合、端 / 模块范围与 UT 执行模块集合生成规范哈希；仅 `scopeKey` 与本次一致的历史记录参与基线与上次计算，范围不一致的记录不参与对比，无同范围历史时对应项不显示。
 - 没有对应历史时不显示该项；不得用改动前仓库覆盖率、手工填写的目标值或其他需求的记录代替。
 - 对比文案固定使用 `%`：
   - `较基线 +3.4%`
@@ -482,7 +482,7 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - front-matter、固定标题与版本变更日志存在且格式有效；
 - 版本日志按 `Vx.y.z`、更新时间、新增 / 修改 / 删除数量记录；
 - “用例清单”存在且严格为规定的 9 列及顺序；
-- `用例编号` 在文档内唯一并符合 `TC-NNN`；
+- `用例编号` 在单份阶段四文档内唯一并符合 `TC-NNN`；不同阶段四文档允许使用相同 `TC-NNN`，用例唯一身份为 `(documentPath, TC-NNN)`；
 - 用例优先级只接受 `P0`、`P1`、`P2`；`P3` 仅用于历史报告兼容，不得由新阶段四文档产生；
 - 单元格非空、换行仅使用小写 `<br>`、步骤 / 预期为有序列表；
 - 正文不混入执行结果、截图、日志或归档校正覆盖章节；
@@ -501,22 +501,22 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 
 - 阶段四文档通过准入后，Nova 将当前有效用例完整编译为声明式执行计划，保存至 run 目录。
 - 计划按文档顺序覆盖全部用例，不按 P0 / P1 必要性筛选。
-- Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），由 `prepare-tc-plan` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
+- Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），每条用例必须填写与阶段四文档一致的 `documentPath`，由 `prepare-tc-plan` 按 `(documentPath, id)` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
 - 未填写 `blockedReason` 的用例必须包含至少一个有效断言，来源为浏览器 `assertText` / `assertSelector`、只读 API 断言或只读 DB 断言；缺少有效断言的计划按 `PLAN_ACTION_INVALID` 拒绝，运行期仍未形成有效断言时记 `blocked`，不得判为 `passed`。
-- 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
+- 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{docId}}`、`{{documentPath}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
 - 受控执行器按计划逐条调用可见的 `ego-browser` TaskSpace 执行。未配置 `execution.tc.browserProfileId` 时，每次 run 自动创建非默认专用 profile `rv6-<run-id>-<随机后缀>`；执行结束只清理本次调用创建的 profile，不删除任何既有 profile。显式配置的 profile 只复用、不删除。
 - 登录只在专用 profile 的可见页面中执行一次；企业名称按 trim 后的完整名称精确匹配，不使用子串匹配，企业切换后与首页回读均须确认当前企业名称一致；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
 - 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能匹配当前页面菜单时同时发送 `X-Menu-Url` 与 `X-Menu-Token`。缺少所需菜单上下文时不猜测，相关用例记 `blocked`。
-- 每条用例至少保留：`TC-NNN`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
-- 浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案；截图等证据日志使用 `.data/evidence/tc/<run-id>/...` 相对路径，不记录本机绝对路径。
+- 每条用例至少保留：`TC-NNN`、`documentPath`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
+- 按 `tc-plan.documents` 顺序为每份文档生成短标识 `d01`、`d02`…；浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案；截图、快照与日志使用 `.data/evidence/tc/<run-id>/<文档短标识>/<TC编号>/...` 相对路径，不记录本机绝对路径。
 
 ### 8.3 API 造数约束
 
 - 测试所需业务对象只能通过业务 API 创建，禁止直接写库。
 - `%USERPROFILE%\.config\recircle\test-db.json` 只用于识别测试环境、读取受控只读配置和执行只读断言；连接信息、密码、Token 不得进入报告、证据摘要或日志。
 - 创建的数据允许保留，不要求执行后删除。
-- 业务对象唯一标识使用 `RV6-<run-id>-<TC编号>-<序号>`；报告中记录统一对象前缀。
+- 业务对象唯一标识使用 `RV6-<run-id>-<文档短标识>-<TC编号>-<序号>`（文档短标识如 `d01`、`d02`）；报告中记录统一对象前缀。
 - 创建对象数、保留数、移除数、直接写库次数和只读断言次数必须可从执行档案核对；`directWrites` 必须为 `0`。
 - 禁止在 fixture 的顶层或嵌套 `body` / `query` 中填写 `id`、`version`、`tenantId`、`isDeleted`、`create*`、`update*` 等系统或身份字段；模板解析后的请求体 / 查询参数也必须实际包含本次 `objectKey`。
 - API 能力由执行器从业务代码、接口契约与测试环境自动发现，再经过确定性规则判断可用性；无人工白名单审批环节。
@@ -585,6 +585,7 @@ TC 执行结束后写入 `<run-dir>/tc-result.json`：
     "cases": [
       {
         "id": "TC-001",
+        "documentPath": "docs/web_ai/仓储管理/4187-阶段四-测试用例文档.md",
         "priority": "P0",
         "title": "正常创建后列表可见",
         "requirements": ["4187"],
@@ -606,7 +607,7 @@ TC 执行结束后写入 `<run-dir>/tc-result.json`：
 - `totalCases` 等于 `plannedCases` 且等于 `cases` 长度；
 - `passed`、`failed`、`blocked`、`notRun` 与逐项状态严格一致；
 - `directWrites=0`、`retainedObjects <= createdObjects`；
-- 用例编号唯一、每条用例需求至少与本次目标集合有一个交集、证据与测试数据摘要非空。
+- 用例以 `(documentPath, id)` 在全部用例中唯一且 `documentPath` 属于 `stage4Documents[].path`、每条用例需求至少与本次目标集合有一个交集、证据与测试数据摘要非空。
 
 ---
 
@@ -618,6 +619,7 @@ TC 执行结束后写入 `<run-dir>/tc-result.json`：
 - 渲染脚本校验数据后，用固定 HTML 模板、v6 样式与脚本以及固定 Markdown 渲染逻辑，从同一份数据同时生成 HTML 与 Markdown。Agent 不得手写报告正文、不得根据喜好改布局、样式、模块顺序或文案。
 - `report-data.json` 不保存 AI 提示词正文；渲染器按 §6.8 从问题的 `title`、`description`、`evidence`、`fixPlan`、`acceptance` 和 `needsDecision` 生成，HTML 与 Markdown 共用同一套拼接规则。
 - HTML 的自适应交互由固定模板实现；Markdown 用表格与分组列表表达相同信息，两者模块、统计口径、问题明细和范围信息保持一致。
+- 覆盖率、通过率与差值按原始计数计算后四舍五入（half up）保留 1 位小数；HTML 与 Markdown 使用同一舍入规则和显示结果。
 - 报告不输出总评结论、通过 / 不通过、放行建议或人工审批结果；所有判断由读者自行完成。
 
 HTML 与 Markdown 顺序固定：
@@ -679,7 +681,7 @@ HTML 与 Markdown 顺序固定：
 
 - 展示执行链路、用例总数、逐项状态、API 造数、执行证据与执行档案。
 - “用例执行明细”复用评审问题表格风格，支持状态页签、搜索、需求筛选、优先级筛选与重置。
-- 列固定为：用例、需求、优先级、场景与结果说明、负责人、测试数据、状态、证据。
+- 默认 8 列：用例、需求、优先级、场景与结果说明、负责人、测试数据、状态、证据；仅当同一 `TC-NNN` 出现在多份阶段四文档时，在“用例”后增加“归属文档”列，整列所有行均填充各用例的归属文档短名；短名取 `documentPath` basename 去掉 `.md` 与 `-阶段四-测试用例文档` 后缀（无后缀时保留文件名），Markdown 与 HTML 使用同一规则；不存在跨文档重名时不显示该列。
 - 不设置“详情”列或详情按钮。
 - 最多显示 10 行，超过 10 行时表格区域内部纵向滚动，并保持横向自适应滚动。
 - 状态标签与 UT 执行记录保持一致样式。
