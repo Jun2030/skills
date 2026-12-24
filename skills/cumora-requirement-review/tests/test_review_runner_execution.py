@@ -336,14 +336,15 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             write_json(
                 actions_path,
                 {
+                    "schemaVersion": "6.0",
                     "cases": [
                         {
                             "id": "TC-001",
                             "fixtures": [],
                             "browser": [
-                                {"action": "goto", "path": "/warehouse/list"},
+                                {"type": "goto", "path": "/warehouse/list"},
                                 {
-                                    "action": "assertText",
+                                    "type": "assertText",
                                     "text": "仓库列表",
                                 },
                             ],
@@ -371,7 +372,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             self.assertEqual(result["plannedCases"], 1)
             plan = json.loads((run_dir / "tc-plan.json").read_text(encoding="utf-8"))
             self.assertEqual(plan["cases"][0]["id"], "TC-001")
-            self.assertEqual(plan["cases"][0]["browser"][0]["action"], "goto")
+            self.assertEqual(plan["cases"][0]["browser"][0]["type"], "goto")
             manifest = runner.load_run(run_dir)
             self.assertEqual(manifest["execution"]["tc"]["status"], "PENDING")
             plan_path = run_dir / "tc-plan.json"

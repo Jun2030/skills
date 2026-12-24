@@ -76,6 +76,22 @@ class EvidenceHardeningTests(unittest.TestCase):
         self.assertEqual(payload["user_phone"], "[REDACTED]")
         self.assertEqual(payload["safe"], "keep-me")
 
+    def test_collect_configured_secrets_rejects_profile_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            snapshot = root / "sekeuitest"
+            (snapshot / "config").mkdir(parents=True)
+            outside_secret = "outside-secret-12345"
+            (snapshot / "outside.yml").write_text(
+                f'user:\n  passwd: "{outside_secret}"\n',
+                encoding="utf-8",
+            )
+            secrets = evidence.collect_configured_secrets(
+                sekeuitest_snapshot=snapshot,
+                profile="../outside",
+            )
+            self.assertNotIn(outside_secret, secrets)
+
     def test_redacts_camel_case_header_credentials_and_local_paths(self) -> None:
         text = json.dumps(
             {

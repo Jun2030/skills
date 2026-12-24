@@ -229,7 +229,13 @@ def build_case_fixture(
         raise AssertionError(parsed["errors"])
     plan = stage4.compile_tc_plan(
         parsed=parsed,
-        actions_payload={"cases": actions_by_id},
+        actions_payload={
+            "schemaVersion": "6.0",
+            "cases": [
+                {"id": case_id, **action}
+                for case_id, action in actions_by_id.items()
+            ],
+        },
         run_id=RUN_ID,
         requirement_key_value="4187",
         generated_at="2026-12-22 16:36:54",
@@ -1188,6 +1194,12 @@ class PlanValidationTests(unittest.TestCase):
                     "dataSummary": "API · 1 个对象",
                 },
                 "TC-002": {
+                    "fixtures": [
+                        {
+                            "capability": f"POST {API_PATH}",
+                            "body": {"name": "{{objectKey}}", "code": "{{objectKey}}"},
+                        }
+                    ],
                     "browser": [
                         {"type": "goto", "path": "/raise-exception"},
                         {"type": "assertText", "text": "创建成功"},
@@ -1235,8 +1247,8 @@ class PlanValidationTests(unittest.TestCase):
             self.assertEqual(data["failed"], 0)
             self.assertEqual(data["blocked"], 0)
             self.assertEqual(data["notRun"], 2)
-            self.assertEqual(data["createdObjects"], 1)
-            self.assertEqual(data["retainedObjects"], 1)
+            self.assertEqual(data["createdObjects"], 2)
+            self.assertEqual(data["retainedObjects"], 2)
             self.assertEqual(data["directWrites"], 0)
             self.assertEqual(data["readOnlyAssertions"], 2)
             self.assertEqual(data["screenshots"], 1)
@@ -2838,6 +2850,57 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
                 0,
                 f"script[{index}] invalid: {completed.stderr[:400]}",
             )
+
+    def test_ego_scripts_require_exact_profile_ownership_and_verified_cleanup(
+        self,
+    ) -> None:
+        finish_script = tc_runner.build_ego_finish_session_script(
+            "rv6-session", "profile-1"
+        )
+        login_script = tc_runner.build_ego_login_script(
+            session="rv6-session",
+            profile_id="profile-1",
+            login_url="https://test.example.com/login",
+            home_url="https://test.example.com/dashboard",
+            company_name="测试公司",
+            phone="fake-phone",
+            password="fake-secret",
+            timeout_ms=5000,
+        )
+        browser_script = tc_runner.build_ego_browser_script(
+            "rv6-session",
+            {"type": "assertText", "text": "创建成功"},
+            timeout_ms=1000,
+            profile_id="profile-1",
+        )
+        create_script = tc_runner.build_ego_create_profile_script("rv6-test")
+
+        self.assertIn("if (!profileId || found.profileId !== profileId)", finish_script)
+        self.assertNotIn("found.profileId &&", finish_script)
+        self.assertIn(
+            "if (found && (!CONFIG.profileId || found.profileId !== CONFIG.profileId))",
+            login_script,
+        )
+        self.assertNotIn("found.profileId &&", login_script)
+        self.assertIn("if (!PROFILE_ID) { throw new Error('BROWSER_PROFILE_REQUIRED'); }", browser_script)
+        self.assertIn(
+            "if (found && found.profileId !== PROFILE_ID) { throw new Error('BROWSER_SESSION_PROFILE_MISMATCH'); }",
+            browser_script,
+        )
+        self.assertNotIn("found.profileId &&", browser_script)
+        self.assertIn('let verifiedId = "";', create_script)
+        self.assertLess(
+            create_script.index('if (profile.isDefault === true)'),
+            create_script.index("verifiedId = createdId;"),
+        )
+        self.assertIn(
+            "if (verifiedId && verifiedId === createdId",
+            create_script,
+        )
+        self.assertLess(
+            create_script.index("verifiedId = createdId;"),
+            create_script.index("if (verifiedId && verifiedId === createdId"),
+        )
 
     def test_login_company_name_matching_is_trimmed_exact_not_substring(self) -> None:
         login_script = tc_runner.build_ego_login_script(

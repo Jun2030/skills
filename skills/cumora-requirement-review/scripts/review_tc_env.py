@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from review_common import resolve_profile_config_path
+
 
 FORBIDDEN_SQL = re.compile(
     r"\b(?:INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP|CREATE|TRUNCATE|GRANT|"
@@ -338,7 +340,11 @@ def load_tc_environment(
     *,
     profile: str = "v1_test",
 ) -> TcEnvironment:
-    config_path = sekeuitest_snapshot / "config" / f"{profile}.yml"
+    profile = str(profile or "")
+    try:
+        config_path = resolve_profile_config_path(sekeuitest_snapshot, profile)
+    except ValueError as exc:
+        raise TcEnvironmentError(f"测试环境 profile 无效: {exc}") from exc
     payload = _load_yaml(config_path)
     web = payload.get("v1web") if isinstance(payload.get("v1web"), dict) else {}
     app = payload.get("v1app") if isinstance(payload.get("v1app"), dict) else {}

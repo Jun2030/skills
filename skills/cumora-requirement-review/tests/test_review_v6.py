@@ -295,22 +295,25 @@ def build_valid_tc_plan(
     plan = stage4.compile_tc_plan(
         parsed=parsed,
         actions_payload={
-            "cases": {
-                "TC-001": {
+            "schemaVersion": "6.0",
+            "cases": [
+                {
+                    "id": "TC-001",
                     "browser": [
                         {"type": "goto", "path": "/warehouse/list"},
                         {"type": "assertText", "text": "创建成功"},
                     ],
                     "dataSummary": "API · 1 个对象",
                 },
-                "TC-002": {
+                {
+                    "id": "TC-002",
                     "browser": [
                         {"type": "goto", "path": "/warehouse/list"},
                         {"type": "assertText", "text": "创建成功"},
                     ],
                     "dataSummary": "API · 1 个对象",
                 },
-            }
+            ],
         },
         run_id=RUN_ID,
         requirement_key_value="4187",

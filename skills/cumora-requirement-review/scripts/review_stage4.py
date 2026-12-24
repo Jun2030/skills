@@ -751,34 +751,52 @@ def parse_stage4_documents(
 
 
 def _normalize_actions(payload: Any) -> dict[str, dict[str, Any]]:
-    if isinstance(payload, dict):
-        if (
-            "schemaVersion" in payload
-            and payload.get("schemaVersion") != "6.0"
-        ):
-            raise ValueError("tc-actions schemaVersion 必须为 6.0")
-        if isinstance(payload.get("cases"), dict):
-            return {
-                str(key): value if isinstance(value, dict) else {}
-                for key, value in payload["cases"].items()
-            }
-        if isinstance(payload.get("cases"), list):
-            items = payload["cases"]
-        else:
-            items = [
-                {"id": key, **value}
-                for key, value in payload.items()
-                if isinstance(value, dict)
-            ]
-    elif isinstance(payload, list):
-        items = payload
-    else:
-        raise ValueError("tc-actions 必须是对象或数组")
+    if not isinstance(payload, dict):
+        raise ValueError("tc-actions 顶层必须是对象")
+    if payload.get("schemaVersion") != "6.0":
+        raise ValueError("tc-actions schemaVersion 必须为 6.0")
+    items = payload.get("cases")
+    if not isinstance(items, list):
+        raise ValueError("tc-actions cases 必须是数组")
+    allowed_case_keys = {
+        "id",
+        "blockedReason",
+        "fixtures",
+        "browser",
+        "apiAssertions",
+        "dbAssertions",
+        "dataSummary",
+    }
     result: dict[str, dict[str, Any]] = {}
-    for item in items:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        result[str(item["id"])] = dict(item)
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"tc-actions cases[{index}] 必须是对象")
+        unknown = sorted(
+            str(key) for key in item if key not in allowed_case_keys
+        )
+        if unknown:
+            raise ValueError(
+                f"tc-actions cases[{index}] 含未声明字段: "
+                + ", ".join(unknown)
+            )
+        case_id = item.get("id")
+        if not isinstance(case_id, str) or not CASE_ID_RE.fullmatch(case_id):
+            raise ValueError(
+                f"tc-actions cases[{index}].id 必须是合法用例编号"
+            )
+        if case_id in result:
+            raise ValueError(f"tc-actions 用例编号重复: {case_id}")
+        for key in ("fixtures", "browser", "apiAssertions", "dbAssertions"):
+            if key in item and not isinstance(item[key], list):
+                raise ValueError(
+                    f"tc-actions {case_id}.{key} 必须是数组"
+                )
+        for key in ("blockedReason", "dataSummary"):
+            if key in item and not isinstance(item[key], str):
+                raise ValueError(
+                    f"tc-actions {case_id}.{key} 必须是字符串"
+                )
+        result[case_id] = dict(item)
     return result
 
 

@@ -1949,31 +1949,84 @@ class Stage4PlanTests(unittest.TestCase):
                 str(ctx.exception),
             )
 
-    def test_normalize_actions_accepts_supported_shapes(self) -> None:
+    def test_normalize_actions_requires_strict_schema_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, parsed, _, _ = _two_document_parsed(tmp)
-            cases = _actions_payload()["cases"]
-            as_list = _compile(parsed, cases)
+            payload = _actions_payload()
+            normalized = stage4._normalize_actions(payload)
             self.assertEqual(
-                [case["id"] for case in as_list["cases"]],
+                list(normalized),
                 ["TC-001", "TC-002", "TC-003"],
             )
-            mapping = {
-                case["id"]: {key: value for key, value in case.items() if key != "id"}
-                for case in cases
-            }
-            as_mapping = _compile(parsed, mapping)
-            self.assertEqual(stage4.validate_compiled_plan(as_mapping, parsed), [])
-            as_nested = _compile(parsed, {"cases": mapping})
-            self.assertEqual(stage4.validate_compiled_plan(as_nested, parsed), [])
-            self.assertEqual(stage4._normalize_actions([{"browser": []}]), {})
+            cases = payload["cases"]
+            invalid_payloads = [
+                ([{"id": "TC-001", "browser": []}], "顶层必须是对象"),
+                ("not-valid", "顶层必须是对象"),
+                ({"cases": cases}, "schemaVersion"),
+                ({"schemaVersion": "5.0", "cases": cases}, "schemaVersion"),
+                (
+                    {"schemaVersion": "6.0", "cases": {"TC-001": cases[0]}},
+                    "cases 必须是数组",
+                ),
+                (
+                    {"schemaVersion": "6.0", "cases": [{"browser": []}]},
+                    "合法用例编号",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [{"id": "bad-id", "browser": []}],
+                    },
+                    "合法用例编号",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [
+                            {"id": "TC-001", "browser": []},
+                            {"id": "TC-001", "browser": []},
+                        ],
+                    },
+                    "用例编号重复",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [
+                            {"id": "TC-001", "browser": [], "extra": True}
+                        ],
+                    },
+                    "未声明字段",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [{"id": "TC-001", "browser": {}}],
+                    },
+                    "browser 必须是数组",
+                ),
+                (
+                    {
+                        "schemaVersion": "6.0",
+                        "cases": [{"id": "TC-001", "blockedReason": 1}],
+                    },
+                    "blockedReason 必须是字符串",
+                ),
+            ]
+            for invalid, fragment in invalid_payloads:
+                with self.subTest(fragment=fragment, payload=invalid):
+                    with self.assertRaises(ValueError) as ctx:
+                        stage4._normalize_actions(invalid)
+                    self.assertIn(fragment, str(ctx.exception))
             with self.assertRaises(ValueError):
-                stage4._normalize_actions("not-valid")
-            with self.assertRaises(ValueError) as ctx:
-                stage4._normalize_actions(
-                    {"schemaVersion": "5.0", "cases": cases}
+                _compile(parsed, cases)
+            with self.assertRaises(ValueError):
+                _compile(parsed, {case["id"]: case for case in cases})
+            with self.assertRaises(ValueError):
+                _compile(
+                    parsed,
+                    {"schemaVersion": "6.0", "cases": {case["id"]: case for case in cases}},
                 )
-            self.assertIn("schemaVersion 必须为 6.0", str(ctx.exception))
 
     def test_validate_compiled_plan_detects_omissions_order_duplicates_and_changes(
         self,
@@ -2239,6 +2292,42 @@ class TcEnvironmentLoadingTests(unittest.TestCase):
             with self.assertRaises(tc_env.TcEnvironmentError) as ctx:
                 tc_env.load_tc_environment(snapshot, db_path, profile="missing")
             self.assertIn("缺少测试环境配置", str(ctx.exception))
+
+    def test_environment_loader_rejects_unsafe_profile_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot, db_path = _write_tc_snapshot(Path(tmp))
+            outside = snapshot / "outside.yml"
+            outside.write_text(
+                "\n".join(
+                    [
+                        "v1web:",
+                        '  base_url: "https://test.recircle.example"',
+                        "user:",
+                        f'  phone: "{FAKE_PHONE}"',
+                        f'  passwd: "{FAKE_USER_PASSWORD}"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            for profile in (
+                "../outside",
+                "..\\outside",
+                "/tmp/outside",
+                "C:\\temp\\outside",
+                "",
+                ".",
+                "..",
+                "nested/v1_test",
+                "v1_test.yml",
+                "v1_test\n",
+            ):
+                with self.subTest(profile=profile):
+                    with self.assertRaises(tc_env.TcEnvironmentError) as ctx:
+                        tc_env.load_tc_environment(
+                            snapshot, db_path, profile=profile
+                        )
+                    self.assertIn("profile 无效", str(ctx.exception))
 
     def test_safe_test_origin_allowlist(self) -> None:
         allowed = [

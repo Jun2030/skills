@@ -41,6 +41,7 @@ from review_common import (
     now_iso,
     parse_front_matter,
     read_json,
+    registered_linked_worktree,
     remove_worktree,
     requirement_key,
     requirement_regex,
@@ -3763,6 +3764,19 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
         )
     actions: list[str] = []
     warnings: list[str] = []
+    resolved_run_dir = run_dir.resolve()
+
+    def reject_run_overlap(target: Path, label: str) -> None:
+        if (
+            target == resolved_run_dir
+            or resolved_run_dir in target.parents
+            or target in resolved_run_dir.parents
+        ):
+            raise ReviewError(
+                f"refusing cleanup: {label} overlaps run directory"
+            )
+
+    planned_removals: list[tuple[str, Path, Path]] = []
     for repo in manifest.get("repos") or []:
         if not isinstance(repo, dict):
             continue
@@ -3776,6 +3790,7 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
         )
         if snapshot == temp_root:
             raise ReviewError("refusing cleanup: snapshot path equals temp_root")
+        reject_run_overlap(snapshot, "snapshot worktree")
         if not snapshot.exists():
             continue
         repo_raw = str(repo.get("path") or "").strip()
@@ -3786,11 +3801,13 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
         repo_root = Path(repo_raw).expanduser().resolve()
         if repo_root == Path(repo_root.anchor) or repo_root == cwd:
             raise ReviewError("refusing cleanup: repository path is unsafe")
-        actions.append(f"remove snapshot worktree {snapshot}")
-        if not args.dry_run:
-            ok, detail = remove_worktree(repo_root, snapshot)
-            if not ok:
-                warnings.append(f"failed to remove {snapshot}: {detail}")
+        registered, detail = registered_linked_worktree(repo_root, snapshot)
+        if not registered:
+            raise ReviewError(
+                f"refusing cleanup: snapshot worktree is not registered: "
+                f"{snapshot}: {detail}"
+            )
+        planned_removals.append(("snapshot", repo_root, snapshot))
     raw_publish_root = str(
         (manifest.get("paths") or {}).get("publish_worktree") or ""
     ).strip()
@@ -3804,28 +3821,49 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
             raise ReviewError("refusing cleanup: publish path equals temp_root")
     else:
         publish_root = None
-    if publish_root is not None and publish_root.exists():
-        actions.append(f"remove publish worktree {publish_root}")
-        if not args.dry_run:
-            sekeuitest_path = Path(
-                str(
-                    next(
-                        (
-                            repo.get("path", "")
-                            for repo in manifest.get("repos") or []
-                            if isinstance(repo, dict) and repo.get("name") == "sekeuitest"
-                        ),
-                        "",
-                    )
+    if publish_root is not None:
+        reject_run_overlap(publish_root, "publish worktree")
+        if publish_root.exists():
+            sekeuitest_raw = str(
+                next(
+                    (
+                        repo.get("path", "")
+                        for repo in manifest.get("repos") or []
+                        if isinstance(repo, dict)
+                        and repo.get("name") == "sekeuitest"
+                    ),
+                    "",
                 )
-            )
-            if not str(sekeuitest_path).strip():
+            ).strip()
+            if not sekeuitest_raw:
                 raise ReviewError(
                     "refusing cleanup: sekeuitest repository path is missing"
                 )
-            ok, detail = remove_worktree(sekeuitest_path, publish_root)
+            sekeuitest_root = Path(sekeuitest_raw).expanduser().resolve()
+            if (
+                sekeuitest_root == Path(sekeuitest_root.anchor)
+                or sekeuitest_root == cwd
+            ):
+                raise ReviewError(
+                    "refusing cleanup: sekeuitest repository path is unsafe"
+                )
+            registered, detail = registered_linked_worktree(
+                sekeuitest_root, publish_root
+            )
+            if not registered:
+                raise ReviewError(
+                    f"refusing cleanup: publish worktree is not registered: "
+                    f"{publish_root}: {detail}"
+                )
+            planned_removals.append(
+                ("publish", sekeuitest_root, publish_root)
+            )
+    for kind, repo_root, target in planned_removals:
+        actions.append(f"remove {kind} worktree {target}")
+        if not args.dry_run:
+            ok, detail = remove_worktree(repo_root, target)
             if not ok:
-                warnings.append(f"failed to remove {publish_root}: {detail}")
+                warnings.append(f"failed to remove {target}: {detail}")
     if not args.dry_run:
         for repo in manifest.get("repos") or []:
             if isinstance(repo, dict) and repo.get("path"):

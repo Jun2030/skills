@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -319,6 +320,173 @@ class CleanupSafetyTests(unittest.TestCase):
                             delete_run=True,
                         )
                     )
+            self.assertTrue(sentinel.is_file())
+
+    def test_cleanup_rejects_snapshot_overlapping_run_artifacts(self) -> None:
+        for relative in (".", "rendered", "rendered/nested"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                temp_root = root / "temp"
+                run_dir = temp_root / "run"
+                target = (run_dir / relative).resolve()
+                target.mkdir(parents=True)
+                sentinel = target / "keep.txt"
+                sentinel.write_text("keep", encoding="utf-8")
+                repo = root / "repo"
+                repo.mkdir()
+                write_json(
+                    run_dir / "run-manifest.json",
+                    {
+                        "run_id": RUN_ID,
+                        "paths": {"run_dir": str(run_dir), "temp_root": str(temp_root)},
+                        "repos": [
+                            {
+                                "name": "sekeuitest",
+                                "path": str(repo),
+                                "snapshot_path": str(target),
+                            }
+                        ],
+                    },
+                )
+                with self.assertRaisesRegex(
+                    runner.ReviewError, r"overlaps run directory"
+                ):
+                    runner.cmd_cleanup(
+                        Namespace(
+                            run=str(run_dir),
+                            yes=True,
+                            dry_run=False,
+                            delete_run=True,
+                        )
+                    )
+                self.assertTrue(sentinel.is_file())
+
+    def test_cleanup_rejects_unregistered_snapshot_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            temp_root = root / "temp"
+            run_dir = temp_root / "run"
+            snapshot = temp_root / "repos" / "sekeuitest"
+            run_dir.mkdir(parents=True)
+            snapshot.mkdir(parents=True)
+            sentinel = snapshot / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            repo = root / "repo"
+            repo.mkdir()
+            write_json(
+                run_dir / "run-manifest.json",
+                {
+                    "run_id": RUN_ID,
+                    "paths": {"run_dir": str(run_dir), "temp_root": str(temp_root)},
+                    "repos": [
+                        {
+                            "name": "sekeuitest",
+                            "path": str(repo),
+                            "snapshot_path": str(snapshot),
+                        }
+                    ],
+                },
+            )
+            with patch.object(
+                runner,
+                "registered_linked_worktree",
+                return_value=(False, "target is not a registered linked worktree"),
+            ), patch.object(runner, "remove_worktree") as remove_mock:
+                with self.assertRaisesRegex(runner.ReviewError, r"not registered"):
+                    runner.cmd_cleanup(
+                        Namespace(
+                            run=str(run_dir),
+                            yes=True,
+                            dry_run=False,
+                            delete_run=False,
+                        )
+                    )
+            remove_mock.assert_not_called()
+            self.assertTrue(sentinel.is_file())
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_remove_worktree_refuses_unverified_targets_and_removes_registered(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "test@example.invalid")
+            git(repo, "config", "user.name", "Test")
+            git(repo, "config", "commit.gpgsign", "false")
+            (repo / "file.txt").write_text("x", encoding="utf-8")
+            git(repo, "add", "file.txt")
+            git(repo, "commit", "-q", "-m", "init")
+
+            unregistered = root / "unregistered"
+            unregistered.mkdir()
+            sentinel = unregistered / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            ok, detail = runner.remove_worktree(repo, unregistered)
+            self.assertFalse(ok)
+            self.assertIn("not a registered linked worktree", detail)
+            self.assertTrue(sentinel.is_file())
+
+            ok, detail = runner.remove_worktree(repo, repo)
+            self.assertFalse(ok)
+            self.assertIn("main worktree", detail)
+            self.assertTrue(repo.is_dir())
+
+            worktree = root / "worktree"
+            git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+            (worktree / "untracked.tmp").write_text("tmp", encoding="utf-8")
+            ok, detail = runner.remove_worktree(repo, worktree)
+            self.assertTrue(ok, detail)
+            self.assertFalse(worktree.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_cleanup_removes_registered_snapshot_and_preserves_run_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "test@example.invalid")
+            git(repo, "config", "user.name", "Test")
+            git(repo, "config", "commit.gpgsign", "false")
+            (repo / "file.txt").write_text("x", encoding="utf-8")
+            git(repo, "add", "file.txt")
+            git(repo, "commit", "-q", "-m", "init")
+
+            temp_root = root / "temp"
+            run_dir = temp_root / "run"
+            snapshot = temp_root / "repos" / "sekeuitest"
+            snapshot.parent.mkdir(parents=True)
+            git(repo, "worktree", "add", "--detach", str(snapshot), "HEAD")
+            sentinel = run_dir / "rendered" / "keep.txt"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_text("keep", encoding="utf-8")
+            write_json(
+                run_dir / "run-manifest.json",
+                {
+                    "run_id": RUN_ID,
+                    "paths": {"run_dir": str(run_dir), "temp_root": str(temp_root)},
+                    "repos": [
+                        {
+                            "name": "sekeuitest",
+                            "path": str(repo),
+                            "snapshot_path": str(snapshot),
+                        }
+                    ],
+                },
+            )
+            result = runner.cmd_cleanup(
+                Namespace(
+                    run=str(run_dir),
+                    yes=True,
+                    dry_run=False,
+                    delete_run=False,
+                )
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(snapshot.exists())
             self.assertTrue(sentinel.is_file())
 
 

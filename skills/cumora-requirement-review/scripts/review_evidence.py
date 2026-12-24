@@ -13,6 +13,8 @@ import stat
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from review_common import resolve_profile_config_path
+
 
 TEXT_SAMPLE_BYTES = 64 * 1024
 TEXT_READ_CHUNK_BYTES = 1024 * 1024
@@ -697,8 +699,11 @@ def collect_configured_secrets(
             payload = None
         _collect_mapping_secrets(payload, secrets)
     if sekeuitest_snapshot:
-        config_path = sekeuitest_snapshot / "config" / f"{profile}.yml"
-        if config_path.is_file():
+        try:
+            config_path = resolve_profile_config_path(sekeuitest_snapshot, profile)
+        except ValueError:
+            config_path = None
+        if config_path is not None and config_path.is_file():
             try:
                 import yaml  # type: ignore
 

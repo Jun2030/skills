@@ -320,6 +320,20 @@ def resolve_snapshot_relative_path(
     return resolved
 
 
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def resolve_profile_config_path(snapshot: Path, profile: str) -> Path:
+    name = str(profile or "")
+    if not PROFILE_NAME_RE.fullmatch(name):
+        raise ValueError("profile 名称只允许字母、数字、下划线和连字符")
+    return resolve_snapshot_relative_path(
+        snapshot,
+        f"config/{name}.yml",
+        label="TC profile config",
+    )
+
+
 def _load_yaml_or_json(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() in {".yaml", ".yml"}:
@@ -615,9 +629,52 @@ def _rmtree_windows_extended(path: Path) -> None:
         )
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        pass
+    try:
+        left_resolved = str(left.expanduser().resolve())
+        right_resolved = str(right.expanduser().resolve())
+    except OSError:
+        return False
+    return os.path.normcase(left_resolved) == os.path.normcase(right_resolved)
+
+
+def registered_linked_worktree(repo: Path, worktree: Path) -> tuple[bool, str]:
+    repo_path = repo.expanduser().resolve()
+    result = run(
+        ["git", "-C", repo_path, "worktree", "list", "--porcelain", "-z"],
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return False, f"cannot enumerate worktrees: {detail or 'git worktree list failed'}"
+    entries: list[Path] = []
+    for field in (result.stdout or "").split("\x00"):
+        if field.startswith("worktree "):
+            raw = field[len("worktree ") :]
+            if raw:
+                entries.append(Path(raw))
+    if not entries:
+        return False, "repository has no registered worktrees"
+    target = worktree.expanduser().resolve()
+    if _same_path(target, repo_path) or _same_path(target, entries[0]):
+        return False, "target is the repository main worktree"
+    if not any(_same_path(target, entry) for entry in entries[1:]):
+        return False, "target is not a registered linked worktree for this repository"
+    return True, ""
+
+
 def remove_worktree(repo: Path, worktree: Path) -> tuple[bool, str]:
-    if not worktree.exists():
+    target = worktree.expanduser().resolve()
+    if not target.exists():
         return True, ""
+    registered, reason = registered_linked_worktree(repo, target)
+    if not registered:
+        return False, reason
     result = run(
         [
             "git",
@@ -628,19 +685,19 @@ def remove_worktree(repo: Path, worktree: Path) -> tuple[bool, str]:
             "worktree",
             "remove",
             "--force",
-            str(worktree),
+            str(target),
         ],
         timeout=180,
         check=False,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
-        if worktree.exists():
+        if target.exists():
             try:
-                _rmtree_windows_extended(worktree)
+                _rmtree_windows_extended(target)
             except OSError as exc:
                 return False, f"{detail}; fallback delete failed: {exc}"
-        if worktree.exists():
+        if target.exists():
             return False, detail
     return True, ""
 

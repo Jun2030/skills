@@ -1398,6 +1398,7 @@ console.log(__MARKER__ + JSON.stringify(result));
 
 _EGO_CREATE_PROFILE_TEMPLATE = """__META__
 let createdId = "";
+let verifiedId = "";
 let result = { ok: false, error: "BROWSER_PROFILE_CREATE_FAILED" };
 try {
   if (typeof ego === "undefined" || !ego || typeof ego.createProfile !== "function") {
@@ -1410,10 +1411,11 @@ try {
   const profile = (available || []).find((entry) => entry && entry.id === createdId);
   if (!profile) { throw new Error("BROWSER_PROFILE_NOT_FOUND"); }
   if (profile.isDefault === true) { throw new Error("BROWSER_PROFILE_NOT_DEDICATED"); }
+  verifiedId = createdId;
   result = { ok: true, id: createdId };
 } catch (error) {
-  if (createdId && typeof ego !== "undefined" && ego && typeof ego.deleteProfile === "function") {
-    try { await ego.deleteProfile(createdId); } catch (cleanupError) {}
+  if (verifiedId && verifiedId === createdId && typeof ego !== "undefined" && ego && typeof ego.deleteProfile === "function") {
+    try { await ego.deleteProfile(verifiedId); } catch (cleanupError) {}
   }
   result = { ok: false, error: String(error && error.message ? error.message : error) };
 }
@@ -1427,7 +1429,7 @@ try {
   const found = (entries || []).find((entry) => entry && entry.name === __SESSION__);
   if (found) {
     const profileId = __PROFILE_ID__;
-    if (found.profileId && profileId && found.profileId !== profileId) {
+    if (!profileId || found.profileId !== profileId) {
       result = { ok: false, finished: false, error: "BROWSER_SESSION_PROFILE_MISMATCH" };
     } else {
       const task = found.ownership === "user"
@@ -1469,7 +1471,7 @@ try {
   if (selected.isDefault === true) { throw new Error("BROWSER_PROFILE_NOT_DEDICATED"); }
   const entries = await listTaskSpaces();
   const found = (entries || []).find((entry) => entry && entry.name === CONFIG.session);
-  if (found && found.profileId && found.profileId !== CONFIG.profileId) {
+  if (found && (!CONFIG.profileId || found.profileId !== CONFIG.profileId)) {
     throw new Error("BROWSER_SESSION_PROFILE_MISMATCH");
   }
   const task = !found
@@ -1827,13 +1829,14 @@ def build_ego_browser_script(
         f"const SESSION = {session_json};",
         f"const PROFILE_ID = {profile_json};",
         f"const ACTION = {action_json};",
+        "if (!PROFILE_ID) { throw new Error('BROWSER_PROFILE_REQUIRED'); }",
         "const availableProfiles = await profiles();",
         "const selectedProfile = availableProfiles.find((entry) => entry && entry.id === PROFILE_ID);",
         "if (!selectedProfile) { throw new Error('BROWSER_PROFILE_NOT_FOUND'); }",
         "if (selectedProfile.isDefault === true) { throw new Error('BROWSER_PROFILE_NOT_DEDICATED'); }",
         "const entries = await listTaskSpaces();",
         "const found = entries.find((entry) => entry && entry.name === SESSION);",
-        "if (found && found.profileId && found.profileId !== PROFILE_ID) { throw new Error('BROWSER_SESSION_PROFILE_MISMATCH'); }",
+        "if (found && found.profileId !== PROFILE_ID) { throw new Error('BROWSER_SESSION_PROFILE_MISMATCH'); }",
         "const task = !found",
         "  ? await createTaskSpace(SESSION, { profileId: PROFILE_ID })",
         "  : found.ownership === 'user'",
@@ -2479,11 +2482,12 @@ def _execute_case(
     timeout_seconds: int,
     secret_pool: list[str],
     request_timeout_seconds: int,
+    stats: CaseStats | None = None,
 ) -> tuple[dict[str, Any], CaseStats]:
     case_id = str(case["id"])
     started = time.monotonic()
     case_deadline = started + float(timeout_seconds)
-    stats = CaseStats()
+    stats = stats if stats is not None else CaseStats()
     effective_assertions = 0
     logs: dict[str, list[Mapping[str, Any]]] = {"browser": [], "api": [], "db": []}
     case_dir = evidence_root / case_id
@@ -3291,23 +3295,29 @@ def execute_tc_plan(
                     data=partial_data(),
                 )
         for case in cases:
-            result, stats = _execute_case(
-                case,
-                manifest=manifest,
-                environment=environment,
-                capability_set=capability_set,
-                adapter=adapter,
-                ensure_auth=ensure_auth,
-                api_request_fn=api_request_callable,
-                db_query_runner=db_query_callable,
-                evidence_root=evidence_root,
-                run_id=run_id,
-                object_prefix=object_prefix,
-                session=session,
-                timeout_seconds=timeout_seconds,
-                secret_pool=secret_pool,
-                request_timeout_seconds=request_timeout_seconds,
-            )
+            active_stats = CaseStats()
+            try:
+                result, stats = _execute_case(
+                    case,
+                    manifest=manifest,
+                    environment=environment,
+                    capability_set=capability_set,
+                    adapter=adapter,
+                    ensure_auth=ensure_auth,
+                    api_request_fn=api_request_callable,
+                    db_query_runner=db_query_callable,
+                    evidence_root=evidence_root,
+                    run_id=run_id,
+                    object_prefix=object_prefix,
+                    session=session,
+                    timeout_seconds=timeout_seconds,
+                    secret_pool=secret_pool,
+                    request_timeout_seconds=request_timeout_seconds,
+                    stats=active_stats,
+                )
+            except Exception:
+                created_objects += active_stats.created_objects
+                raise
             case_results.append(result)
             created_objects += stats.created_objects
             screenshots += stats.screenshots
