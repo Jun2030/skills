@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import locale
 import os
 import re
 import signal
+import stat
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -18,6 +20,7 @@ from review_common import (
     ReviewError,
     command_for_subprocess,
     review_time_for_zone,
+    sha256_file,
     write_json,
 )
 from review_evidence import (
@@ -33,9 +36,29 @@ STYLE_SUFFIXES = frozenset({".css", ".less", ".sass", ".scss", ".styl", ".stylus
 VUE_STYLE_START_RE = re.compile(r"^\s*<style(?:\s|>|$)", re.IGNORECASE)
 VUE_STYLE_END_RE = re.compile(r"</style\s*>", re.IGNORECASE)
 
+FAILURE_CATEGORY_LABELS = {
+    "MISSING_TOOL": "测试命令缺失",
+    "MISSING_DEPENDENCY": "测试依赖未就绪",
+    "COMPILE_FAILED": "编译或依赖符号失败",
+    "TIMED_OUT": "执行超时",
+    "COMMAND_FAILED": "测试命令异常退出",
+    "COVERAGE_REPORT_INVALID": "覆盖率报告缺失或不完整",
+}
+
 
 class UtExecutionError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "COMMAND_FAILED",
+        evidence_path: str = "",
+        tests: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.evidence_path = evidence_path
+        self.tests = dict(tests) if tests else None
 
 
 @dataclass(frozen=True)
@@ -484,9 +507,52 @@ def _full_test_command(target: UtTarget) -> list[str]:
             command.insert(insert_at, failure_property)
         if command and command[0].lower() in {"mvn", "mvn.cmd"} and os.name == "nt":
             command[0] = "mvn.cmd"
+        if target.module != "." and not {"-am", "--also-make"}.intersection(command):
+            if "-pl" in command:
+                insert_at = command.index("-pl") + 2
+            else:
+                insert_at = next(
+                    (
+                        index
+                        for index, token in enumerate(command)
+                        if token in {"test", "verify"} or token.startswith("org.jacoco:")
+                    ),
+                    len(command),
+                )
+            command[insert_at:insert_at] = ["-am"]
     elif command and command[0].lower() in {"pnpm", "pnpm.cmd"} and os.name == "nt":
         command[0] = "pnpm.cmd"
     return command
+
+
+def _test_environment(target: UtTarget) -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.pop("QUALITY_CHANGED_SOURCE_FILES", None)
+    if target.kind == "java":
+        existing = environment.get("MAVEN_OPTS", "").strip()
+        encoding_opt = "-Dfile.encoding=UTF-8"
+        if encoding_opt not in existing:
+            environment["MAVEN_OPTS"] = f"{existing} {encoding_opt}".strip()
+    return environment
+
+
+def _decode_output_bytes(raw: bytes) -> str:
+    if not raw:
+        return ""
+    fallback_encoding = locale.getpreferredencoding(False) or "gbk"
+    if fallback_encoding.lower() in {"utf-8", "utf8"}:
+        fallback_encoding = "gbk"
+    lines = raw.splitlines(keepends=True)
+    decoded: list[str] = []
+    for line in lines:
+        try:
+            decoded.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            try:
+                decoded.append(line.decode("gbk"))
+            except UnicodeDecodeError:
+                decoded.append(line.decode(fallback_encoding, errors="replace"))
+    return "".join(decoded)
 
 
 def _parse_junit(patterns: Sequence[str], snapshot: Path) -> dict[str, Any]:
@@ -905,6 +971,7 @@ def _run_command(
     environment: dict[str, str],
 ) -> tuple[int, float, str, str, bool]:
     started = time.monotonic()
+    timed_out = False
     try:
         process_command = command_for_subprocess(command)
         popen_options: dict[str, Any] = {}
@@ -919,27 +986,22 @@ def _run_command(
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=environment,
             **popen_options,
         )
     except FileNotFoundError as exc:
-        raise UtExecutionError(f"找不到测试命令: {command[0]}") from exc
+        raise UtExecutionError(
+            f"找不到测试命令: {command[0]}", category="MISSING_TOOL"
+        ) from exc
+    stdout_b = b""
+    stderr_b = b""
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-        return (
-            int(process.returncode),
-            time.monotonic() - started,
-            stdout or "",
-            stderr or "",
-            False,
-        )
+        stdout_b, stderr_b = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        timed_out = True
         _terminate_process_tree(process)
         try:
-            captured_stdout, captured_stderr = process.communicate(timeout=10)
+            stdout_b, stderr_b = process.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             _terminate_process_tree(process)
             try:
@@ -949,22 +1011,186 @@ def _run_command(
                 process.wait(timeout=5)
             for stream in (process.stdout, process.stderr):
                 if stream is not None:
-                    stream.close()
-            captured_stdout, captured_stderr = "", ""
-        stdout = captured_stdout or _timeout_text(exc.stdout)
-        stderr = captured_stderr or _timeout_text(exc.stderr)
-        return (
-            124,
-            time.monotonic() - started,
-            stdout,
-            stderr,
-            True,
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            stdout_b = stdout_b or _to_bytes(exc.stdout)
+            stderr_b = stderr_b or _to_bytes(exc.stderr)
+    return (
+        124 if timed_out else int(process.returncode),
+        time.monotonic() - started,
+        _decode_output_bytes(stdout_b),
+        _decode_output_bytes(stderr_b),
+        timed_out,
+    )
+
+
+def _to_bytes(value: str | bytes | None) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    return (value or "").encode("utf-8")
+
+
+_HIGH_SIGNAL_LOG_RE = re.compile(
+    r"(?:is not recognized|not found in .+|Command failed with exit code|"
+    r"找不到符号|程序包[^\s]+不存在|符号:|错误:\s*找不到|COMPILATION ERROR|"
+    r"^\[ERROR\]\s+/.+\.java|"
+    r"\bERR_MODULE_NOT_FOUND\b|\bMODULE_NOT_FOUND\b|\bERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL\b|"
+    r"suite crashed|Cannot find module|Failed to resolve)",
+    re.IGNORECASE,
+)
+_NOISE_LOG_RE = re.compile(
+    r"(?:^\s*\[Help \d+\]|cwiki\.apache\.org|Re-run Maven|To see the full stack trace|"
+    r"^\[INFO\]\s*(?:BUILD|---|$))",
+    re.IGNORECASE,
+)
+
+
+def _extract_failure_excerpt(stdout: str, stderr: str, limit: int = 3) -> str:
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in combined.splitlines()
+        if line.strip()
+    ]
+    meaningful = [line for line in lines if not _NOISE_LOG_RE.search(line)]
+    scored: list[tuple[int, int, str]] = []
+    for index, line in enumerate(meaningful):
+        score = 0
+        if _HIGH_SIGNAL_LOG_RE.search(line):
+            score = 100
+        elif re.search(r"^\[ERROR\]", line):
+            score = 60
+        elif re.search(r"(?:error|failed|exception|错误|失败)", line, re.IGNORECASE):
+            score = 40
+        if score:
+            scored.append((-score, index, line))
+    picked = [item[2] for item in sorted(scored)[:limit]]
+    if not picked:
+        picked = meaningful[-limit:] or lines[-limit:] or ["未生成有效单测报告"]
+    excerpt = " | ".join(dict.fromkeys(picked))
+    return excerpt[:400]
+
+
+def _classify_failure(text: str, *, default: str = "COMMAND_FAILED") -> str:
+    if re.search(
+        r"is not recognized|Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|"
+        r"找不到测试命令|vitest.*(?:不存在|缺失)",
+        text,
+        re.IGNORECASE,
+    ):
+        return "MISSING_DEPENDENCY"
+    if re.search(
+        r"COMPILATION ERROR|找不到符号|程序包[^\s]+不存在|错误:\s*找不到|Maven.*compile|maven-compiler-plugin",
+        text,
+        re.IGNORECASE,
+    ):
+        return "COMPILE_FAILED"
+    return default
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        stat_result = path.lstat()
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attrs = getattr(stat_result, "st_file_attributes", 0)
+    return path.is_symlink() or bool(attrs & reparse_flag)
+
+
+def _remove_directory_link(link: Path) -> None:
+    if not link.exists() and not os.path.lexists(link):
+        return
+    if not _is_reparse_point(link):
+        raise ReviewError(f"refusing to remove non-link node_modules path: {link}")
+    os.rmdir(link)
+
+
+def _web_package_manager(target: UtTarget) -> str:
+    command = _full_test_command(target)
+    first = Path(command[0]).name.lower()
+    for candidate in ("pnpm", "npm", "yarn"):
+        if first.startswith(candidate):
+            return candidate
+    return "pnpm"
+
+
+def _lockfile_names(pm: str) -> tuple[str, ...]:
+    if pm == "pnpm":
+        return ("pnpm-lock.yaml",)
+    if pm == "npm":
+        return ("package-lock.json", "npm-shrinkwrap.json")
+    return ("yarn.lock",)
+
+
+def _prepare_web_node_modules(
+    target: UtTarget,
+    source_repo_path: Path | None,
+) -> tuple[Path | None, str]:
+    link_path = target.snapshot / "node_modules"
+    if link_path.exists() or os.path.lexists(link_path):
+        return None, "快照已包含 node_modules，直接使用。"
+    if source_repo_path is None:
+        raise UtExecutionError(
+            f"{target.name}: node_modules 不存在，且 manifest 未记录源仓库路径",
+            category="MISSING_DEPENDENCY",
         )
+    source_modules = source_repo_path / "node_modules"
+    pm = _web_package_manager(target)
+    lock_names = _lockfile_names(pm)
+    source_locks = [name for name in lock_names if (source_repo_path / name).is_file()]
+    snapshot_locks = [name for name in lock_names if (target.snapshot / name).is_file()]
+    if not source_locks or sorted(source_locks) != sorted(snapshot_locks):
+        raise UtExecutionError(
+            f"{target.name}: 源仓库缺少匹配的锁文件（{', '.join(snapshot_locks or lock_names)}）",
+            category="MISSING_DEPENDENCY",
+        )
+    for name in snapshot_locks:
+        if sha256_file(target.snapshot / name) != sha256_file(source_repo_path / name):
+            raise UtExecutionError(
+                f"{target.name}: 源仓库 {name} 与快照不一致，拒绝复用其 node_modules",
+                category="MISSING_DEPENDENCY",
+            )
+    bin_names = None
+    package_json = target.snapshot / "package.json"
+    if package_json.is_file():
+        try:
+            scripts = json.loads(package_json.read_text(encoding="utf-8-sig")).get("scripts") or {}
+            test_unit_script = str(scripts.get("test:unit") or scripts.get("test") or "")
+            if "vitest" in test_unit_script:
+                bin_names = ["vitest.cmd", "vitest"]
+        except (OSError, ValueError):
+            pass
+    if bin_names and not any((source_modules / ".bin" / name).exists() for name in bin_names):
+        raise UtExecutionError(
+            f"{target.name}: 源仓库 node_modules 不完整（缺少 {bin_names[0]}）",
+            category="MISSING_DEPENDENCY",
+        )
+    try:
+        if os.name == "nt":
+            created = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(source_modules)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if created.returncode != 0:
+                raise OSError((created.stderr or created.stdout or "").strip())
+        else:
+            os.symlink(source_modules, link_path, target_is_directory=True)
+    except OSError as exc:
+        raise UtExecutionError(
+            f"{target.name}: 创建 node_modules 只读链接失败: {exc}",
+            category="MISSING_DEPENDENCY",
+        ) from exc
+    return link_path, f"复用源仓库依赖目录（{pm} 锁文件一致）"
 
 
 def _timeout_text(value: str | bytes | None) -> str:
     if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+        return _decode_output_bytes(value)
     return value or ""
 
 
@@ -1045,39 +1271,59 @@ def _execute_target(
     run_id: str,
     timeout: int,
     extra_secrets: Sequence[str] = (),
+    source_repo_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     test_patterns = _report_patterns(target, "tests")
     coverage_patterns = _report_patterns(target, "coverage")
     _clean_stale_reports(target, [*test_patterns, *coverage_patterns])
     command = _full_test_command(target)
-    environment = dict(os.environ)
-    environment.pop("QUALITY_CHANGED_SOURCE_FILES", None)
-    returncode, elapsed, stdout, stderr, timed_out = _run_command(
-        command,
-        cwd=target.snapshot,
-        timeout=timeout,
-        environment=environment,
-    )
-    tests = _parse_junit(test_patterns, target.snapshot)
-    command_record = {
-        "target": target.name,
-        "repository": target.repo_name,
-        "module": target.module,
-        "command": command,
-        "exitCode": returncode,
-        "timedOut": timed_out,
-        "elapsedSeconds": round(elapsed, 2),
-    }
-    log_text = (
-        f"$ {' '.join(command)}\n"
-        f"exit_code={returncode}\n"
-        f"elapsed_seconds={elapsed:.2f}\n"
-        f"timed_out={timed_out}\n\n"
-        f"--- stdout ---\n{stdout}\n"
-        f"--- stderr ---\n{stderr}\n"
-    )
+    environment = _test_environment(target)
+    created_link: Path | None = None
+    dependency_note = ""
+    stdout = ""
+    stderr = ""
+    elapsed = 0.0
+    returncode = 1
+    timed_out = False
+    tests = _empty_junit_summary()
+    try:
+        if target.kind == "web":
+            created_link, dependency_note = _prepare_web_node_modules(
+                target, source_repo_path
+            )
+        returncode, elapsed, stdout, stderr, timed_out = _run_command(
+            command,
+            cwd=target.snapshot,
+            timeout=timeout,
+            environment=environment,
+        )
+        tests = _parse_junit(test_patterns, target.snapshot)
+        command_record = {
+            "target": target.name,
+            "repository": target.repo_name,
+            "module": target.module,
+            "command": command,
+            "exitCode": returncode,
+            "timedOut": timed_out,
+            "elapsedSeconds": round(elapsed, 2),
+        }
+        if dependency_note:
+            command_record["dependencyResolution"] = dependency_note
+        log_text = (
+            f"$ {' '.join(command)}\n"
+            f"exit_code={returncode}\n"
+            f"elapsed_seconds={elapsed:.2f}\n"
+            f"timed_out={timed_out}\n\n"
+            f"--- stdout ---\n{stdout}\n"
+            f"--- stderr ---\n{stderr}\n"
+        )
+    finally:
+        if created_link is not None:
+            _remove_directory_link(created_link)
+
     def persist_failure_evidence(
         status: str,
+        failure_category: str,
         message: str,
         reports: Sequence[Path] = (),
     ) -> str:
@@ -1089,6 +1335,7 @@ def _execute_target(
             summary={
                 "target": target.name,
                 "status": status,
+                "failureCategory": failure_category,
                 "message": message,
                 "tests": {
                     "total": tests["total"],
@@ -1104,42 +1351,56 @@ def _execute_target(
         )
         return evidence_path
 
+    def failure_test_counts() -> dict[str, Any] | None:
+        if int(tests["total"]) <= 0:
+            return None
+        return {
+            "total": int(tests["total"]),
+            "passed": int(tests["passed"]),
+            "failed": int(tests["failed"]),
+            "duration": _duration_text(tests["seconds"] or elapsed),
+        }
+
+    excerpt = _extract_failure_excerpt(stdout, stderr)
     if timed_out:
         evidence_path = persist_failure_evidence(
+            "TIMED_OUT",
             "TIMED_OUT",
             f"全量单测超时（{timeout}s）。",
             tests["reports"],
         )
         raise UtExecutionError(
             redact_sensitive_text(
-                f"全量单测超时（{timeout}s）: {target.name}；证据: {evidence_path}",
+                f"全量单测超时（{timeout}s）；证据: {evidence_path}",
                 extra_secrets=extra_secrets,
-            )
+            ),
+            category="TIMED_OUT",
+            evidence_path=evidence_path,
+            tests=failure_test_counts(),
         )
     if tests["total"] <= 0:
-        detail = (stderr or stdout).strip().splitlines()[-1:] or ["未生成有效单测报告"]
+        category = _classify_failure(f"{excerpt}\n{stderr}", default="MISSING_DEPENDENCY")
         evidence_path = persist_failure_evidence(
             "NO_TEST_REPORT",
-            detail[0][:300],
+            category,
+            excerpt,
             tests["reports"],
         )
         raise UtExecutionError(
             redact_sensitive_text(
-                f"未取得有效单测结果: {target.name}: {detail[0][:300]}；"
-                f"证据: {evidence_path}",
+                f"未取得有效单测结果（{FAILURE_CATEGORY_LABELS[category]}）：{excerpt}；证据: {evidence_path}",
                 extra_secrets=extra_secrets,
-            )
+            ),
+            category=category,
+            evidence_path=evidence_path,
+            tests=failure_test_counts(),
         )
     if returncode != 0 and int(tests["failed"]) <= 0:
-        detail = (stderr or stdout).strip().splitlines()[-1:] or [
-            f"exit_code={returncode}"
-        ]
-        message = (
-            f"测试命令异常退出（exit_code={returncode}）"
-            f"且有效报告中未发现失败用例: {detail[0][:300]}"
-        )
+        category = _classify_failure(f"{excerpt}\n{stderr}")
+        message = f"测试命令异常退出（exit_code={returncode}）且有效报告中未发现失败用例: {excerpt}"
         evidence_path = persist_failure_evidence(
             "COMMAND_FAILED",
+            category,
             message,
             tests["reports"],
         )
@@ -1147,7 +1408,10 @@ def _execute_target(
             redact_sensitive_text(
                 f"{message}；证据: {evidence_path}",
                 extra_secrets=extra_secrets,
-            )
+            ),
+            category=category,
+            evidence_path=evidence_path,
+            tests=failure_test_counts(),
         )
     try:
         if target.kind == "java":
@@ -1163,6 +1427,7 @@ def _execute_target(
     except UtExecutionError as exc:
         evidence_path = persist_failure_evidence(
             "COVERAGE_REPORT_INVALID",
+            "COVERAGE_REPORT_INVALID",
             str(exc),
             tests["reports"],
         )
@@ -1170,7 +1435,10 @@ def _execute_target(
             redact_sensitive_text(
                 f"{exc}；证据: {evidence_path}",
                 extra_secrets=extra_secrets,
-            )
+            ),
+            category="COVERAGE_REPORT_INVALID",
+            evidence_path=evidence_path,
+            tests=failure_test_counts(),
         ) from exc
     test_seconds = max(0, int(round(float(tests["seconds"] or elapsed))))
     failures = ""
@@ -1227,6 +1495,39 @@ def _execute_target(
     }
 
 
+def _empty_junit_summary() -> dict[str, Any]:
+    return {
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "seconds": 0.0,
+        "failed_names": [],
+        "reports": [],
+    }
+
+
+def _source_repo_path_for(manifest: Mapping[str, Any], repo_name: str) -> Path | None:
+    for repo in manifest.get("repos") or []:
+        if isinstance(repo, Mapping) and str(repo.get("name") or "") == repo_name:
+            raw = str(repo.get("path") or repo.get("repo_path") or "").strip()
+            if raw:
+                return Path(raw).expanduser()
+    return None
+
+
+def _module_outcome_from_completed(module: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "name": str(module.get("name") or ""),
+        "status": "COMPLETED",
+        "category": "COMPLETED",
+        "evidencePath": str(module.get("evidencePath") or ""),
+        "actual": module.get("actual"),
+        "tests": module.get("tests"),
+        "message": "",
+    }
+
+
 def run_ut_execution(
     run_dir: Path,
     manifest: Mapping[str, Any],
@@ -1258,6 +1559,7 @@ def run_ut_execution(
         }
 
     modules: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = []
     changed_totals = {
         "lineCovered": 0,
         "lineTotal": 0,
@@ -1269,6 +1571,7 @@ def run_ut_execution(
     errors: list[str] = []
     completed = 0
     for target in targets:
+        source_repo_path = _source_repo_path_for(manifest, target.repo_name)
         try:
             module, changed, detail = _execute_target(
                 target,
@@ -1276,17 +1579,30 @@ def run_ut_execution(
                 run_id=run_id,
                 timeout=timeout,
                 extra_secrets=extra_secrets,
+                source_repo_path=source_repo_path,
             )
         except (UtExecutionError, ReviewError, OSError) as exc:
-            errors.append(
-                redact_sensitive_text(
-                    f"{target.name}: {exc}",
-                    extra_secrets=extra_secrets,
-                )
+            category = exc.category if isinstance(exc, UtExecutionError) else "COMMAND_FAILED"
+            message = redact_sensitive_text(str(exc), extra_secrets=extra_secrets)
+            error_entry = f"{target.name} [{category}]：{message}"
+            errors.append(error_entry)
+            outcomes.append(
+                {
+                    "name": target.name,
+                    "status": "FAILED",
+                    "category": category,
+                    "evidencePath": (
+                        exc.evidence_path if isinstance(exc, UtExecutionError) else ""
+                    ),
+                    "actual": None,
+                    "tests": exc.tests if isinstance(exc, UtExecutionError) else None,
+                    "message": message[:600],
+                }
             )
             continue
         completed += 1
         modules.append(module)
+        outcomes.append(_module_outcome_from_completed(module))
         for key in changed_totals:
             changed_totals[key] += int(changed.get(key, 0))
         total_tests += module["tests"]["total"]
@@ -1310,6 +1626,18 @@ def run_ut_execution(
                 "modules": modules,
                 "errors": errors,
             }
+        compact_outcomes = []
+        for outcome in outcomes:
+            item = {
+                "name": outcome["name"],
+                "status": outcome["status"],
+                "category": outcome["category"],
+                "evidencePath": outcome["evidencePath"],
+                "tests": outcome["tests"],
+                "actual": outcome["actual"],
+                "message": outcome["message"],
+            }
+            compact_outcomes.append(item)
         return redact_sensitive_value(
             {
                 "status": status,
@@ -1317,6 +1645,7 @@ def run_ut_execution(
                 "progress": {"completed": completed, "total": len(targets)},
                 "finishedAt": finished_at,
                 "data": partial_data,
+                "moduleOutcomes": compact_outcomes,
             },
             extra_secrets=extra_secrets,
         )

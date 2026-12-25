@@ -157,7 +157,12 @@
       "required": ["ut", "tc"],
       "properties": {
         "ut": { "$ref": "#/$defs/executionExtension" },
-        "tc": { "$ref": "#/$defs/executionExtension" }
+        "tc": {
+          "allOf": [
+            { "$ref": "#/$defs/executionExtension" },
+            { "not": { "required": ["moduleOutcomes"] } }
+          ]
+        }
       }
     },
     "utData": {
@@ -361,6 +366,14 @@
               "status": { "enum": ["PARTIAL", "FAILED", "BLOCKED"] }
             }
           }
+        },
+        {
+          "if": { "required": ["moduleOutcomes"] },
+          "then": {
+            "properties": {
+              "status": { "enum": ["PARTIAL", "FAILED"] }
+            }
+          }
         }
       ],
       "properties": {
@@ -388,6 +401,80 @@
             "evidencePath": {
               "type": "string",
               "pattern": "^\\.data/evidence/(ut|tc)/.+"
+            }
+          }
+        },
+        "moduleOutcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "status", "category", "evidencePath", "actual", "tests", "message"],
+            "allOf": [
+              {
+                "if": { "properties": { "status": { "const": "COMPLETED" } }, "required": ["status"] },
+                "then": {
+                  "properties": {
+                    "category": { "const": "COMPLETED" },
+                    "actual": { "$ref": "#/$defs/coverageCounts" },
+                    "tests": { "type": "object" }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "status": { "const": "FAILED" } }, "required": ["status"] },
+                "then": {
+                  "properties": {
+                    "category": { "enum": ["MISSING_TOOL", "MISSING_DEPENDENCY", "COMPILE_FAILED", "TIMED_OUT", "COMMAND_FAILED", "COVERAGE_REPORT_INVALID"] },
+                    "actual": { "type": "null" },
+                    "message": { "type": "string", "minLength": 1 }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "status": { "enum": ["COMPLETED", "FAILED"] },
+              "category": {
+                "enum": [
+                  "COMPLETED",
+                  "MISSING_TOOL",
+                  "MISSING_DEPENDENCY",
+                  "COMPILE_FAILED",
+                  "TIMED_OUT",
+                  "COMMAND_FAILED",
+                  "COVERAGE_REPORT_INVALID"
+                ]
+              },
+              "evidencePath": {
+                "oneOf": [
+                  { "type": "string", "const": "" },
+                  { "type": "string", "pattern": "^\\.data/evidence/ut/.+" }
+                ]
+              },
+              "actual": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "$ref": "#/$defs/coverageCounts" }
+                ]
+              },
+              "tests": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["total", "passed", "failed", "duration"],
+                    "properties": {
+                      "total": { "type": "integer", "minimum": 0 },
+                      "passed": { "type": "integer", "minimum": 0 },
+                      "failed": { "type": "integer", "minimum": 0 },
+                      "duration": { "type": "string" }
+                    }
+                  }
+                ]
+              },
+              "message": { "type": "string" }
             }
           }
         }

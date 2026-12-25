@@ -58,6 +58,7 @@ from review_tc_env import (
     TcEnvironment,
     TcEnvironmentError,
     api_request,
+    join_test_base_url,
     load_tc_environment,
     run_readonly_query,
     validate_readonly_sql,
@@ -918,6 +919,35 @@ def _origin_tuple(origin: str) -> tuple[str, str, int | None] | None:
     return (parsed.scheme, parsed.hostname.lower(), parsed.port)
 
 
+def _plan_requires_app(plan: Mapping[str, Any]) -> bool:
+    for doc in plan.get("documents") or []:
+        if isinstance(doc, Mapping):
+            parts = [part for part in str(doc.get("path") or "").replace("\\", "/").split("/") if part]
+            if len(parts) >= 2 and parts[0] == "docs" and parts[1].startswith("mobile"):
+                return True
+    for case in plan.get("cases") or []:
+        if not isinstance(case, Mapping):
+            continue
+        for step in case.get("browserActions") or case.get("actions") or []:
+            if isinstance(step, Mapping) and str(step.get("origin") or "").lower() == "app":
+                return True
+    return False
+
+
+def run_requires_app(run_dir: Path) -> bool:
+    for filename in ("tc-plan.json", "docs-index.json"):
+        candidate = run_dir / filename
+        if not candidate.is_file():
+            continue
+        try:
+            payload = read_json(candidate)
+        except Exception:
+            continue
+        if isinstance(payload, dict) and _plan_requires_app(payload):
+            return True
+    return False
+
+
 def resolve_browser_url(
     action: Mapping[str, Any],
     environment: TcEnvironment,
@@ -939,15 +969,17 @@ def resolve_browser_url(
             raise PlanValidationError("goto 地址不得包含凭据")
         url = candidate
     else:
-        origin = (
+        base_url = (
             environment.app_origin
             if str(action.get("origin") or "").lower() == "app"
             else environment.web_origin
         )
-        origin = str(origin or "").rstrip("/")
-        if not origin:
+        if not base_url:
             raise PlanValidationError("测试环境缺少可用 origin")
-        url = origin + (candidate if candidate.startswith("/") else "/" + candidate)
+        try:
+            url = join_test_base_url(base_url, candidate)
+        except TcEnvironmentError as exc:
+            raise PlanValidationError(str(exc)) from exc
     parsed_url = urllib.parse.urlparse(url)
     candidate_origin = _origin_tuple(url)
     allowed_origins = {
@@ -3606,7 +3638,12 @@ def run_tc_from_run_dir(
         test_db_config or Path("~/.config/recircle/test-db.json").expanduser()
     )
     try:
-        environment = load_tc_environment(snapshot, db_config, profile=profile)
+        environment = load_tc_environment(
+            snapshot,
+            db_config,
+            profile=profile,
+            require_app=_plan_requires_app(plan),
+        )
     except (TcEnvironmentError, OSError, ValueError) as exc:
         return blocked(f"TC_ENVIRONMENT_INVALID：{exc}")
     try:

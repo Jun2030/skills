@@ -249,7 +249,9 @@ def git_bytes(repo: Path, *args: Any) -> bytes:
 
 
 def git_paths(repo: Path, *args: Any) -> list[str]:
-    raw = git_bytes(repo, "-c", "core.quotepath=false", *args)
+    raw = git_bytes(
+        repo, "-c", "core.quotepath=false", "-c", "core.longpaths=true", *args
+    )
     paths = [
         part.decode("utf-8", errors="replace").replace("\\", "/")
         for part in raw.split(b"\0")

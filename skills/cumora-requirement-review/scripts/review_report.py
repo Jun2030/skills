@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import zipfile
 from decimal import Decimal, ROUND_HALF_UP
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +151,19 @@ V6_EXTENSION_KEYS = {
     "message",
     "progress",
     "evidence",
+    "moduleOutcomes",
+}
+
+EVIDENCE_DOC_LINE_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?$")
+EVIDENCE_TEXT_EXTENSIONS = {".md", ".txt", ".rst", ".csv"}
+EVIDENCE_BINARY_SOURCE_EXTENSIONS = {".docx", ".pdf"}
+UT_FAILURE_CATEGORIES = {
+    "MISSING_TOOL",
+    "MISSING_DEPENDENCY",
+    "COMPILE_FAILED",
+    "TIMED_OUT",
+    "COMMAND_FAILED",
+    "COVERAGE_REPORT_INVALID",
 }
 V6_TC_CASE_KEYS = {
     "id",
@@ -498,6 +513,10 @@ def _normalize_execution_for_report(
             if _is_nonempty_str(evidence.get("evidencePath")):
                 normalized_evidence["evidencePath"] = str(evidence["evidencePath"])
             extension["evidence"] = normalized_evidence
+        module_outcomes = raw.get("moduleOutcomes")
+        if kind == "ut" and status in {"PARTIAL", "FAILED"} and isinstance(module_outcomes, list):
+            if module_outcomes:
+                extension["moduleOutcomes"] = module_outcomes
         result[kind] = extension
     return result
 
@@ -660,6 +679,337 @@ def _normalize_quote_space(value: str) -> str:
     return " ".join(value.split())
 
 
+def _normalize_quote_equivalence(value: str) -> str:
+    text = value.replace("\\|", "|")
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return " ".join(text.split())
+
+
+def _strip_markdown_heading_marker(line: str) -> str:
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
+    return re.sub(r"\s+#+\s*$", "", text).strip()
+
+
+def _parse_document_ref(ref: str) -> tuple[str, str, int | None, int | None]:
+    path_part = ref
+    fragment = ""
+    if "#" in ref:
+        path_part, fragment = ref.split("#", 1)
+        fragment = fragment.strip()
+    line_start: int | None = None
+    line_end: int | None = None
+    inline_lines: str | None = None
+    match = EVIDENCE_DOC_LINE_RE.match(path_part)
+    if match is not None:
+        path_part = match.group("path")
+        line_start = int(match.group("start"))
+        line_end = int(match.group("end")) if match.group("end") else line_start
+    frag_line_match = re.search(r":(\d+)(?:-(\d+))?$", fragment)
+    if frag_line_match is not None:
+        inline_lines = frag_line_match.group(0)
+        frag_start = int(frag_line_match.group(1))
+        frag_end = (
+            int(frag_line_match.group(2))
+            if frag_line_match.group(2)
+            else frag_start
+        )
+        if line_start is None:
+            line_start, line_end = frag_start, frag_end
+        fragment = fragment[: -len(inline_lines)].rstrip()
+    return path_part.strip(), fragment, line_start, line_end
+
+
+def _extract_docx_lines_for_evidence(path: Path) -> list[str]:
+    try:
+        from xml.etree import ElementTree as ET
+    except Exception:
+        ET = None
+    namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml_bytes = archive.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        body = root.find(f"{namespace}body")
+        if body is None:
+            return []
+        for child in body.iterchildren():
+            tag = str(child.tag)
+            if tag == f"{namespace}p":
+                text = "".join(node.text or "" for node in child.iter(f"{namespace}t")).strip()
+                if text:
+                    style_node = child.find(f"{namespace}pPr/{namespace}pStyle")
+                    style_val = str(style_node.attrib.get(f"{namespace}val", "") or "") if style_node is not None else ""
+                    heading = re.match(r"^(?:Heading|标题)\s*([1-6])$", style_val, re.I)
+                    if heading is None and style_val.lower() in {f"{n}" for n in range(1, 7)} | {f"heading{n}" for n in range(1, 7)}:
+                        level = style_val[-1]
+                        text = "#" * int(level) + " " + text
+                    lines.append(text)
+            elif tag == f"{namespace}tbl":
+                for row in child.iter(f"{namespace}tr"):
+                    cells = []
+                    for cell in row.findall(f"{namespace}tc"):
+                        cell_text = " ".join(
+                            "".join(n.text or "" for n in p.iter(f"{namespace}t")).strip()
+                            for p in cell.findall(f"{namespace}p")
+                        ).strip()
+                        cells.append(cell_text)
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+        if any(line.strip() for line in lines):
+            return lines
+    except Exception:
+        pass
+    return _extract_docx_lines_via_python_docx(path)
+
+
+def _extract_docx_lines_via_python_docx(path: Path) -> list[str]:
+    from docx import Document  # type: ignore
+    from docx.table import Table  # type: ignore
+    from docx.text.paragraph import Paragraph  # type: ignore
+
+    document = Document(str(path))
+    lines: list[str] = []
+    for child in document.element.body.iterchildren():
+        tag = str(child.tag)
+        if tag.endswith("}p"):
+            paragraph = Paragraph(child, document)
+            text = paragraph.text.strip()
+            if text:
+                style_name = str(getattr(getattr(paragraph, "style", None), "name", "") or "")
+                heading = re.match(r"^(?:Heading|标题)\s*([1-6])$", style_name.strip(), re.I)
+                if heading:
+                    text = "#" * int(heading.group(1)) + " " + text
+                lines.append(text)
+        elif tag.endswith("}tbl"):
+            table = Table(child, document)
+            for row in table.rows:
+                cells = [cell.text.replace("\n", " / ").strip() for cell in row.cells]
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    return lines
+
+
+def _extract_pdf_lines_for_evidence(path: Path) -> list[str]:
+    text = ""
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(str(path))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+    except Exception:
+        text = ""
+    if not text:
+        try:
+            import fitz  # type: ignore
+
+            with fitz.open(str(path)) as document:
+                text = "\n".join(page.get_text() or "" for page in document).strip()
+        except Exception as exc:
+            raise ReviewError(f"PDF source text extraction failed: {exc}") from exc
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def _source_text_from_run_index(
+    run_dir: Path | None,
+    normalized_path: str,
+    snapshot_file: Path,
+) -> list[str] | None:
+    if run_dir is None:
+        return None
+    index_path = run_dir / "logs" / "source-text" / "index.json"
+    if not index_path.is_file():
+        return None
+    try:
+        index_data = read_json(index_path)
+    except ReviewError:
+        return None
+    for item in index_data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("source") or "").replace("\\", "/") != normalized_path:
+            continue
+        text_ref = str(item.get("text_ref") or "")
+        if not text_ref or item.get("status") != "ok":
+            return []
+        candidate = (run_dir / text_ref).resolve()
+        try:
+            candidate.relative_to(run_dir.resolve())
+        except ValueError:
+            return []
+        if not candidate.is_file():
+            return []
+        try:
+            raw_text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        body = raw_text.split("\n\n", 1)
+        content = body[1] if len(body) == 2 and body[0].startswith("SOURCE:") else raw_text
+        return [line for line in content.splitlines() if line.strip()]
+    return None
+
+
+def _read_document_evidence_lines(
+    evidence_path: Path,
+    *,
+    normalized_path: str,
+    run_dir: Path | None,
+    evidence_prefix: str,
+    errors: list[str],
+) -> tuple[list[str], str] | None:
+    suffix = evidence_path.suffix.lower()
+    if suffix in EVIDENCE_BINARY_SOURCE_EXTENSIONS:
+        from_index = _source_text_from_run_index(run_dir, normalized_path, evidence_path)
+        if from_index is not None and from_index:
+            return from_index, "extracted source text"
+        try:
+            lines = (
+                _extract_docx_lines_for_evidence(evidence_path)
+                if suffix == ".docx"
+                else _extract_pdf_lines_for_evidence(evidence_path)
+            )
+        except Exception as exc:
+            errors.append(
+                f"{evidence_prefix}.ref: cannot extract text from {normalized_path} ({type(exc).__name__})"
+            )
+            return None
+        if not lines:
+            errors.append(
+                f"{evidence_prefix}.ref: no extractable text in {normalized_path}; run source-text first"
+            )
+            return None
+        return lines, "extracted source text"
+    text = _read_snapshot_text(evidence_path, evidence_prefix, errors, label="document")
+    if text is None:
+        return None
+    return text.splitlines(), "text"
+
+
+def _select_document_evidence_region(
+    lines: list[str],
+    *,
+    fragment: str,
+    line_start: int | None,
+    line_end: int | None,
+) -> tuple[str, str | None, int, int]:
+    total = len(lines)
+    start_idx = 0
+    end_idx = total
+    if fragment:
+        fragment_clean = fragment.strip()
+        tc_id_match = re.search(r"\bTC-\d+\b", fragment_clean)
+        heading_part = (
+            fragment_clean[: tc_id_match.start()].strip(" ›-")
+            if tc_id_match
+            else fragment_clean
+        )
+        segments = [seg.strip() for seg in heading_part.split("›") if seg.strip()]
+        current_range: tuple[int, int] = (0, total)
+        matched_any = False
+        for seg in segments:
+            seg_norm = _normalize_quote_equivalence(
+                re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", seg)
+            )
+            found_range: tuple[int, int] | None = None
+            for index in range(current_range[0], current_range[1]):
+                raw_line = lines[index]
+                heading_match = re.match(r"^\s{0,3}(#{1,6})\s+(.*)$", raw_line)
+                if not heading_match:
+                    continue
+                level = len(heading_match.group(1))
+                raw_title = heading_match.group(2).strip()
+                title_norm = _normalize_quote_equivalence(
+                    re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", raw_title)
+                )
+                full_norm = _normalize_quote_equivalence(raw_title)
+                raw_seg_norm = _normalize_quote_equivalence(seg)
+                if (
+                    title_norm == seg_norm
+                    or full_norm == raw_seg_norm
+                    or (len(seg_norm) >= 3 and seg_norm in title_norm)
+                    or (len(raw_seg_norm) >= 3 and raw_seg_norm in full_norm)
+                ):
+                    seg_end = current_range[1]
+                    for cursor in range(index + 1, current_range[1]):
+                        next_heading = re.match(r"^\s{0,3}(#{1,6})\s", lines[cursor])
+                        if next_heading and len(next_heading.group(1)) <= level:
+                            seg_end = cursor
+                            break
+                    found_range = (index, seg_end)
+                    break
+            if found_range is None:
+                break
+            matched_any = True
+            current_range = found_range
+        if matched_any:
+            start_idx, end_idx = current_range
+            if tc_id_match:
+                token = tc_id_match.group(0)
+                for cursor in range(start_idx, end_idx):
+                    if token in lines[cursor]:
+                        start_idx, end_idx = cursor, min(total, cursor + 1)
+                        break
+        else:
+            for index, raw_line in enumerate(lines):
+                if fragment_clean in raw_line or _normalize_quote_equivalence(fragment_clean) in _normalize_quote_equivalence(raw_line):
+                    start_idx, end_idx = index, total
+                    break
+
+    if line_start is not None and line_end is not None:
+        if line_start < 1 or line_end < line_start or line_start > max(1, total):
+            return "\n".join(lines), None, 1, total
+        requested_start = max(1, line_start)
+        requested_end = min(total, line_end)
+        if fragment and not (start_idx + 1 <= requested_start <= max(start_idx + 1, end_idx)):
+            window_start = max(1, requested_start - 3)
+            window_end = min(total, requested_end + 3)
+            return (
+                "\n".join(lines[window_start - 1 : window_end]),
+                None,
+                window_start,
+                window_end,
+            )
+        else:
+            return (
+                "\n".join(lines[requested_start - 1 : requested_end]),
+                None,
+                requested_start,
+                requested_end,
+            )
+    if end_idx <= start_idx:
+        return "", f"empty fragment #{fragment}", 1, total
+    return "\n".join(lines[start_idx:end_idx]), None, start_idx + 1, end_idx
+
+
+def _closest_quote_excerpt(selected: str, quote: str) -> str:
+    lines = selected.splitlines()
+    if not lines:
+        return ""
+    eq_lines = [_normalize_quote_equivalence(line) for line in lines]
+    norm_q = _normalize_quote_equivalence(quote)
+    for prefix_len in range(min(len(norm_q), 24), 3, -1):
+        prefix = norm_q[:prefix_len]
+        for index, line_eq in enumerate(eq_lines):
+            pos = line_eq.find(prefix)
+            if pos >= 0:
+                snippet = " ".join(raw.strip() for raw in lines[index : index + 2] if raw.strip())
+                return snippet[:180]
+    norm_quote = _normalize_quote_equivalence(quote)
+    probe = norm_quote if len(norm_quote) <= 30 else norm_quote[:15] + norm_quote[-10:]
+    best_score = -1.0
+    best_index = 0
+    for index, raw_line in enumerate(lines):
+        candidate = _normalize_quote_equivalence(raw_line)
+        if not candidate:
+            continue
+        ratio = SequenceMatcher(None, probe, candidate[:120]).ratio()
+        if ratio > best_score:
+            best_score = ratio
+            best_index = index
+    snippet = " ".join(lines[max(0, best_index - 1) : best_index + 2]).strip()
+    snippet = re.sub(r"\s+", " ", snippet)
+    return snippet[:180]
 def _read_snapshot_text(
     path: Path,
     evidence_prefix: str,
@@ -684,6 +1034,8 @@ def _validate_evidence_item(
     *,
     manifest: dict[str, Any] | None,
     docs_index: dict[str, Any] | None,
+    run_dir: Path | None = None,
+    allowed_extra_doc_paths: set[str] | None = None,
 ) -> None:
     ref_value = item.get("ref")
     quote_value = item.get("quote")
@@ -766,9 +1118,21 @@ def _validate_evidence_item(
             return
         selected = "\n".join(lines[start - 1 : end])
         normalized_quote = _normalize_quote_space(quote)
-        if not normalized_quote or normalized_quote not in _normalize_quote_space(selected):
+        equivalence_quote = _normalize_quote_equivalence(quote)
+        if (
+            not normalized_quote
+            or (
+                normalized_quote not in _normalize_quote_space(selected)
+                and (
+                    not equivalence_quote
+                    or equivalence_quote not in _normalize_quote_equivalence(selected)
+                )
+            )
+        ):
+            closest = _closest_quote_excerpt(selected, quote)
+            suffix = f"; closest match in range: \"{closest}\"" if closest else ""
             errors.append(
-                f"{evidence_prefix}.quote: does not appear in {normalized_path}:{start}-{end}"
+                f"{evidence_prefix}.quote: does not appear verbatim (continuous substring, no ellipsis or paraphrase) in {normalized_path}:{start}-{end}{suffix}"
             )
         return
 
@@ -779,14 +1143,12 @@ def _validate_evidence_item(
         )
         return
 
-    path_part = ref
-    if "#" in ref:
-        path_part, fragment = ref.split("#", 1)
-        if not fragment.strip():
-            errors.append(
-                f"{evidence_prefix}.ref: document fragment after '#' must be non-empty"
-            )
-            return
+    if "#" in ref and not ref.split("#", 1)[1].strip():
+        errors.append(
+            f"{evidence_prefix}.ref: document fragment after '#' must be non-empty"
+        )
+        return
+    path_part, fragment, line_start, line_end = _parse_document_ref(ref)
     normalized_path = path_part.strip().replace("\\", "/")
     if not _check_relative_path(normalized_path):
         errors.append(
@@ -794,7 +1156,7 @@ def _validate_evidence_item(
         )
         return
     if docs_index is not None:
-        allowed_paths = {
+        allowed_paths = set(allowed_extra_doc_paths or set()) | {
             str(doc.get("path") or "").replace("\\", "/")
             for doc in [
                 *(docs_index.get("documents") or []),
@@ -830,18 +1192,50 @@ def _validate_evidence_item(
             f"{evidence_prefix}.ref: document evidence file not found: {normalized_path}"
         )
         return
-    text = _read_snapshot_text(
+    read_result = _read_document_evidence_lines(
         evidence_path,
-        evidence_prefix,
-        errors,
-        label="document",
+        normalized_path=normalized_path,
+        run_dir=run_dir,
+        evidence_prefix=evidence_prefix,
+        errors=errors,
     )
-    if text is None:
+    if read_result is None:
         return
-    normalized_quote = _normalize_quote_space(quote)
-    if not normalized_quote or normalized_quote not in _normalize_quote_space(text):
+    lines, source_kind = read_result
+    selected, _region_error, actual_start, actual_end = _select_document_evidence_region(
+        lines,
+        fragment=fragment,
+        line_start=line_start,
+        line_end=line_end,
+    )
+
+    def quote_in(candidate_text: str) -> bool:
+        if not candidate_text:
+            return False
+        norm_text = _normalize_quote_space(candidate_text)
+        norm_q = _normalize_quote_space(quote)
+        if norm_q and norm_q in norm_text:
+            return True
+        eq_q = _normalize_quote_equivalence(quote)
+        return bool(eq_q and eq_q in _normalize_quote_equivalence(candidate_text))
+
+    matched = quote_in(selected)
+    if not matched:
+        full_text = "\n".join(lines)
+        if quote_in(full_text):
+            selected = full_text
+            actual_start, actual_end = 1, len(lines)
+            matched = True
+    if not matched:
+        closest = _closest_quote_excerpt(selected, quote)
+        location = (
+            f"{normalized_path}:{actual_start}-{actual_end}"
+            if fragment or line_start is not None
+            else normalized_path
+        )
+        suffix = f"; closest match at {location}: \"{closest}\"" if closest else ""
         errors.append(
-            f"{evidence_prefix}.quote: does not appear in document {normalized_path}"
+            f"{evidence_prefix}.quote: does not appear verbatim (continuous substring, no ellipsis or paraphrase) in document {location}{suffix}"
         )
 
 
@@ -851,6 +1245,8 @@ def _validate_issue_evidence(
     *,
     manifest: dict[str, Any] | None,
     docs_index: dict[str, Any] | None,
+    run_dir: Path | None = None,
+    allowed_extra_doc_paths: set[str] | None = None,
 ) -> None:
     issues = data.get("issues")
     if not isinstance(issues, list):
@@ -870,6 +1266,8 @@ def _validate_issue_evidence(
                 errors,
                 manifest=manifest,
                 docs_index=docs_index,
+                run_dir=run_dir,
+                allowed_extra_doc_paths=allowed_extra_doc_paths,
             )
 
 
@@ -880,6 +1278,7 @@ def _validate_execution_extension(
     *,
     data_value: Any,
     data_path: str,
+    allow_module_outcomes: bool = False,
 ) -> None:
     if not isinstance(extension, dict):
         errors.append(f"{path}: must be an object")
@@ -955,6 +1354,17 @@ def _validate_execution_extension(
         errors.append(f"{path}.status: COMPLETED requires {data_path}")
     if status != "COMPLETED" and data_value is not None:
         errors.append(f"{path}.status: only COMPLETED may carry {data_path}")
+    if "moduleOutcomes" in extension:
+        if not (allow_module_outcomes and status in {"PARTIAL", "FAILED"}):
+            errors.append(
+                f"{path}.moduleOutcomes: only PARTIAL or FAILED UT extensions may carry moduleOutcomes"
+            )
+        else:
+            _validate_module_outcomes(
+                extension.get("moduleOutcomes"),
+                f"{path}.moduleOutcomes",
+                errors,
+            )
 
 
 def _validate_ut_reference(
@@ -1654,6 +2064,7 @@ def _validate_v6_extensions(data: dict[str, Any], errors: list[str], req_set: se
         errors,
         data_value=data.get("utData"),
         data_path="utData",
+        allow_module_outcomes=True,
     )
     _validate_execution_extension(
         execution.get("tc"),
@@ -1668,12 +2079,73 @@ def _validate_v6_extensions(data: dict[str, Any], errors: list[str], req_set: se
         _validate_tc_data(data.get("tcData"), errors, req_set)
 
 
+def _validate_module_outcomes(
+    value: Any,
+    path: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(value, list):
+        errors.append(f"{path}: must be an array")
+        return
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        prefix = f"{path}[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{prefix}: must be an object")
+            continue
+        allowed_keys = {"name", "status", "category", "evidencePath", "actual", "tests", "message"}
+        extra = sorted(set(item) - allowed_keys)
+        if extra:
+            errors.append(f"{prefix}: unexpected fields: {', '.join(extra)}")
+        name = item.get("name")
+        if not _is_nonempty_str(name):
+            errors.append(f"{prefix}.name: must be a non-empty string")
+        elif name in seen:
+            errors.append(f"{path}: duplicate module {name}")
+        else:
+            seen.add(str(name))
+        status = item.get("status")
+        if status not in {"COMPLETED", "FAILED"}:
+            errors.append(f"{prefix}.status: must be COMPLETED or FAILED")
+        category = item.get("category")
+        if status == "COMPLETED" and category != "COMPLETED":
+            errors.append(f"{prefix}.category: must be COMPLETED for completed modules")
+        if status == "FAILED" and category not in UT_FAILURE_CATEGORIES:
+            errors.append(f"{prefix}.category: invalid failure category")
+        evidence_path = item.get("evidencePath")
+        if evidence_path != "" and not _check_evidence_path(evidence_path, "ut"):
+            errors.append(f"{prefix}.evidencePath: must be empty or under .data/evidence/ut/")
+        if status == "FAILED":
+            if item.get("actual") is not None:
+                errors.append(f"{prefix}: failed modules must have null actual")
+            tests_value = item.get("tests")
+            if tests_value is not None and (
+                not isinstance(tests_value, dict)
+                or any(
+                    not isinstance(tests_value.get(key), int) or tests_value[key] < 0
+                    for key in ("total", "passed", "failed")
+                )
+                or not isinstance(tests_value.get("duration"), str)
+            ):
+                errors.append(f"{prefix}.tests: must be null or a valid test count summary")
+            if not isinstance(item.get("message"), str) or not item.get("message"):
+                errors.append(f"{prefix}.message: failed modules require a non-empty message")
+        else:
+            if not isinstance(item.get("actual"), dict) or not isinstance(item.get("tests"), dict):
+                errors.append(f"{prefix}: completed modules require object actual and tests")
+            if not isinstance(item.get("message"), str):
+                errors.append(f"{prefix}.message: must be a string")
+
+
 def validate_report_data(
     data: Any,
     manifest: dict[str, Any] | None = None,
     change_set: dict[str, Any] | None = None,
     docs_index: dict[str, Any] | None = None,
     tc_plan: dict[str, Any] | None = None,
+    *,
+    run_dir: Path | None = None,
+    extra_allowed_doc_paths: set[str] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not isinstance(data, dict):
@@ -2040,6 +2512,15 @@ def validate_report_data(
             docs_index=docs_index,
             tc_plan=tc_plan,
         )
+    if isinstance(data.get("issues"), list):
+        _validate_issue_evidence(
+            data,
+            errors,
+            manifest=manifest,
+            docs_index=docs_index,
+            run_dir=run_dir,
+            allowed_extra_doc_paths=extra_allowed_doc_paths,
+        )
     _scan_sensitive(data, "report-data", errors)
     return errors
 
@@ -2208,14 +2689,6 @@ def _validate_against_run_context(
             manifest=manifest,
             tc_plan=tc_plan,
         )
-    _validate_issue_evidence(
-        data,
-        errors,
-        manifest=manifest,
-        docs_index=docs_index,
-    )
-
-
 def build_ai_prompt(issue: dict[str, Any]) -> str:
     opening = PROMPT_OPENING_DECISION if issue.get("needsDecision") else PROMPT_OPENING_FIX
     problem_lines = [f"- {issue.get('title', '')}。{issue.get('description', '')}"]
@@ -2349,6 +2822,55 @@ def _execution_status_label(status: Any) -> str:
     }.get(str(status or ""), "状态待确认")
 
 
+UT_FAILURE_CATEGORY_LABELS_MD = {
+    "MISSING_TOOL": "测试命令缺失",
+    "MISSING_DEPENDENCY": "测试依赖未就绪",
+    "COMPILE_FAILED": "编译或依赖符号失败",
+    "TIMED_OUT": "执行超时",
+    "COMMAND_FAILED": "命令异常退出",
+    "COVERAGE_REPORT_INVALID": "覆盖率报告不完整",
+}
+
+
+def _markdown_module_outcomes_table(execution: dict[str, Any]) -> list[str]:
+    outcomes = execution.get("moduleOutcomes")
+    if not isinstance(outcomes, list) or not outcomes:
+        return []
+    lines = [
+        "### 模块执行明细（未形成主口径指标，仅供参考）",
+        "",
+        "| 模块 | 状态 / 原因分类 | 单测（通过 / 失败 / 总数） | 整模块行覆盖率（参考） | 整模块分支覆盖率（参考） | 说明 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in outcomes:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "—")
+        status = str(item.get("status") or "")
+        category = str(item.get("category") or "")
+        status_label = "已完成" if status == "COMPLETED" else UT_FAILURE_CATEGORY_LABELS_MD.get(category, category or "失败")
+        tests = item.get("tests") if isinstance(item.get("tests"), dict) else {}
+        tests_text = (
+            f"{tests.get('passed', 0)} / {tests.get('failed', 0)} / {tests.get('total', 0)}"
+            if tests
+            else "—"
+        )
+        actual = item.get("actual") if isinstance(item.get("actual"), dict) else {}
+        line_cell = "—"
+        branch_cell = "—"
+        if actual:
+            line_rate_text = _rate_text(_count_rate(actual.get("lineCovered"), actual.get("lineTotal")))
+            branch_rate_text = _rate_text(_count_rate(actual.get("branchCovered"), actual.get("branchTotal")))
+            line_cell = f"{line_rate_text}（{actual.get('lineCovered', 0)}/{actual.get('lineTotal', 0)}）"
+            branch_cell = f"{branch_rate_text}（{actual.get('branchCovered', 0)}/{actual.get('branchTotal', 0)}）"
+        note = str(item.get("message") or ("无可统计代码" if actual and actual.get("lineTotal") == 0 else "已完成"))[:300]
+        lines.append(
+            f"| {_table_cell(name)} | {_table_cell(status_label)} | {tests_text} | {_table_cell(line_cell)} | {_table_cell(branch_cell)} | {_table_cell(note)} |"
+        )
+    lines.append("")
+    return lines
+
+
 def _execution_combo(execution: dict[str, Any]) -> str:
     parts = ["审查"]
     if bool((execution.get("ut") or {}).get("requested")):
@@ -2399,6 +2921,8 @@ def _markdown_extension_state(kind: str, execution: dict[str, Any]) -> list[str]
     else:
         lines.append("本次已请求执行，但未形成完整、可验证的指标；不生成空图，也不写成 0%。")
     lines.append("")
+    if is_ut:
+        lines.extend(_markdown_module_outcomes_table(execution))
     return lines
 
 
@@ -3108,6 +3632,8 @@ def validate_and_render_report(
     change_set: dict[str, Any] | None = None,
     docs_index: dict[str, Any] | None = None,
     tc_plan: dict[str, Any] | None = None,
+    run_dir: Path | None = None,
+    extra_allowed_doc_paths: set[str] | None = None,
 ) -> tuple[str, str]:
     errors = validate_report_data(
         data,
@@ -3115,6 +3641,8 @@ def validate_and_render_report(
         change_set=change_set,
         docs_index=docs_index,
         tc_plan=tc_plan,
+        run_dir=run_dir,
+        extra_allowed_doc_paths=extra_allowed_doc_paths,
     )
     if errors:
         raise ReviewError("report-data validation failed: " + "; ".join(errors))

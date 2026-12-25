@@ -487,6 +487,56 @@ function renderExtensionStatePanelV6(kind, extension){
       </div>
     </div>`;
 }
+
+const V6_UT_FAILURE_CATEGORY_LABELS = {
+  MISSING_TOOL: '测试命令缺失',
+  MISSING_DEPENDENCY: '测试依赖未就绪',
+  COMPILE_FAILED: '编译或依赖符号失败',
+  TIMED_OUT: '执行超时',
+  COMMAND_FAILED: '命令异常退出',
+  COVERAGE_REPORT_INVALID: '覆盖率报告不完整'
+};
+function renderModuleOutcomesTableV6(extension){
+  const outcomes = Array.isArray(extension?.moduleOutcomes) ? extension.moduleOutcomes : [];
+  if (!outcomes.length) return '';
+  const rows = outcomes.map(item => {
+    const status = String(item?.status || '');
+    const category = String(item?.category || '');
+    const statusLabel = status === 'COMPLETED' ? '已完成' : (V6_UT_FAILURE_CATEGORY_LABELS[category] || category || '失败');
+    const toneClass = status === 'COMPLETED' ? 'pass' : 'fail';
+    const tests = item?.tests || null;
+    const actual = item?.actual || null;
+    const lineRate = actual ? rateFromCountsV6(actual.lineCovered, actual.lineTotal) : null;
+    const branchRate = actual ? rateFromCountsV6(actual.branchCovered, actual.branchTotal) : null;
+    const lineText = actual
+      ? `${hasRateV6(lineRate) ? pctTextV6(lineRate) : '—'}（${Number(actual.lineCovered || 0)}/${Number(actual.lineTotal || 0)}）`
+      : '—';
+    const branchText = actual
+      ? `${hasRateV6(branchRate) ? pctTextV6(branchRate) : '—'}（${Number(actual.branchCovered || 0)}/${Number(actual.branchTotal || 0)}）`
+      : '—';
+    const testsText = tests
+      ? `${Number(tests.passed || 0)} / ${Number(tests.failed || 0)} / ${Number(tests.total || 0)}`
+      : '—';
+    const note = String(item?.message || (actual && !Number(actual.lineTotal) ? '无可统计代码' : '已完成')).slice(0, 300);
+    return `<tr>
+      <td><b>${esc(item?.name || '—')}</b></td>
+      <td><span class="tc-status ${toneClass}"><i></i>${esc(statusLabel)}</span></td>
+      <td>${esc(testsText)}</td>
+      <td>${esc(lineText)}</td>
+      <td>${esc(branchText)}</td>
+      <td>${esc(note)}</td>
+    </tr>`;
+  }).join('');
+  return `<section class="v6-scope-proof" style="margin-top:14px">
+    <div class="v6-scope-proof-head">
+      <div><h3>模块执行明细</h3><p>未形成主口径指标，以下已完成模块结果与失败原因仅供参考，不生成合计覆盖率。</p></div>
+    </div>
+    <table class="data-table v6-execution-table">
+      <thead><tr><th>模块</th><th>状态 / 原因分类</th><th>单测（通过 / 失败 / 总数）</th><th>整模块行覆盖率（参考）</th><th>整模块分支覆盖率（参考）</th><th>说明</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </section>`;
+}
 function moduleStatusMetaV6(module){
   const meta = V6_STATE_META[module.status] || {label: '状态待确认', tone: 'failed'};
   const toneClass = meta.tone === 'done' ? 'pass' : meta.tone === 'failed' ? 'fail' : meta.tone;
@@ -496,7 +546,7 @@ function renderUTV6(scenario){
   const root = document.getElementById('utContent');
   const data = REPORT_V6.utData;
   if (!extensionIsCompletedV6(scenario.ut) || !data){
-    root.innerHTML = renderExtensionStatePanelV6('ut', scenario.ut);
+    root.innerHTML = renderExtensionStatePanelV6('ut', scenario.ut) + renderModuleOutcomesTableV6(scenario.ut);
     return;
   }
   const agg = utAggregateViewV6();

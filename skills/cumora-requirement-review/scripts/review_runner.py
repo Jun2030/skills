@@ -73,6 +73,7 @@ from review_report import (
     compute_ut_scope_key,
     render_html,
     render_markdown,
+    _validate_issue_evidence,
     validate_report_data,
 )
 from review_stage4 import (
@@ -90,6 +91,7 @@ from review_tc_runner import (
     TcPlanError,
     execute_tc_plan,
     load_tc_plan,
+    run_requires_app,
     validate_plan,
     validate_compiled_plan_actions,
 )
@@ -410,16 +412,44 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                 _tc_test_db_path(config),
                 profile=_tc_profile(config),
             )
+            app_valid = True
+            app_warning = ""
+            try:
+                load_tc_environment(
+                    sekeuitest_path,
+                    _tc_test_db_path(config),
+                    profile=_tc_profile(config),
+                    require_app=True,
+                )
+            except TcEnvironmentError as app_exc:
+                app_valid = False
+                app_warning = str(app_exc)
             checks["tc_environment"] = {
                 "valid": True,
+                "appValid": app_valid,
+                "blockingForTc": False,
+                "blockingForAppTc": not app_valid,
                 "profile": environment.profile,
                 "webOrigin": environment.web_origin,
                 "appOrigin": environment.app_origin,
                 "companyName": environment.company_name,
             }
+            if not app_valid:
+                warnings.append(
+                    f"TC app environment unavailable (only blocks app-end TC): {app_warning}"
+                )
+            for note in environment.environment_warnings:
+                warnings.append(f"TC app environment note: {note}")
         except TcEnvironmentError as exc:
             warnings.append(f"TC test environment invalid: {exc}")
-            checks["tc_environment"] = {"valid": False}
+            warnings.append(
+                "TC 环境校验未通过：若执行 TC（discover-api / execute-tc）将被 BLOCKED；可先用 --no-tc 跳过 TC 或先修复测试环境配置。"
+            )
+            checks["tc_environment"] = {
+                "valid": False,
+                "blockingForTc": True,
+                "error": str(exc),
+            }
     else:
         checks["tc_environment"] = {"skipped": True}
 
@@ -548,6 +578,34 @@ def _execution_config(config: dict[str, Any], kind: str) -> dict[str, Any]:
 
 def _tc_profile(config: dict[str, Any]) -> str:
     return str(_execution_config(config, "tc").get("profile") or "v1_test")
+
+
+def _extra_evidence_doc_paths(
+    manifest: dict[str, Any] | None,
+    config: dict[str, Any] | None = None,
+) -> set[str]:
+    paths = {
+        "docs/_meta/STAGE4_TEST_CASE_SPEC.md",
+        "docs/_meta/STAGE4_TEST_CASE_TEMPLATE.md",
+    }
+    candidates: list[str] = []
+    if isinstance(manifest, dict):
+        raw = manifest.get("stage4_spec_path")
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+    if isinstance(config, dict):
+        raw_cfg = str(_execution_config(config, "tc").get("stage4Spec") or "").strip()
+        if raw_cfg:
+            candidates.append(raw_cfg)
+    for raw_path in candidates:
+        normalized = raw_path.replace("\\", "/").lstrip("./")
+        if (
+            normalized.startswith("docs/")
+            and ".." not in normalized.split("/")
+            and not normalized.startswith("docs/审查报告")
+        ):
+            paths.add(normalized)
+    return paths
 
 
 def _tc_test_db_path(config: dict[str, Any]) -> Path:
@@ -2064,14 +2122,24 @@ def cmd_discover_api(args: argparse.Namespace) -> dict[str, Any]:
             snapshot,
             _tc_test_db_path(config),
             profile=_tc_profile(config),
+            require_app=run_requires_app(run_dir),
         )
+    except TcEnvironmentError as exc:
+        detail = redact_sensitive_text(str(exc), extra_secrets=secrets)
+        return _write_tc_blocked(
+            run_dir,
+            manifest,
+            f"TC_ENV_INVALID：{detail}",
+            extra_secrets=secrets,
+        )
+    try:
         capability_manifest = discover_api_capabilities(manifest, snapshot, environment)
     except Exception as exc:
         detail = redact_sensitive_text(str(exc), extra_secrets=secrets)
         return _write_tc_blocked(
             run_dir,
             manifest,
-            f"TC_ENVIRONMENT_OR_API_DISCOVERY_FAILED：{detail}",
+            f"TC_API_DISCOVERY_FAILED：{type(exc).__name__}: {detail}",
             extra_secrets=secrets,
         )
 
@@ -2418,6 +2486,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             snapshot,
             _tc_test_db_path(config),
             profile=_tc_profile(config),
+            require_app=run_requires_app(run_dir),
         )
     except TcEnvironmentError as exc:
         return _block_tc_gate(
@@ -2501,11 +2570,17 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
 
 def _load_issues_input(path: Path) -> list[dict[str, Any]]:
     data = read_json(path)
+    raw_items: Any = None
     if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    if isinstance(data, dict) and isinstance(data.get("issues"), list):
-        return [item for item in data["issues"] if isinstance(item, dict)]
-    raise ReviewError("issues input must be a JSON array or an object with an 'issues' array")
+        raw_items = data
+    elif isinstance(data, dict) and isinstance(data.get("issues"), list):
+        raw_items = data["issues"]
+    if raw_items is None:
+        raise ReviewError("issues input must be a JSON array or an object with an 'issues' array")
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ReviewError(f"issues[{index}] must be a JSON object")
+    return list(raw_items)
 
 
 def _load_extension_result(
@@ -2553,6 +2628,29 @@ def _load_extension_result(
         "evidence": raw.get("evidence"),
         "path": str(path),
     }
+    if kind == "ut" and status in {"PARTIAL", "FAILED"}:
+        raw_outcomes = raw.get("moduleOutcomes")
+        if isinstance(raw_outcomes, list) and raw_outcomes:
+            result["moduleOutcomes"] = raw_outcomes
+        else:
+            derived: list[dict[str, Any]] = []
+            result_data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            for module in result_data.get("modules") or []:
+                if not isinstance(module, dict):
+                    continue
+                derived.append(
+                    {
+                        "name": str(module.get("name") or ""),
+                        "status": "COMPLETED",
+                        "category": "COMPLETED",
+                        "evidencePath": str(module.get("evidencePath") or ""),
+                        "actual": module.get("actual"),
+                        "tests": module.get("tests"),
+                        "message": "",
+                    }
+                )
+            if derived:
+                result["moduleOutcomes"] = derived
     if result["status"] == "COMPLETED" and not isinstance(result["data"], dict):
         raise ReviewError(f"{kind} result status COMPLETED requires an object data payload")
     return result
@@ -2855,6 +2953,13 @@ def _prepare_extension_inputs(
                 evidence.pop("evidencePath", None)
         if isinstance(evidence, dict):
             extension["evidence"] = evidence
+        if (
+            kind == "ut"
+            and status in {"PARTIAL", "FAILED"}
+            and isinstance(result.get("moduleOutcomes"), list)
+            and result["moduleOutcomes"]
+        ):
+            extension["moduleOutcomes"] = result["moduleOutcomes"]
         if status != "COMPLETED" or not isinstance(result.get("data"), dict):
             if status == "COMPLETED":
                 extension["status"] = "BLOCKED"
@@ -3282,6 +3387,63 @@ def _validate_extension_provenance(
         data.get("execution") if isinstance(data.get("execution"), dict) else {}
     )
     _validate_partial_evidence_paths(run_dir, manifest, execution, errors)
+    ut_extension = execution.get("ut")
+    if (
+        isinstance(ut_extension, dict)
+        and ut_extension.get("status") in {"PARTIAL", "FAILED"}
+        and isinstance(ut_extension.get("moduleOutcomes"), list)
+    ):
+        result_path = run_dir / "ut-result.json"
+        expected_outcomes: list[dict[str, Any]] | None = None
+        if result_path.is_file():
+            try:
+                derived_outcomes = _load_extension_result(run_dir, "ut") or {}
+                expected_outcomes = derived_outcomes.get("moduleOutcomes") or None
+            except (ReviewError, OSError, ValueError):
+                expected_outcomes = None
+        if expected_outcomes is not None and ut_extension["moduleOutcomes"] != expected_outcomes:
+            errors.append(
+                "execution.ut.moduleOutcomes: does not match ut-result.json moduleOutcomes"
+            )
+        run_id = str(manifest.get("run_id") or run_dir.name)
+        for index, item in enumerate(ut_extension["moduleOutcomes"]):
+            if not isinstance(item, dict):
+                continue
+            evidence_path = str(item.get("evidencePath") or "")
+            if not evidence_path:
+                continue
+            target_dir = _provenance_evidence_dir(run_dir, "ut", evidence_path)
+            if target_dir is None or not target_dir.is_dir():
+                errors.append(
+                    f"execution.ut.moduleOutcomes[{index}].evidencePath: evidence directory not found"
+                )
+                continue
+            parts = [part for part in evidence_path.split("/") if part]
+            if len(parts) < 5 or parts[3] != run_id:
+                errors.append(
+                    f"execution.ut.moduleOutcomes[{index}].evidencePath: must be under .data/evidence/ut/{run_id}/"
+                )
+            summary_path = target_dir / "summary.json"
+            if summary_path.is_file():
+                try:
+                    summary = read_json(summary_path)
+                except ReviewError:
+                    continue
+                if isinstance(summary, dict):
+                    if (
+                        item.get("status") == "COMPLETED"
+                        and summary.get("actual") != item.get("actual")
+                    ):
+                        errors.append(
+                            f"execution.ut.moduleOutcomes[{index}].actual: does not match evidence summary.json"
+                        )
+                    summary_tests = summary.get("tests") if isinstance(summary.get("tests"), dict) else {}
+                    outcome_tests = item.get("tests") if isinstance(item.get("tests"), dict) else {}
+                    for key in ("total", "passed", "failed", "duration"):
+                        if summary_tests.get(key) != outcome_tests.get(key):
+                            errors.append(
+                                f"execution.ut.moduleOutcomes[{index}].tests.{key}: does not match evidence summary.json"
+                            )
     for kind, data_key in (("ut", "utData"), ("tc", "tcData")):
         extension = execution.get(kind)
         status = (
@@ -3305,6 +3467,8 @@ def _validate_report_with_run_context(
     change_set: dict[str, Any] | None,
     docs_index: dict[str, Any] | None,
     data: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     tc_plan: dict[str, Any] | None = None
@@ -3322,10 +3486,11 @@ def _validate_report_with_run_context(
             change_set=change_set,
             docs_index=docs_index,
             tc_plan=tc_plan,
+            run_dir=run_dir,
+            extra_allowed_doc_paths=_extra_evidence_doc_paths(manifest, config),
         )
     )
-    if not errors:
-        errors.extend(_validate_extension_provenance(run_dir, manifest, data))
+    errors.extend(_validate_extension_provenance(run_dir, manifest, data))
     return errors
 
 
@@ -3419,6 +3584,7 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
         change_set,
         docs_index,
         data,
+        config=load_config(getattr(args, "config", None)),
     )
     if errors:
         return {
@@ -3453,6 +3619,73 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "issues", None):
+        run_dir = run_dir_arg(args.run)
+        manifest = load_run(run_dir)
+        docs_index = (
+            read_json(run_dir / "docs-index.json")
+            if (run_dir / "docs-index.json").is_file()
+            else None
+        )
+        issues_path = Path(args.issues).expanduser().resolve()
+        raw_issues = _load_issues_input(issues_path)
+        issues_data: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for index, item in enumerate(raw_issues, 1):
+            wrapped = dict(item)
+            if not wrapped.get("id"):
+                wrapped["id"] = f"ITEM-{index:03d}"
+            evidence_items = wrapped.get("evidence")
+            if not isinstance(evidence_items, list) or not evidence_items:
+                errors.append(f"issues[{index - 1}].evidence: must be a non-empty array")
+            else:
+                for ev_index, ev in enumerate(evidence_items):
+                    if not isinstance(ev, dict):
+                        errors.append(f"issues[{index - 1}].evidence[{ev_index}]: must be an object")
+                        continue
+                    if not isinstance(ev.get("ref"), str) or not str(ev.get("ref") or "").strip():
+                        errors.append(f"issues[{index - 1}].evidence[{ev_index}].ref: must be a non-empty string")
+                    if not isinstance(ev.get("quote"), str) or not str(ev.get("quote") or "").strip():
+                        errors.append(f"issues[{index - 1}].evidence[{ev_index}].quote: must be a non-empty string")
+            issues_data.append(wrapped)
+        doc_evidence_errors: list[str] = []
+        _validate_issue_evidence(
+            {"issues": issues_data},
+            doc_evidence_errors,
+            manifest=manifest,
+            docs_index=docs_index,
+            run_dir=run_dir,
+            allowed_extra_doc_paths=_extra_evidence_doc_paths(
+                manifest, load_config(getattr(args, "config", None))
+            ),
+        )
+        errors.extend(doc_evidence_errors)
+        schema_path = (
+            Path(__file__).resolve().parents[1]
+            / "references"
+            / "schemas"
+            / "role-output.schema.json"
+        )
+        try:
+            from jsonschema import Draft202012Validator  # type: ignore
+        except ImportError:
+            Draft202012Validator = None  # type: ignore
+        if Draft202012Validator is not None and schema_path.is_file():
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            issue_schema = schema["properties"]["issues"]["items"]
+            validator = Draft202012Validator(issue_schema)
+            for index, item in enumerate(issues_data):
+                for error in sorted(validator.iter_errors(item), key=lambda e: list(e.path)):
+                    location = ".".join(str(part) for part in error.absolute_path) or "<issue>"
+                    errors.append(f"issues[{index}].{location}: schema violation ({error.validator})")
+        return {
+            "ok": not errors,
+            "run_id": manifest.get("run_id"),
+            "checkedIssues": len(issues_data),
+            "errors": errors,
+            "warnings": [],
+        }
+
     if getattr(args, "data", None):
         data_file = Path(args.data).expanduser().resolve()
         data = read_json(data_file)
@@ -3481,6 +3714,7 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
         change_set,
         docs_index,
         data,
+        config=load_config(getattr(args, "config", None)),
     )
     return {
         "ok": not errors,
@@ -3519,6 +3753,7 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
         change_set or None,
         docs_index or None,
         data,
+        config=load_config(getattr(args, "config", None)),
     )
     if errors:
         return {"ok": False, "errors": errors}
@@ -3816,7 +4051,12 @@ def _stage_publish_evidence(
             shutil.rmtree(stage_root)
 
 
-def _git_add_paths(repo: Path, paths: Sequence[str]) -> None:
+def _git_add_paths(
+    repo: Path,
+    paths: Sequence[str],
+    *,
+    force: bool = False,
+) -> None:
     budget = 12000
     batch: list[str] = []
     size = 0
@@ -3824,8 +4064,12 @@ def _git_add_paths(repo: Path, paths: Sequence[str]) -> None:
     def flush() -> None:
         if not batch:
             return
+        command = ["git", "-C", repo, "-c", "core.longpaths=true", "add"]
+        if force:
+            command.append("-f")
+        command.extend(["--", *batch])
         add = run(
-            ["git", "-C", repo, "add", "--", *batch],
+            command,
             check=False,
         )
         if add.returncode != 0:
@@ -3864,6 +4108,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         change_set,
         docs_index,
         data,
+        config=load_config(getattr(args, "config", None)),
     )
     if errors:
         return {"ok": False, "errors": errors}
@@ -3949,6 +4194,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "html_path": rel_html,
         "data_path": rel_data,
         "commit_message": message,
+        "forcedAdd": True,
+        "forceAddReason": "publish allowlist is scope-verified before staging and may include gitignored *.json/*.xml evidence",
+        "longPaths": True,
         "push": not args.no_push,
         "retry_limit": 2,
         "worktree": str(publish_root),
@@ -4002,7 +4250,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     extra_secrets=extra_secrets,
                 )
             add_paths = [rel_html, rel_data, *evidence_staged]
-            _git_add_paths(publish_root, add_paths)
+            _git_add_paths(publish_root, add_paths, force=True)
             staged_paths = git_paths(
                 publish_root, "diff", "--cached", "--name-only", "-z"
             )
@@ -4017,7 +4265,16 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     + ", ".join(staged_paths or ["<empty>"])
                 )
             commit = run(
-                ["git", "-C", publish_root, "commit", "-m", message],
+                [
+                    "git",
+                    "-C",
+                    publish_root,
+                    "-c",
+                    "core.longpaths=true",
+                    "commit",
+                    "-m",
+                    message,
+                ],
                 check=False,
             )
             if commit.returncode != 0:
@@ -4035,6 +4292,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     "commit_message": message,
                     "html_path": rel_html,
                     "data_path": rel_data,
+                    "forcedAdd": True,
+                    "forceAddReason": plan["forceAddReason"],
+                    "longPaths": True,
                     "evidence": (
                         _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
                         if evidence_summary
@@ -4086,6 +4346,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 "commit_message": message,
                 "html_path": rel_html,
                 "data_path": rel_data,
+                "forcedAdd": True,
+                "forceAddReason": plan["forceAddReason"],
+                "longPaths": True,
                 "evidence": (
                     _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
                     if evidence_summary
@@ -4128,6 +4391,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "commit_message": message,
         "html_path": rel_html,
         "data_path": rel_data,
+        "forcedAdd": True,
+        "forceAddReason": plan["forceAddReason"],
+        "longPaths": True,
         "pushed": False,
         "verified": False,
         "attempts": attempts_used,
@@ -4407,6 +4673,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     build_report = sub.add_parser("build-report", help="assemble validated report-data.json from merged issues")
     build_report.add_argument("--run", required=True)
+    build_report.add_argument("--config")
     build_report.add_argument("--issues")
     build_report.add_argument("--review-time")
     build_report.add_argument("--report-tag")
@@ -4425,6 +4692,8 @@ def build_parser() -> argparse.ArgumentParser:
     validate = sub.add_parser("validate", help="validate report-data.json against v6 contracts")
     validate.add_argument("--run")
     validate.add_argument("--data")
+    validate.add_argument("--issues")
+    validate.add_argument("--config")
     validate.add_argument("--json", action="store_true")
     validate.set_defaults(func=cmd_validate)
 
@@ -4457,8 +4726,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if getattr(args, "command", "") == "validate" and not getattr(args, "run", None) and not getattr(args, "data", None):
-            raise ReviewError("validate requires --run or --data")
+        if getattr(args, "command", "") == "validate":
+            if getattr(args, "issues", None) and not getattr(args, "run", None):
+                raise ReviewError("validate --issues requires --run")
+            if not any(getattr(args, key, None) for key in ("run", "data", "issues")):
+                raise ReviewError("validate requires --run or --data")
         result = args.func(args)
     except ReviewError as exc:
         result = {"ok": False, "errors": [str(exc)]}

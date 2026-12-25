@@ -700,12 +700,27 @@ class PublishSafetyTests(unittest.TestCase):
             runner._git_add_paths(repo, paths)
 
         self.assertGreater(len(calls), 1)
+        for args in calls:
+            self.assertEqual(args[:2], ["git", "-C"])
+            self.assertEqual(Path(args[2]), repo)
+            self.assertEqual(args[3:6], ["-c", "core.longpaths=true", "add"])
+            self.assertEqual(args[6:7], ["--"])
+            batch = args[7:]
+            self.assertNotIn("-f", args[:7])
+            self.assertLessEqual(sum(len(item) + 4 for item in batch), 12000)
+
+        calls.clear()
+        with patch.object(runner, "run", side_effect=fake_run):
+            runner._git_add_paths(repo, paths, force=True)
+
+        self.assertGreater(len(calls), 1)
         flattened: list[str] = []
         for args in calls:
             self.assertEqual(args[:2], ["git", "-C"])
             self.assertEqual(Path(args[2]), repo)
-            self.assertEqual(args[3:5], ["add", "--"])
-            batch = args[5:]
+            self.assertEqual(args[3:6], ["-c", "core.longpaths=true", "add"])
+            self.assertEqual(args[6:8], ["-f", "--"])
+            batch = args[8:]
             self.assertLessEqual(sum(len(item) + 4 for item in batch), 12000)
             flattened.extend(batch)
         self.assertEqual(flattened, paths)

@@ -75,13 +75,22 @@
           "evidence": {
             "type": "array",
             "minItems": 1,
+            "description": "Evidence items must point to this run's read-only snapshots. After writing agents/<role>.json, run `python scripts/review_runner.py validate --run <run-dir> --issues <role-json> --json` and fix any reported evidence errors (see closest match) before returning.",
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": ["ref", "quote"],
               "properties": {
-                "ref": { "type": "string", "minLength": 1 },
-                "quote": { "type": "string", "minLength": 1 }
+                "ref": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Code: '<repo>@<snapshotSha>:<repo-relative-path>:<line[-end]>' (e.g. 'recircle-platform@b6470ca480b0:recircle-mes/src/main/java/App.java:12-15'). Document: repo-relative path with optional locator suffix ':line[-end]' and/or '#section title' / '#section:line[-end]' / '#TC-007' (e.g. 'docs/web_ai/.../doc.md#3.2 数量校验' or 'docs/.../doc.md:120'). Do not embed ':line' inside the base file path. Allowed document paths: paths listed in docs-index documents/source_documents, plus docs/_meta/STAGE4_TEST_CASE_SPEC.md, docs/_meta/STAGE4_TEST_CASE_TEMPLATE.md, and execution.tc.stage4Spec."
+                },
+                "quote": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "VERBATIM CONTINUOUS SUBSTRING copied from the target file. MUST be copied as one continuous span of original text (whitespace folding only). NEVER use ellipsis ('...', '…', '……') to skip middle text, NEVER paraphrase/summarize, NEVER join non-adjacent sentences or skip table separator ' | '. Display-only markup differences (**, __, backticks, <br>, \\|) are normalized, wording is not. For .docx/.pdf source requirements, copy verbatim from extracted text (logs/source-text or extracted paragraph/table lines)."
+                }
               }
             }
           },

@@ -109,6 +109,7 @@
 - UT 与 TC 默认按“先 UT、后 TC”的顺序执行；两者互不阻塞，也不阻断核心审查。
 - 已请求但未完成（`PARTIAL`、`FAILED`、`BLOCKED`）不生成覆盖率或通过率主指标，不伪造执行记录；`ut-result.json` / `tc-result.json` 保留顶层 `status`、`message`、`progress`、`finishedAt`，并在 `data` 中保留已脱敏的部分执行证据（无证据时为 `null`）。
 - `run-manifest.json` 与 `report-data.json` 的 `execution` 记录 `status`、`message`、`progress` 与可选的 `evidence.summary` / `evidence.evidencePath`，对应 `utData` / `tcData` 为 `null`。
+- UT 为 `PARTIAL` / `FAILED` 且各目标模块已有执行结果时，`execution.ut.moduleOutcomes` 可保留逐模块执行明细（含原因分类与参考覆盖率），供报告在“未形成主口径指标”说明下渲染参考明细表；`utData` 必须仍为 `null`（见 §7.4）。
 - 中断前已产生的证据文件和摘要继续保留在 run 目录的 `evidence/` 下，不得删除或以 `0%`、空图替代。
 
 ---
@@ -288,11 +289,20 @@
 
 每条问题的 `evidence` 至少包含一项，每项为 `{ref, quote}`：
 
-- **文档证据**：`ref` 写仓库相对路径加章节、页码或段落定位，例如 `docs/mobile_ai/仓储管理/.../4187-阶段三-技术方案文档.md#3.2 数量校验`；`quote` 引用判断所需的最小原文。
-- **代码证据**：`ref` 写 `<仓库>@<快照SHA>:<仓库相对路径>:<行号或行范围>`；`quote` 引用最小必要代码、关键 SQL、配置或注释。
+- **代码证据**：`ref` 写 `<仓库>@<快照SHA>:<仓库相对路径>:<行号或行范围>`（如 `recircle-platform@b6470ca480b0:recircle-mes/src/main/java/App.java:120-128`），只引用本次快照内的代码文件；`quote` 引用该连续行范围内最小必要代码、关键 SQL、配置或注释。
+- **文档证据 `ref` 格式**：路径部分必须是仓库相对路径（不带 `:行号` 时也可单独使用），定位部分支持以下写法：
+  - `docs/.../文档.md`（全文精确匹配）；
+  - `docs/.../文档.md:行号` 或 `docs/.../文档.md:起始行-结束行`；
+  - `docs/.../文档.md#章节标题`（支持 `#1.2 标题`、多级 `一级 › 二级`、或 `#用例清单 TC-007` / `#TC-007` 等定位提示）；
+  - `docs/.../文档.md#章节标题:行号[-结束行]`。
+  行号与 `#fragment` 作为**优先定位提示**：校验器先在定位区匹配，定位区未命中时会回退到全文精确匹配 `quote`；全文也找不到才报错，并附 `closest match` 最接近原文片段供修正。
+- **文档证据允许范围**：默认仅允许 `docs-index.json` 的 `documents` 与 `source_documents`（含 `.md`、`.docx`、`.pdf`），另额外允许阶段四执行规范 `docs/_meta/STAGE4_TEST_CASE_SPEC.md`、`docs/_meta/STAGE4_TEST_CASE_TEMPLATE.md` 以及本次 `manifest.stage4_spec_path` 或配置 `execution.tc.stage4Spec` 指定的 `docs/` 路径。这些额外规范文件只作证据引用白名单，**不计入**报告 `documents` / 阶段文档统计；其他 `docs/_meta/` 文件未列入 `docs-index` 时不得作为证据 `ref`。
+- **`.docx` / `.pdf` 源需求证据**：不得把二进制当 UTF-8 文本读取。校验器优先读取本次 run 的 `logs/source-text/index.json` 提取文本（路径必须位于 run 目录内），无索引或索引未命中时调用解析器直接提取段落/表格文本行；`.docx` 的引文按提取后的段落文本或表格行（`单元格1 | 单元格2`）逐字复制。含源需求证据的运行必须先成功执行 `source-text`。
+- **`quote` 必须连续逐字复制**：`quote` 必须是目标原文中**连续、完整、逐字**的子串（仅允许首尾/空白折叠）。禁止用 `...`、`…`、`……` 省略中间内容，禁止改写、总结、拼接不连续片段或跨表格单元格自行补连接符（表格单元格分隔使用提取文本中的 ` | `）。校验器支持展示等价归一化：忽略 `**`、`__`、反引号，`<br>` 视为空格，`\|` 视为 `|`；除上述展示标记等价外不允许任何字面差异。代码中合法的展开运算符（如 `...QUERY_INPUT`）原样复制即可，不会被一刀切拒绝。
 - **跨类型证据**：文档与代码对照导致的问题，可在同一问题的 `evidence` 中同时放文档证据和代码证据。
 - 证据必须能在本次只读快照中定位；不得引用未同步的本地分支或凭据。令牌、密码、Cookie、连接串、手机号等个人敏感信息必须替换为 `[REDACTED]` 或省略，不得进入报告。
 - 问题只有一个现象、无法定位到具体位置时，不作为正式问题提交；应先补充证据，仍无法定位则按 §2.3 中止并向触发人反馈。
+- 分派与合并阶段应先运行 `python scripts/review_runner.py validate --run <run-dir> --issues <角色JSON或merged-issues.json> --json` 做证据预检，及时按 `closest match` 修正原文引文，再进入 `build-report`。
 
 ### 6.3 严重级别
 
@@ -383,6 +393,8 @@
 - 单测断言失败但测试命令完整结束时，模块执行状态仍可为 `COMPLETED`；失败数量与失败模块保留在结果中，不形成需求级“通过 / 不通过”结论。
 - 测试命令未完整结束、报告缺失或解析失败时，UT 扩展状态为 `PARTIAL`、`FAILED` 或 `BLOCKED`，不生成主口径指标。
 - 覆盖率报告遗漏任一含需求变更的生产文件（JaCoCo 与 Istanbul 同口径）视为覆盖率报告不完整，按 `PARTIAL` / `FAILED` 处理，不得静默剔除该文件的变更行。
+- **Maven 多模块依赖与编码**：Java 目标模块非根模块（`module != "."`）且命令含 `-pl` 时，执行器自动补齐 `-am`（`--also-make` 已存在则不重复添加），在同一 reactor 内构建依赖模块（如 `recircle-common` / `common.api`），避免本地未 `install` 依赖时出现 `找不到符号`；注入 `MAVEN_OPTS` `-Dfile.encoding=UTF-8`，子进程日志按行 UTF-8 → GBK 回退解码，避免中文错误信息乱码。
+- **Web 依赖只读链接复用（不自动 install）**：Web 快照缺少 `node_modules` 时，若源仓库存在 `node_modules`、锁文件（`pnpm-lock.yaml` / `package-lock.json` / `yarn.lock`）与快照 SHA-256 完全一致、且脚本声明 `vitest` 时源 `.bin/vitest`（或 `vitest.CMD`）存在，则在快照中创建目录 junction / symlink 指向源 `node_modules`（只读使用，不执行 `pnpm install` / `npm install` 修改源仓库），并在 `finally` 中**只摘除链接本身**（Windows `os.rmdir`），严禁递归删除链接目标。锁文件不一致或源依赖不完整时不复用，按 `MISSING_DEPENDENCY` 失败分类并给出说明。
 
 ### 7.2 主口径与参考口径
 
@@ -465,6 +477,15 @@ UT 执行完成后，执行器先写入 `<run-dir>/ut-result.json`（以下是 `
 
 非 `COMPLETED` 状态（`PARTIAL`、`FAILED`、`BLOCKED`）下，`ut-result.json` 保留顶层 `status`、`message`、`progress`、`finishedAt`；若已有模块完成，`data` 保留这些模块的脱敏执行记录与测试计数，否则为 `null`。`report-data.json` 的 `execution.ut` 记录 `status`、`message`、`progress`，并可用 `evidence.summary` / `evidence.evidencePath` 指向保留的证据，`utData` 仍为 `null`，不生成覆盖率主指标。`SKIPPED_BY_USER` 沿用 §2.5，不生成结果文件。执行失败前写入 `evidence/ut/` 的日志、命令记录与 `summary.json` 等证据继续保留，不删除或伪造覆盖率。
 
+**模块执行明细 `moduleOutcomes`**：
+
+- `ut-result.json` 在 `PARTIAL` / `FAILED` 时额外返回顶层 `moduleOutcomes` 数组，覆盖每个已尝试的目标模块（含成功与失败模块）；`build-report` 将其原样写入 `report-data.json` 的 `execution.ut.moduleOutcomes`（仅 `execution.ut.status` 为 `PARTIAL` 或 `FAILED` 时允许存在，`execution.tc` 与 `COMPLETED` 状态均不允许）。
+- 每项字段固定为：`name`（模块名，唯一）、`status`（`COMPLETED` 或 `FAILED`）、`category`（`COMPLETED` 时固定为 `COMPLETED`；`FAILED` 时取 `MISSING_TOOL` / `MISSING_DEPENDENCY` / `COMPILE_FAILED` / `TIMED_OUT` / `COMMAND_FAILED` / `COVERAGE_REPORT_INVALID`）、`evidencePath`（`.data/evidence/ut/<run-id>/.../` 或空字符串）、`actual`（已完成模块为整模块行/分支覆盖计数与比率对象，失败模块为 `null`）、`tests`（已完成模块为 `{total, passed, failed, duration}`；失败模块若已解析到有效 JUnit 计数——如单测有失败且未生成覆盖率报告——保留该测试计数并在表中展示，否则为 `null`）、`message`（失败原因摘要；失败时非空，成功时可为空串）。
+- 失败分类口径：`MISSING_TOOL` 表示测试命令本身找不到；`MISSING_DEPENDENCY` 表示 `vitest is not recognized`、`Cannot find module` / `MODULE_NOT_FOUND`、锁文件或源 `node_modules` 不满足复用条件等依赖未就绪；`COMPILE_FAILED` 表示 `COMPILATION ERROR`、`找不到符号`、`程序包...不存在` 等编译/依赖符号失败；`TIMED_OUT` 表示超时；`COMMAND_FAILED` 表示其他异常退出；`COVERAGE_REPORT_INVALID` 表示测试有结果但覆盖率报告缺失、不完整或缺少变更文件。
+- 失败摘要优先截取高信号根因行（如 `找不到符号` / `程序包...不存在` / `vitest is not recognized` / `Cannot find module`），忽略 `[Help 1]`、`cwiki.apache.org`、堆栈尾巴等噪音，不得只截取最后一行无意义报错。
+- 渲染器在 `PARTIAL` / `FAILED` 面板下方渲染「模块执行明细（未形成主口径指标，仅供参考）」表（Markdown 与 HTML 同源一致），明确标注参考性质；`utData` 保持 `null`，核心指标卡、覆盖率图表与基线/上次对比均不生成。
+- `validate --run` / `render` / `publish` 会把 `moduleOutcomes` 与 `<run-dir>/ut-result.json` 及非空 `evidencePath` 下的 `summary.json`（已完成模块核对 `actual` 与 `tests`；失败模块若携带非空 `tests` 也核对 `tests`）交叉核对，手改或伪造明细将被拒绝。
+
 `build-report` 会把原始结果归一化为最终 `report-data.json` 的 `utData`，并注入 `runId`、`scopeKey`、`comparison`；最终 `utData` 的完整字段与校验规则以 `references/schemas/report-data.schema.json` 为准。`ut-result.json` 本身是报告收口前的执行结果输入，不直接作为 `utData` 校验。
 
 ---
@@ -501,6 +522,13 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 ### 8.2 计划编译与执行
 
 - 阶段四文档通过准入后，Nova 将当前有效用例完整编译为声明式执行计划，保存至 run 目录。
+- **测试环境地址校验（安全边界不放宽）**：
+  - `v1web.base_url` 必须是通过白名单校验的测试环境纯 origin（如 `https://test.irecircle.com`），path 只能为空或 `/`、不得带 fragment/query；`pre.irecircle.com`、`skmom.irecircle.com` 等非测试域名继续拒绝。`load_tc_environment` 对 `v1web` 始终强制校验。
+  - `v1app.base_url` 支持测试域名下的**安全 path 与 hash 路由前缀**（典型值 `https://apptest.irecircle.com/mobile/#`，规范化为末尾 `.../mobile/#`）。禁止查询串（`?`）、反斜杠、连续斜杠、`.`/`..`（含多层 URL 编码）路径穿越、凭据与非测试 host。
+  - 拼接浏览器相对地址时使用 `join_test_base_url(base, path)`：Web 端为 `{webOrigin}/{path}`；App 端为 `{appBaseUrl}/{path}`，如 `https://apptest.irecircle.com/mobile/#/pages/workbench/index`，同时仍校验最终 URL 的 scheme/host/port 属于已允许的测试 origin，禁止协议相对地址、跨 origin、地址内嵌凭据或相对路径穿越。
+  - 按需强校验 `v1app`：仅当本次涉及移动端文档（`docs/mobile*` 下的阶段四文档）或计划/动作含 `origin: "app"` 时（`require_app=True`），`v1app.base_url` 非法或未配置才阻断；非 app 端若 `v1app.base_url` 非空但非法，仅记录 `environment_warnings` 并将 `app_origin` 置空，不阻断 Web TC。
+  - `doctor` 对 TC 环境校验失败仍只记 `warnings`（不阻断核心审查），但 `checks.tc_environment` 明确给出 `blockingForTc: true`（`v1web` 失败）或 `blockingForAppTc: true`（仅 `v1app` 影响 app 端）；Nova 在 `doctor` 看到 `blockingForTc=true` 时必须提前告知用户「执行 TC 将被 BLOCKED，可修复配置或显式 `--no-tc`」，不得等到 `discover-api` 才被动发现。
+  - `discover-api` 的错误码区分根因：环境地址/凭据/测试库前置校验失败记 `TC_ENV_INVALID：...`；环境通过后的接口能力扫描异常记 `TC_API_DISCOVERY_FAILED：<异常类型>: ...`。
 - 计划按文档顺序覆盖全部用例，不按 P0 / P1 必要性筛选。
 - Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），每条用例必须填写与阶段四文档一致的 `documentPath`，由 `prepare-tc-plan` 按 `(documentPath, id)` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
@@ -677,6 +705,7 @@ HTML 与 Markdown 顺序固定：
 - 表格列固定为：模块 / 仓库、执行记录、整模块 · 行覆盖率、整模块 · 分支覆盖率、单测、通过 / 失败、耗时、状态。
 - 不设参考覆盖率明细区。
 - 有单测失败时只陈述结果，例如：`单测失败 8 项：入库导入测试 5 项、异常单服务测试 3 项。`，不追加通过 / 不通过解释。
+- `status` 为 `PARTIAL` / `FAILED` 且存在 `execution.ut.moduleOutcomes` 时，在状态面板下方追加「模块执行明细（未形成主口径指标，仅供参考）」表（列：模块、状态 / 原因分类、单测（通过 / 失败 / 总数）、整模块行覆盖率（参考）、整模块分支覆盖率（参考）、说明），同时保持 `utData = null` 与无核心指标卡/图表。
 
 ### 9.5 TC 真实执行章节
 
@@ -691,6 +720,7 @@ HTML 与 Markdown 顺序固定：
 
 - 跳过状态明确显示“用户选择未执行”及关闭参数；不生成 `0%`、空图或伪造明细。
 - 阻断 / 失败状态显示原因、进度（如有）、保留的证据范围与限制说明。
+- UT `PARTIAL` / `FAILED` 的逐模块明细按 §9.4 的参考表展示并明确标注未形成主口径，不得将其中完成模块的整模块覆盖率冒充主口径指标。
 - `execution`、`utData` / `tcData`、模板展示和状态文案必须一致，不得把失败显示成跳过，也不得把跳过显示成 `0%`。
 
 ### 9.7 数据校验
@@ -700,12 +730,13 @@ HTML 与 Markdown 顺序固定：
 - 所有必填字段存在且类型正确；`requirements` 非空、去重、升序；`meta.requirements` 与 `meta.requirementKey` 一致；阶段文档、源需求文档与 TC 用例保留完整需求号且至少与目标需求集合有交集；问题 `requirements` 属于目标需求集合。
 - 文档问题有合法 `stage`、`evidenceLevel`，没有代码视角字段冲突；代码问题有合法 `perspective`、`repo`、`relatedPerspectives`，不包含文档证据等级。
 - `dimensions` 为非空且不超过 2 个的合法词表值；`severity`、`needsDecision`、`recorder` 合法；`recommendation`、`fixPlan` 非空，`acceptance` 为非空字符串数组。
-- 每条问题至少一条证据，`ref` 与 `quote` 非空，路径、行号、SHA 与本次快照可对应；发现凭据或敏感信息则阻断。
+- 每条问题至少一条证据，`ref` 与 `quote` 非空，路径、行号、SHA 与本次快照可对应，`quote` 满足 §6.2 连续逐字规则（展示标记等价允许，`#fragment` / `:行号` 定位未命中回退全文精确匹配）；`.docx` / `.pdf` 从 `source-text` 索引或解析器提取文本校验；发现凭据或敏感信息则阻断。`validate` 一次性报告所有字段错误与证据错误，不因存在字段错误而跳过证据校验。
 - 问题编号在各自区域内唯一；文档问题 ID 以 `DOC-` 开头，代码问题 ID 以 `CODE-` 开头；`area` 与编号前缀一致。
 - `meta.scopeGroups` 与阶段文档实际路径一致；目录分桶符合 §2.4；统计数字与问题、文档、提交明细一致。
 - `execution` 中 `requested`、`requestSource`、`status`、`progress`、`evidence` 满足状态组合约束；未请求时对应结果为 `null`，已请求但非 `COMPLETED` 时不得伪造主指标。
 - UT 结果满足 §7 的归一化、模块、覆盖率与对比规则；TC 结果满足 §8 的全量计划、状态计数、API 造数与证据规则。
 - 在 run 上下文下（`build-report`、`validate --run`、`render`、`publish`），必须回读 `<run-dir>/ut-result.json`、`<run-dir>/tc-result.json` 与 `run_dir/evidence/`：结果数据须与 `utData` / `tcData` 一致；UT 模块证据目录须包含 `summary.json`、`command.json`、`run.log` 且 `summary.json` 的 `actual` 与单测计数一致；TC 证据目录须存在，`screenshots`、`browserLogs`、`createdObjects`、`readOnlyAssertions` 须与证据文件及日志条目一致；非完成态引用的 `evidence.evidencePath` 也须真实存在。仅 `validate --data` 的独立结构校验不具备该能力，不得用于替代发布前校验。
+- `execution.ut.moduleOutcomes` 仅允许在 `execution.ut.status` 为 `PARTIAL` / `FAILED` 时出现，字段、分类和 null 规则见 §7.4；在 run 上下文下必须与 `ut-result.json` 的 `moduleOutcomes`（或其已完成模块派生值）一致，非空 `evidencePath` 必须真实存在且属于本 run，完成项的 `actual` / `tests` 必须与对应 `summary.json` 一致。
 - 问题数据中不存在结论、放行、状态、复核、负责人字段，也不存在旧模型遗留的决定字段；负责人只由 `meta.requirementOwners` 派生，`execution` 中的状态仅表示 UT / TC 扩展执行状态；`report-data.json` 是渲染唯一数据源。
 
 ### 9.8 输出路径与命名
@@ -730,6 +761,7 @@ HTML 与 Markdown 顺序固定：
 - **HTML、数据与证据**：提交到文档仓库的 `test` 分支。发布前重新核验远端，基于最新 `origin/test` 创建独立发布 worktree 将本次产物写入；只允许改动 `docs/审查报告/`，不更动需求文档、业务代码或他人报告。远端前进时基于最新树重放，最多重试 2 次，禁止 force push、禁止改动开发者主工作区。提交信息不包含需求号，例如 `docs(review): add <YYYYMMDD-HHmmss>`。
 - **执行证据**：默认发布（`publish.evidence.enabled=true`），存在证据时从 `<run-dir>/evidence/` 收集到报告目录的 `.data/evidence/`；文本按敏感信息规则脱敏，二进制按大小上限处理。单文件与总量分别受 `publish.evidence.maxFileBytes`（默认 5 MiB）与 `publish.evidence.maxTotalBytes`（默认 30 MiB）限制，超限内容按既定策略截断或跳过。
 - **证据索引**：写入 `.data/evidence/evidence-index-<run-id>.json`，记录限制值、`included`（路径、字节数、SHA-256、`redacted`、`truncated`）与 `skipped`（路径、原因、原大小）。设置 `publish.evidence.enabled=false` 时仅发布 HTML 与 `-data/report-data.json`。
+- **Git 暂存与 Windows 长路径**：`publish` 只把通过范围校验（严格位于 `<report_root>/` 内）的目标 HTML、`report-data.json` 与证据文件加入暂存清单，随后统一调用 `git -C <worktree> -c core.longpaths=true add -f -- <paths>`（自动分批、按 UTF-16 字符数控制命令长度），自动绕过文档仓库 `.gitignore` 对 `*.json` / `*.xml` 证据文件的忽略规则，并支持超过 `MAX_PATH` 的嵌套证据路径；`git diff --cached` 使用 `core.longpaths=true` 复核暂存路径必须等于预期清单。`manifest.publish` 在 `local_only` / `published` / `publish_pending` 三种结果中均记录 `forcedAdd: true`、`forceAddReason` 与 `longPaths: true`。Agent 不得自行 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手改 HTML / `report-data.json` 绕过发布校验。
 - **Markdown**：由固定 Markdown 模板用同一份 `report-data.json` 渲染，发布到 Cumora 云文档。同一 `requirement_key` 只维护一份当前主文档，文件名 `<requirement_key>-审查报告.md`；新一次审查更新覆盖为最近一次结果，不在 Cumora 建时间戳历史。历史以文档仓库中带时间戳的 HTML 与数据目录为准。
 - **完成判定**：HTML 推送后核对远端提交与全部应发布文件存在，再完成 Cumora 文档创建或更新并核对写入结果。任一步失败都不向触发人声称已完整发布，应明确说明成功部分与失败原因；失败时保留本次生成产物，不写虚假链接。
 - **历史口径**：已发布的 `-data/report-data.json` 是 UT “基线 / 上次”的权威历史来源；不维护第二套历史数据库。同一需求集合、同一次 run 不重复计入历史；发布失败不得记为已完成历史，对比只使用远端核验成功的历史报告。
@@ -744,6 +776,7 @@ HTML 与 Markdown 顺序固定：
 - `init-run` 接收需求号集合与 `--no-ut` / `--no-tc`，写入 `run-manifest.json` 的 `execution`、结果文件路径与证据目录。
 - 默认 `execution.ut.requested=true`、`execution.tc.requested=true`；显式关闭项记录为 `requested=false`、`status=SKIPPED_BY_USER` 与对应 `requestSource`，不得声称执行失败或 `0%`。
 - 远端核验、只读快照和范围输入仍按 §2.3、§5.1 执行；基础快照失败中止整个 run。
+- `doctor` 对 TC 环境仅告警并给出 `checks.tc_environment.blockingForTc` / `blockingForAppTc`；Nova 发现 `blockingForTc=true` 时需向触发人说明执行 TC 将在 `discover-api` 阻断，并提供修复配置或显式 `--no-tc` 的选择。
 
 ### 10.2 扩展执行
 
@@ -756,7 +789,12 @@ HTML 与 Markdown 顺序固定：
 
 - `build-report` 读取 `manifest.execution`；已请求且存在 `<run-dir>/ut-result.json` / `tc-result.json` 时校验并归一化；已请求但缺少结果文件时记为 `BLOCKED`，不伪造指标；未请求时保持 `SKIPPED_BY_USER` 并忽略残留结果文件。
 - `build-report` 为 UT 计算 `scopeKey` 和历史 `comparison`，写入唯一 `report-data.json`。
-- `validate` 与 `render` 只使用 `report-data.json`，不得绕过契约或临时拼接 HTML / Markdown。
+- `validate --run`（不带 `--issues`）与 `render` 以 `report-data.json` 为唯一报告数据源，不得绕过契约、手改 `report-data.json` 或临时拼接 HTML / Markdown。
+- `validate` 支持三种互斥输入模式：
+  - `validate --run <run-dir>`：读取并交叉核验 `<run-dir>/report-data.json`、manifest、`change-set.json`、`docs-index.json`、`ut-result.json` / `tc-result.json` 与证据目录（发布前权威校验）。
+  - `validate --data <file>`：仅做独立结构与字段/证据形式校验（无 run 快照上下文，不能替代 `--run`）。
+  - `validate --run <run-dir> --issues <json-file>`：证据与角色输出预检。`<json-file>` 支持问题数组、`{"issues":[...]}` 或完整角色输出 `agents/<role>.json`（含 `id: null` 的角色内草稿）；校验每个问题的字段 schema（有 `jsonschema` 时按 `role-output.schema.json` 的 issue 定义，缺 `jsonschema` 时仍做非空与证据检查）、`ref` / `quote` 非空以及 §6.2 证据匹配，返回 `{ok, run_id, checkedIssues, errors, warnings}`。角色分派回收后和合并成 `merged-issues.json` 后均应先跑此预检，全部 `ok=true` 再进入 `build-report`。
+- 任何修复（引文、字段、`moduleOutcomes` 或执行结果）都必须修改源头输入后重新运行 `validate` / `build-report` / `render` / `publish`，禁止直接编辑已渲染的 HTML 或 `rendered/` 下的 `report-data.json`。
 - `render` 必须注入固定 v6 模板、样式与脚本，并同时产出 HTML、可交互数据与供 Cumora 更新的 Markdown。
 
 ---
@@ -810,6 +848,7 @@ HTML 与 Markdown 顺序固定：
 - [ ] 每条问题保留非空的 `recommendation`、`fixPlan` 与非空 `acceptance`；`recommendation` 未替代为 AI 提示词内容。
 - [ ] 负责人由实际纳入提交的作者计算；多提交人全部显示，无提交时为“未指定”；未用文档 owner 替代。
 - [ ] 四角色没有直接执行 UT / TC，也没有把覆盖率或运行期结果混入问题数据；测试文件按 §5.1 处理。
+- [ ] 各角色输出与 `merged-issues.json` 均已通过 `validate --run <run-dir> --issues ...` 预检；`quote` 为连续逐字原文（无省略号/改写），`.docx` 引文取自提取文本，未把非白名单 `_meta` 文件作为证据 `ref`。
 
 ### 12.3 UT 与 TC 扩展执行
 

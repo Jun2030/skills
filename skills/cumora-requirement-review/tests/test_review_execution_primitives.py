@@ -1367,6 +1367,7 @@ class FullTestCommandTests(unittest.TestCase):
                 "test",
                 "-pl",
                 "order-service",
+                "-am",
             ],
         )
 
@@ -2583,11 +2584,6 @@ class TcEnvironmentLoadingTests(unittest.TestCase):
                 "不是受认可的测试环境地址",
             ),
             (
-                "prod_app",
-                {"app": "http://192.168.110.9:8080"},
-                "不是受认可的测试环境地址",
-            ),
-            (
                 "ftp_web",
                 {"web": "ftp://test.recircle.example"},
                 "不是受认可的测试环境地址",
@@ -2602,6 +2598,15 @@ class TcEnvironmentLoadingTests(unittest.TestCase):
                 with self.assertRaises(tc_env.TcEnvironmentError) as ctx:
                     tc_env.load_tc_environment(snapshot, db_path)
                 self.assertIn(fragment, str(ctx.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot, db_path = _write_tc_snapshot(
+                Path(tmp), app="http://192.168.110.9:8080"
+            )
+            env = tc_env.load_tc_environment(snapshot, db_path)
+            self.assertEqual(env.app_origin, "")
+            self.assertTrue(env.environment_warnings)
+            with self.assertRaises(tc_env.TcEnvironmentError):
+                tc_env.load_tc_environment(snapshot, db_path, require_app=True)
 
     def test_missing_config_file_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

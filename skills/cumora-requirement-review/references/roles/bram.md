@@ -42,7 +42,9 @@
 
 - `checkedScope` 必须真实记录检查过的文档、视角和仓库。
 - 每条问题填全 §6.1 字段，不填 `id` 或留空，由 Nova 统一编号。
-- 证据必须能回到本次快照具体位置，引用最小必要原文；凭据、手机号等必须脱敏。
+- 证据必须能回到本次快照具体位置：代码写 `<仓库>@<快照SHA>:<仓库相对路径>:<行号[-结束行]>`；文档写 `<仓库相对路径>` 加可选 `#章节`（支持 `一级 › 二级` 或 `#TC-007`）与 `:行号[-结束行]`（不要把 `:行号` 混进路径本体）。文档 `ref` 限 `docs-index.json` 的 `documents` / `source_documents` 及 `docs/_meta/STAGE4_TEST_CASE_SPEC.md`（或 `STAGE4_TEST_CASE_TEMPLATE.md`），其他未列入 `docs-index` 的 `_meta` 文件不能引用；凭据、手机号等必须脱敏。
+- **`quote` 必须连续逐字复制原文**（最小必要片段，仅空白折叠）：**禁止用 `...` / `…` / `……` 省略中间内容，禁止改写/总结，禁止跨段落或不连续句子拼接，禁止漏掉提取表格行中的 ` | ` 分隔**。`**`、反引号、`<br>` 展示差异会被归一化，但字面措辞必须完全一致。引用 `.docx` / `.pdf` 源需求时，复制 `logs/source-text/` 中提取出的段落/表格文本。
+- 交付前必须自跑预检：`python scripts/review_runner.py validate --run <run-dir> --issues <run-dir>/agents/bram.json --json`；若有证据报错，按 `closest match` 回快照复制原文修正后重跑至 `ok=true`。
 - 代码问题与文档问题不跨区域合并；同一问题涉及多个需求时 `requirements` 升序列出全部。
 - 不自行运行 UT/TC 执行器，不操作 `ego-browser`，不创建测试数据；扩展执行由 Nova 统一调度。
 - 问题输出不设置状态、负责人、复核、置信度或结论字段，也不混入测试执行/覆盖率字段。

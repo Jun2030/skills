@@ -59,7 +59,7 @@ python scripts\review_runner.py doctor --config review.config.json --json
 python scripts\review_runner.py doctor --config review.config.json --no-tc --json
 ```
 
-`doctor` 检查 Python/Git、模板、配置仓库远端可达性与 Python 文档解析依赖；`errors` 非空时停止，`warnings` 可按实际情况继续。UT/TC 可选依赖或 TC 环境异常仅记 `warnings`，可用 `--no-ut` / `--no-tc` 显式跳过对应前置检查，不阻断核心审查。
+`doctor` 检查 Python/Git、模板、配置仓库远端可达性与 Python 文档解析依赖；`errors` 非空时停止，`warnings` 可按实际情况继续。UT/TC 可选依赖或 TC 环境异常仅记 `warnings`，可用 `--no-ut` / `--no-tc` 显式跳过对应前置检查，不阻断核心审查。注意：若 `checks.tc_environment.valid=false` 或 `blockingForTc=true`（如 `v1web.base_url` 非测试 origin），说明后续 `discover-api` / `execute-tc` 会被 `TC_ENV_INVALID` 阻断，Nova 应提前向用户说明并让用户选择修复环境配置或显式 `--no-tc`，不要静默跳过。`v1app.base_url` 非法时看 `blockingForAppTc`：仅影响移动端或 `origin:"app"` 动作（见 §6）。
 
 配置优先级：`--config <path>` → 环境变量 `REVIEW_CONFIG` → 技能根目录 `review.config.json` → `config/review.config.example.json`。关键配置块：
 
@@ -140,6 +140,13 @@ run-dir: <run-dir>
 inputs: run-manifest.json, scan.json, change-set.json, docs-index.json, logs/source-text/all-sources.txt
 spec: references/spec-v6.md
 output: agents/<role>.json
+evidence_rules:
+  - "文档 ref: docs/...md（全文）| docs/...md:行号[-结束行] | docs/...md#章节（支持多级 A › B 或 #用例清单 TC-007）| docs/...md#章节:行号[-结束行]；不要把 :行号 写进路径本身。"
+  - "代码 ref: <仓库>@<快照SHA>:<仓库相对路径>:<行号[-结束行]>。"
+  - "quote 必须是从原文连续整段复制的最小必要子串（仅空白折叠）；严禁 ... / … / …… 省略中间内容、严禁改写或拼接不连续片段，跨表格单元格需保留提取文本中的 ' | ' 分隔。"
+  - "允许引用 docs-index 的 documents / source_documents，以及 docs/_meta/STAGE4_TEST_CASE_SPEC.md、STAGE4_TEST_CASE_TEMPLATE.md 和配置 execution.tc.stage4Spec；其他未列入 docs-index 的 _meta 文件不能作 ref。"
+  - "引用 .docx/.pdf 源需求时，quote 从 logs/source-text/ 提取文本（或解析器段落文本）复制，校验器不按 UTF-8 读二进制。"
+  - "写完 agents/<role>.json 后先自跑：python scripts/review_runner.py validate --run <run-dir> --issues <run-dir>/agents/<role>.json --json；若报 quote 不匹配，按返回的 closest match 回快照复制原文修正后重跑，直到 ok=true 再提交给 Nova。"
 ```
 
 各角色输出 `agents/<role>.json`，结构见 `references/schemas/role-output.schema.json`：
@@ -163,7 +170,9 @@ output: agents/<role>.json
 | Bram | 跨需求/跨模块/跨仓边界、历史数据、迁移回滚、异常场景 | 模块交互 | `agents/bram.json` |
 | Iris | 阶段二 UI 文档、交互/文案/权限可见性/体验一致性与可访问性 | 产品体验 | `agents/iris.json` |
 
-每条问题按 `references/spec-v6.md` §6 写全字段：`area`、`severity`、`needsDecision`、`requirements`、`title`、`description`、`impact`、`recommendation`、`fixPlan`、`acceptance[]`、`recorder`、`dimensions[]`、`evidence[]`；文档问题加 `stage`、`evidenceLevel`，代码问题加 `perspective`、`repo`、可选 `relatedPerspectives[]`。不填 `id` 或留空，由 Nova 合并时统一编号。不要写负责人、状态、复核、生命周期、置信度、AC 编号、结论、AI 提示词正文。
+每条问题按 `references/spec-v6.md` §6 写全字段：`area`、`severity`、`needsDecision`、`requirements`、`title`、`description`、`impact`、`recommendation`、`fixPlan`、`acceptance[]`、`recorder`、`dimensions[]`、`evidence[]`；文档问题加 `stage`、`evidenceLevel`，代码问题加 `perspective`、`repo`、可选 `relatedPerspectives[]`。不填 `id` 或留空（`null` 也允许），由 Nova 合并时统一编号。不要写负责人、状态、复核、生命周期、置信度、AC 编号、结论、AI 提示词正文。
+
+**证据强规则（四角色都必须遵守）**：`quote` 必须整段连续复制原文，禁止省略号省略中间内容与改写；`*`、`**`、反引号与 `<br>` 的展示差异校验器会做等价处理，但不要自行增删文字。`ref` 中的 `#fragment` / `:行号` 只是优先定位提示，匹配不到时会回退全文精确匹配 `quote`。角色交付前必须先通过 `validate --run <run-dir> --issues <角色文件> --json`。
 
 ### 5. 执行 UT 覆盖率
 
@@ -174,6 +183,13 @@ python scripts\review_runner.py execute-ut --run <run-dir> --config review.confi
 ```
 
 执行器从 `change-set.json` 确定受影响仓库和模块，对每个受影响模块运行完整单测与覆盖率采集，并将需求变更主口径、整模块参考口径、单测数量/失败数/耗时、命令记录与证据路径写成 `<run-dir>/ut-result.json`，格式见 `references/spec-v6.md` §7.4。单测断言失败但命令完整结束时仍可为 `COMPLETED`，保留失败数；命令中断、报告缺失或解析失败记 `PARTIAL`/`FAILED`/`BLOCKED`，不生成主指标。`runId`、`scopeKey`、`comparison` 留给 `build-report` 计算；Agent 不手工填写基线或上次数据。
+
+依赖与失败分类说明（执行器已内置，无需手工干预）：
+
+- Maven `-pl <module>` 自动补 `-am` 在同 reactor 内构建依赖模块（解决本地未 install `common.api` 导致的 `找不到符号`），自动注入 `MAVEN_OPTS=-Dfile.encoding=UTF-8` 并按 UTF-8/GBK 解码中文日志。
+- Web 快照缺 `node_modules` 时，若源仓库存在 `node_modules`、锁文件 SHA-256 一致且 `.bin/vitest` 存在，会创建临时 junction/symlink 只读复用并在结束时只摘除链接本身；不自动执行 `pnpm install` / `npm install`。锁文件不一致或依赖不完整时按依赖未就绪失败，不会修改开发者工作区。
+- 失败模块在 `moduleOutcomes` 中标记 `status: "FAILED"` 并带 `category`（对应模块 `summary.json` 的 `failureCategory`）：`MISSING_TOOL`（命令缺失）、`MISSING_DEPENDENCY`（如 `vitest is not recognized`、缺依赖）、`COMPILE_FAILED`（如 `找不到符号`、`程序包...不存在`）、`TIMED_OUT`、`COMMAND_FAILED`、`COVERAGE_REPORT_INVALID`（如测试已跑完但因未处理错误等原因未产出 `coverage-final.json`，此时若已解析到 JUnit 计数，明细表仍会显示真实的单测通过/失败数，覆盖率为 `—`）。错误摘要抓根因行而非 `[Help 1]` 尾行。
+- `PARTIAL` / `FAILED` 时 `execution.ut` 携带 `moduleOutcomes`（逐模块状态、原因分类、测试计数与参考覆盖率），报告在「模块执行明细（未形成主口径指标，仅供参考）」表中展示；`utData` 仍为 `null`，不生成主口径指标或基线对比。按 spec §7.1，目标范围以 `change-set` 受影响模块为准（例如提交同时命中 `recircle-common` 与业务模块时 `recircle-common` 也在目标内），不因某模块当前需求变更行为 0 行而剔除。
 
 `manifest.execution.ut.requested=false` 时不扫描 UT 工具、不编译、不执行测试，也不生成 `ut-result.json`。
 
@@ -200,6 +216,13 @@ python scripts\review_runner.py execute-tc --run <run-dir> --config review.confi
 
 `manifest.execution.tc.requested=false` 时不校验执行前置、不发现 API、不创建数据、不启动 `ego-browser`，也不生成 `tc-result.json`。
 
+TC 环境地址规则（由执行器强制，不需要改 `config/v1_*.yml`）：
+
+- `v1web.base_url` 仍严格要求测试环境纯 origin（如 `https://test.irecircle.com`），`v1_pre` / `v1_prod` 的预发、生产域名不会被放行。
+- `v1app.base_url` 允许 `https://apptest.irecircle.com/mobile/#` 这类测试域名下的安全 path + hash 前缀（禁止 query、`..` 路径穿越、非测试 host）；App 端相对路由会自动拼成 `https://apptest.irecircle.com/mobile/#/pages/...`。`{{env.appOrigin}}` 模板变量保留该基址。
+- `v1app` 仅在本次涉及 `docs/mobile*` 移动端文档或动作含 `origin:"app"` 时强校验；Web 端运行时 `v1app` 非法只记 warning 并将 `appOrigin` 置空，不阻断 Web TC。
+- `discover-api` 若环境地址不合法记 `BLOCKED` 且消息以 `TC_ENV_INVALID：` 开头；环境通过但能力扫描异常记 `TC_API_DISCOVERY_FAILED：...`。看到 `TC_ENV_INVALID` 不要重试扫描或绕过校验，应反馈环境配置问题。
+
 ### 7. 合并问题并组装报告数据
 
 Nova 合并四个角色的输出：
@@ -208,17 +231,25 @@ Nova 合并四个角色的输出：
 2. 同区域且同根因、受影响需求有交集的问题合并为一条：需求取并集升序，严重度取最高，`needsDecision` 有任一为是则取是，证据按 `ref+quote` 去重，`recommendation`、`fixPlan`、`acceptance` 保持一套一致方案；代码问题保留最直接主视角，其他视角并入 `relatedPerspectives`。
 3. 文档问题与代码问题不跨区域合并。
 4. 写入 `<run-dir>/merged-issues.json`（问题数组，或 `{"issues":[...]}`）。可保留已给的 `DOC-01…` / `CODE-01…` 编号；缺失时 `build-report` 按区域自动编号并统一排序。
+5. **先跑证据预检再 `build-report`**：先对各角色 `agents/<role>.json`（Nova 自己的 `agents/nova.json` 也要跑）执行 `validate --issues` 确认问题来源干净，再对合并结果跑预检；全部 `ok=true` 后才运行 `build-report`。若返回 `quote` 不匹配，按错误中的 `closest match` 到快照原文件复制连续原文修改对应角色的 `quote`（或修正 `ref` 格式），不得保留省略号/改写去硬闯 `build-report`，也不得跳过校验手改产物。
 
 ```powershell
+python scripts\review_runner.py validate --run <run-dir> --issues <run-dir>\agents\nova.json --json
+python scripts\review_runner.py validate --run <run-dir> --issues <run-dir>\agents\atlas.json --json
+python scripts\review_runner.py validate --run <run-dir> --issues <run-dir>\agents\bram.json --json
+python scripts\review_runner.py validate --run <run-dir> --issues <run-dir>\agents\iris.json --json
+python scripts\review_runner.py validate --run <run-dir> --issues <run-dir>\merged-issues.json --json
 python scripts\review_runner.py build-report --run <run-dir> --json
 python scripts\review_runner.py validate --run <run-dir> --json
 ```
+
+`validate --issues` 支持角色输出包装对象（含 `id: null`）、`{"issues":[...]}` 或问题数组，一次性给出所有字段与证据错误并附 `closest match`。`build-report` / `validate --run` 同样一次性报告全部字段与证据错误，不再因字段错误而跳过证据校验。所有修正只改源头输入（角色 JSON、`merged-issues.json`、执行结果或上游产物）后重跑对应脚本；禁止直接编辑 `report-data.json`、已渲染 HTML 或用 monkeypatch 绕过 `review_runner.py` 的校验与 Git 操作。
 
 `build-report` 从 `manifest`、`change-set.json`、`docs-index.json` 自动计算需求标题、负责人、每需求代码统计、全局统计和端/模块分组，并读取请求对应的 `ut-result.json` / `tc-result.json`：
 
 - 为 UT 计算 `scopeKey`，扫描本次 `sekeuitest` 快照内已发布报告的 `*-data/report-data.json`，在同一 `scopeKey` 的历史记录中计算基线（首次 v6 执行）与上次（最近一次 v6 执行）；无同范围数据时对应项置空。
 - 已请求但缺少结果文件时写 `BLOCKED`，未请求时强制 `SKIPPED_BY_USER` 且数据为 `null`。
-- 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。
+- 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。UT 为 `PARTIAL` / `FAILED` 且 `ut-result.json` 带 `moduleOutcomes` 时，一并写入 `execution.ut.moduleOutcomes` 并在报告中显示参考明细表。
 - TC 校验计划用例数、明细汇总、`(documentPath, id)` 唯一性、`directWrites=0`、对象数量关系和证据字段；跨文档重名时报告“用例执行明细”增加“归属文档”整列，无重名时不显示该列。
 
 最终写入唯一 `<run-dir>/report-data.json`。`validate` 必须 `ok=true`；任何字段、词表、统计、范围、敏感信息或禁用字段校验失败都不得渲染或发布。
@@ -259,6 +290,8 @@ python scripts\review_runner.py publish --run <run-dir> --yes --config review.co
 
 提交信息为 `docs(review): add <YYYYMMDD-HHmmss>`（不含需求号），推送被拒时基于最新远端重放最多 2 次，禁止 force push、禁止改动开发者主工作区、不创建 `index.md`、不把 Markdown 或 manifest 放进 `-data/`。推送后核验远端 commit 与全部已发布文件存在。若用户明确要求不提交，跳过 `publish --yes`（最多 `--dry-run`）。
 
+`publish` 在暂存前已严格核对所有路径都属于 `<report_root>/` 下的本次目标文件，随后自动执行带 `-c core.longpaths=true` 的 `git add -f`（支持被 `.gitignore` 忽略的 `*.json` / `*.xml` 证据文件以及 Windows 超长路径），无需也不允许 Agent 临时 monkeypatch `_git_add_paths`、手工改 `.gitignore` 或手工 `git add`。`manifest.publish` 会如实记录 `forcedAdd: true`、`forceAddReason` 与 `longPaths: true`；发布失败（`publish_pending`）同样保留这些字段和 `error` 摘要供排查。
+
 ### 10. 更新 Cumora 当前主 Markdown 并清理
 
 HTML 发布成功后，Nova 读取 `<run-dir>/rendered/<requirement_key>-审查报告.md`，通过 Cumora 云文档能力创建或覆盖当前主文档 `<requirement_key>-审查报告.md`（放入 `sekeuitest.cumora_folder` 对应目录，默认“审查报告”），并核验写入结果。同一需求集合只维护一份当前主文档，不建时间戳历史；历史以 Git 中的 HTML 与数据目录为准。
@@ -286,6 +319,7 @@ python scripts\review_runner.py cleanup --run <run-dir> --yes --json
 - UT 命令异常、覆盖率报告缺失：UT 记 `PARTIAL`/`FAILED`/`BLOCKED`，不生成指标；
 - 阶段四文档不符合规范：TC 记 `BLOCKED` 且消息含 `DOC_SCHEMA_INVALID`，不执行用例；
 - TC API 能力、测试环境或浏览器失败：TC 记 `BLOCKED`/`FAILED`，保留错误摘要与已有证据；
+- TC 环境地址不合法（`TC_ENV_INVALID`）与 API 扫描失败（`TC_API_DISCOVERY_FAILED`）区分反馈；若 `doctor` 已提示 `blockingForTc=true`，应在调度前告知用户；
 - 某个扩展已请求但未完成时，不得静默改写成“用户选择未执行”。
 
 停止时用简短消息说明：run-id（如有）、停止环节、原因、需要谁处理。

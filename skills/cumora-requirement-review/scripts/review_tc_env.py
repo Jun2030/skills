@@ -62,6 +62,7 @@ class TcEnvironment:
     api_base: str = ""
     api_path_prefix: str = DEFAULT_API_PATH_PREFIX
     additional_secrets: tuple[str, ...] = field(default=(), repr=False)
+    environment_warnings: tuple[str, ...] = field(default=(), repr=False)
 
     def secret_values(
         self,
@@ -113,6 +114,10 @@ class TcEnvironment:
         if not home.startswith("/"):
             home = "/" + home
         return f"{self.web_origin}{home}"
+
+    @property
+    def app_base_url(self) -> str:
+        return self.app_origin
 
     def api_base_url(self) -> str:
         if self.api_base.strip():
@@ -236,6 +241,123 @@ def _normalize_test_origin(value: Any, *, label: str, required: bool) -> str:
     )
 
 
+def _is_safe_test_base_url(value: str) -> bool:
+    raw = str(value or "")
+    if (
+        not raw
+        or "?" in raw
+        or "\\" in raw
+        or raw.count("#") > 1
+        or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in raw)
+    ):
+        return False
+    head, sep, hash_prefix = raw.partition("#")
+    try:
+        parsed = urllib.parse.urlsplit(head)
+        host = (parsed.hostname or "").lower()
+        parsed.port
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not host:
+        return False
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    if sep and hash_prefix and not hash_prefix.startswith("/"):
+        return False
+    try:
+        for segment in (parsed.path or "", hash_prefix):
+            _reject_path_traversal_only(segment, "test base_url")
+    except TcEnvironmentError:
+        return False
+    origin = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, "", "", "")
+    )
+    if not _is_safe_test_origin(origin):
+        return False
+    return True
+
+
+def _reject_path_traversal_only(path: str, label: str) -> None:
+    if not path:
+        return
+    if "//" in path or "\\" in path:
+        raise TcEnvironmentError(f"拒绝执行：{label} 路径格式不安全。")
+    decoded = path
+    for _ in range(3):
+        next_decoded = urllib.parse.unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    if "\\" in decoded or "//" in decoded:
+        raise TcEnvironmentError(f"拒绝执行：{label} 路径格式不安全。")
+    segments = decoded.split("/")
+    if any(segment in {".", ".."} for segment in segments):
+        raise TcEnvironmentError(f"拒绝执行：{label} 不允许路径穿越。")
+
+
+def _normalize_test_base_url(value: Any, *, label: str, required: bool) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        if required:
+            raise TcEnvironmentError(
+                f"拒绝执行：{label} 不是受认可的测试环境地址。"
+            )
+        return ""
+    if not _is_safe_test_base_url(raw):
+        raise TcEnvironmentError(
+            f"拒绝执行：{label} 不是受认可的测试环境地址（仅允许已识别的测试域名、安全路径及 hash 路由前缀，禁止查询串与路径穿越）。"
+        )
+    head, sep, hash_prefix = raw.partition("#")
+    parsed = urllib.parse.urlsplit(head)
+    origin = urllib.parse.urlunsplit(
+        (parsed.scheme.lower(), parsed.netloc, "", "", "")
+    )
+    clean_path = (parsed.path or "").rstrip("/")
+    if not sep:
+        return origin + clean_path if clean_path else origin
+    clean_hash = hash_prefix.strip("/")
+    prefix = origin + clean_path
+    if clean_hash:
+        return f"{prefix}/#/{clean_hash}"
+    return f"{prefix}/#"
+
+
+def join_test_base_url(base_url: str, path: str) -> str:
+    base = str(base_url or "").strip()
+    if not base:
+        raise TcEnvironmentError("测试环境缺少可用 base_url")
+    candidate = str(path or "").strip()
+    if not candidate:
+        return base
+    if candidate.startswith("//") or "?" in candidate or "\\" in candidate:
+        raise TcEnvironmentError(f"不安全的相对跳转地址: {candidate}")
+    _reject_path_traversal_only(candidate.lstrip("/"), "goto 相对地址")
+    if "#" in candidate:
+        raise TcEnvironmentError(f"goto 相对地址不允许自带 fragment: {candidate}")
+    return base.rstrip("/") + "/" + candidate.lstrip("/")
+
+
+def required_tc_app_for_documents(documents: Sequence[Any]) -> bool:
+    for doc in documents or []:
+        if not isinstance(doc, Mapping):
+            continue
+        raw_path = str(doc.get("path") or "").replace("\\", "/")
+        parts = [part for part in raw_path.split("/") if part]
+        if len(parts) >= 2 and parts[0] == "docs" and parts[1].startswith("mobile"):
+            return True
+    return False
+
+
+def is_app_base_url(value: str) -> bool:
+    return bool(value) and _is_safe_test_base_url(value)
+
+
 def _reject_unsafe_path(path: str, label: str) -> None:
     if "\\" in path or "//" in path:
         raise TcEnvironmentError(f"拒绝执行：{label} 路径格式不安全。")
@@ -339,6 +461,7 @@ def load_tc_environment(
     test_db_path: Path,
     *,
     profile: str = "v1_test",
+    require_app: bool = False,
 ) -> TcEnvironment:
     profile = str(profile or "")
     try:
@@ -353,11 +476,24 @@ def load_tc_environment(
         label=f"{profile}.v1web.base_url",
         required=True,
     )
-    app_origin = _normalize_test_origin(
-        app.get("base_url"),
-        label=f"{profile}.v1app.base_url",
-        required=False,
-    )
+    app_raw = str(app.get("base_url") or "").strip()
+    app_origin = ""
+    env_warnings: list[str] = []
+    if app_raw:
+        try:
+            app_origin = _normalize_test_base_url(
+                app_raw,
+                label=f"{profile}.v1app.base_url",
+                required=require_app,
+            )
+        except TcEnvironmentError as exc:
+            if require_app:
+                raise
+            env_warnings.append(f"v1app.base_url 未启用（本次非 app 端不阻断）：{exc}")
+    elif require_app:
+        raise TcEnvironmentError(
+            f"拒绝执行：{profile}.v1app.base_url 未配置，app 端 TC 无法执行。"
+        )
     api = payload.get("api") if isinstance(payload.get("api"), dict) else {}
     api_base = str(
         api.get("base_url")
@@ -393,6 +529,7 @@ def load_tc_environment(
         test_db=test_db,
         account_alias="user",
         additional_secrets=_collect_config_secrets(payload),
+        environment_warnings=tuple(env_warnings),
     )
 
 

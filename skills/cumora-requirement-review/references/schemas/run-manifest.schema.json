@@ -9,6 +9,7 @@
     "spec_version": { "const": "6.0" },
     "status": { "type": "string" },
     "timezone": { "type": "string" },
+    "stage4_spec_path": { "type": "string" },
     "scope": {
       "type": "object",
       "required": ["requirements", "requirement_key"],

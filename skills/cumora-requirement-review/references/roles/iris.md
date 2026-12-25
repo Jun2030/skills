@@ -41,7 +41,9 @@
 
 - `checkedScope` 必须真实记录检查过的文档、视角和仓库。
 - 每条问题填全 §6.1 字段；不填 `id` 或留空，由 Nova 统一编号。
-- 证据必须来自本次快照：文档写仓库相对路径与章节/位置；代码写 `<仓库>@<快照SHA>:<路径>:<行号范围>`。
+- 证据必须来自本次快照：文档写 `<仓库相对路径>` 加可选 `#章节`（支持 `一级 › 二级` 或 `#TC-007`）与 `:行号[-结束行]`（不要把 `:行号` 写进路径本体）；代码写 `<仓库>@<快照SHA>:<仓库相对路径>:<行号[-结束行]>`。文档 `ref` 限 `docs-index.json` 的 `documents` / `source_documents` 及 `docs/_meta/STAGE4_TEST_CASE_SPEC.md`（或 `STAGE4_TEST_CASE_TEMPLATE.md`），其他未列入 `docs-index` 的 `_meta` 文件不能作 `ref`。
+- **`quote` 必须连续逐字复制原文**（最小必要片段，仅空白折叠）：**严禁 `...` / `…` / `……` 省略中间文字、严禁改写文案或按钮名称、严禁拼接不连续片段或漏掉表格行中的 ` | `**。`**`、反引号、`<br>` 等展示标记差异会被等价处理，文字必须一字不差；`.docx` / `.pdf` 源需求引文取自 `logs/source-text/` 提取文本。
+- 交付前必须自跑预检：`python scripts/review_runner.py validate --run <run-dir> --issues <run-dir>/agents/iris.json --json`；若失败，按返回的 `closest match` 回快照复制原文修正后重跑至 `ok=true`。
 - `E4` 只用于经验性改进建议，不表述为客观事实缺陷。
 - 不自行执行 TC 用例、不采集覆盖率、不创建测试数据；TC 与 UT 由 Nova 所在技能链路的受控执行器统一运行。
 - 问题输出不设置状态、负责人、复核、置信度、结论或放行字段，也不混入 UT/TC 运行期指标。
