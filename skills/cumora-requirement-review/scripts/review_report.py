@@ -163,6 +163,7 @@ UT_FAILURE_CATEGORIES = {
     "COMPILE_FAILED",
     "TIMED_OUT",
     "COMMAND_FAILED",
+    "COVERAGE_REPORT_MISSING",
     "COVERAGE_REPORT_INVALID",
 }
 V6_TC_CASE_KEYS = {
@@ -2094,6 +2095,7 @@ def _validate_module_outcomes(
             errors.append(f"{prefix}: must be an object")
             continue
         allowed_keys = {"name", "status", "category", "evidencePath", "actual", "tests", "message"}
+        allowed_keys.add("referenceActual")
         extra = sorted(set(item) - allowed_keys)
         if extra:
             errors.append(f"{prefix}: unexpected fields: {', '.join(extra)}")
@@ -2118,6 +2120,31 @@ def _validate_module_outcomes(
         if status == "FAILED":
             if item.get("actual") is not None:
                 errors.append(f"{prefix}: failed modules must have null actual")
+            ref_actual = item.get("referenceActual")
+            if ref_actual is not None:
+                if not isinstance(ref_actual, dict):
+                    errors.append(f"{prefix}.referenceActual: must be an object or null")
+                else:
+                    ref_keys = {"lineCovered", "lineTotal", "lineRate", "branchCovered", "branchTotal", "branchRate"}
+                    if set(ref_actual) != ref_keys:
+                        errors.append(f"{prefix}.referenceActual: fields must be {sorted(ref_keys)}")
+                    else:
+                        _validate_rate(
+                            errors,
+                            f"{prefix}.referenceActual.lineRate",
+                            ref_actual.get("lineRate"),
+                            ref_actual.get("lineCovered"),
+                            ref_actual.get("lineTotal"),
+                            allow_null_when_empty=True,
+                        )
+                        _validate_rate(
+                            errors,
+                            f"{prefix}.referenceActual.branchRate",
+                            ref_actual.get("branchRate"),
+                            ref_actual.get("branchCovered"),
+                            ref_actual.get("branchTotal"),
+                            allow_null_when_empty=True,
+                        )
             tests_value = item.get("tests")
             if tests_value is not None and (
                 not isinstance(tests_value, dict)
@@ -2135,6 +2162,8 @@ def _validate_module_outcomes(
                 errors.append(f"{prefix}: completed modules require object actual and tests")
             if not isinstance(item.get("message"), str):
                 errors.append(f"{prefix}.message: must be a string")
+        if status == "COMPLETED" and item.get("referenceActual") is not None:
+            errors.append(f"{prefix}.referenceActual: only failed modules may carry referenceActual")
 
 
 def validate_report_data(
@@ -2828,6 +2857,7 @@ UT_FAILURE_CATEGORY_LABELS_MD = {
     "COMPILE_FAILED": "编译或依赖符号失败",
     "TIMED_OUT": "执行超时",
     "COMMAND_FAILED": "命令异常退出",
+    "COVERAGE_REPORT_MISSING": "覆盖率报告未生成",
     "COVERAGE_REPORT_INVALID": "覆盖率报告不完整",
 }
 
@@ -2856,6 +2886,11 @@ def _markdown_module_outcomes_table(execution: dict[str, Any]) -> list[str]:
             else "—"
         )
         actual = item.get("actual") if isinstance(item.get("actual"), dict) else {}
+        ref_actual = (
+            item.get("referenceActual")
+            if isinstance(item.get("referenceActual"), dict)
+            else {}
+        )
         line_cell = "—"
         branch_cell = "—"
         if actual:
@@ -2863,9 +2898,24 @@ def _markdown_module_outcomes_table(execution: dict[str, Any]) -> list[str]:
             branch_rate_text = _rate_text(_count_rate(actual.get("branchCovered"), actual.get("branchTotal")))
             line_cell = f"{line_rate_text}（{actual.get('lineCovered', 0)}/{actual.get('lineTotal', 0)}）"
             branch_cell = f"{branch_rate_text}（{actual.get('branchCovered', 0)}/{actual.get('branchTotal', 0)}）"
-        note = str(item.get("message") or ("无可统计代码" if actual and actual.get("lineTotal") == 0 else "已完成"))[:300]
+        elif ref_actual:
+            line_cell = f"{_rate_text(_count_rate(ref_actual.get('lineCovered'), ref_actual.get('lineTotal')))}（{ref_actual.get('lineCovered', 0)}/{ref_actual.get('lineTotal', 0)}）*"
+            branch_cell = f"{_rate_text(_count_rate(ref_actual.get('branchCovered'), ref_actual.get('branchTotal')))}（{ref_actual.get('branchCovered', 0)}/{ref_actual.get('branchTotal', 0)}）*"
+        raw_note = str(item.get("message") or ("无可统计代码" if actual and actual.get("lineTotal") == 0 else "已完成"))
+        note = re.sub(r"\s+", " ", raw_note).strip()[:520]
         lines.append(
             f"| {_table_cell(name)} | {_table_cell(status_label)} | {tests_text} | {_table_cell(line_cell)} | {_table_cell(branch_cell)} | {_table_cell(note)} |"
+        )
+    if any(
+        isinstance(item, dict)
+        and isinstance(item.get("referenceActual"), dict)
+        and not item.get("actual")
+        for item in outcomes
+    ):
+        lines.extend(
+            [
+                "* 带 `*` 的覆盖率来自失败现场参考重跑（隔离快照临时开启 `coverage.reportOnFailure=true`），不计入主口径指标，不生成基线/上次对比。",
+            ]
         )
     lines.append("")
     return lines

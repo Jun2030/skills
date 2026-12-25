@@ -417,7 +417,8 @@
                   "properties": {
                     "category": { "const": "COMPLETED" },
                     "actual": { "$ref": "#/$defs/coverageCounts" },
-                    "tests": { "type": "object" }
+                    "tests": { "type": "object" },
+                    "referenceActual": { "type": "null" }
                   }
                 }
               },
@@ -425,7 +426,7 @@
                 "if": { "properties": { "status": { "const": "FAILED" } }, "required": ["status"] },
                 "then": {
                   "properties": {
-                    "category": { "enum": ["MISSING_TOOL", "MISSING_DEPENDENCY", "COMPILE_FAILED", "TIMED_OUT", "COMMAND_FAILED", "COVERAGE_REPORT_INVALID"] },
+                    "category": { "enum": ["MISSING_TOOL", "MISSING_DEPENDENCY", "COMPILE_FAILED", "TIMED_OUT", "COMMAND_FAILED", "COVERAGE_REPORT_MISSING", "COVERAGE_REPORT_INVALID"] },
                     "actual": { "type": "null" },
                     "message": { "type": "string", "minLength": 1 }
                   }
@@ -443,6 +444,7 @@
                   "COMPILE_FAILED",
                   "TIMED_OUT",
                   "COMMAND_FAILED",
+                  "COVERAGE_REPORT_MISSING",
                   "COVERAGE_REPORT_INVALID"
                 ]
               },
@@ -474,7 +476,13 @@
                   }
                 ]
               },
-              "message": { "type": "string" }
+              "message": { "type": "string" },
+              "referenceActual": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "$ref": "#/$defs/coverageCounts" }
+                ]
+              }
             }
           }
         }

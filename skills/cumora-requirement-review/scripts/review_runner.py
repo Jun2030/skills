@@ -3439,10 +3439,17 @@ def _validate_extension_provenance(
                         )
                     summary_tests = summary.get("tests") if isinstance(summary.get("tests"), dict) else {}
                     outcome_tests = item.get("tests") if isinstance(item.get("tests"), dict) else {}
-                    for key in ("total", "passed", "failed", "duration"):
-                        if summary_tests.get(key) != outcome_tests.get(key):
+                    if summary_tests and isinstance(item.get("tests"), dict):
+                        for key in ("total", "passed", "failed", "duration"):
+                            if summary_tests.get(key) != outcome_tests.get(key):
+                                errors.append(
+                                    f"execution.ut.moduleOutcomes[{index}].tests.{key}: does not match evidence summary.json"
+                                )
+                    summary_ref_actual = summary.get("referenceActual")
+                    if summary_ref_actual is not None or item.get("referenceActual") is not None:
+                        if summary_ref_actual != item.get("referenceActual"):
                             errors.append(
-                                f"execution.ut.moduleOutcomes[{index}].tests.{key}: does not match evidence summary.json"
+                                f"execution.ut.moduleOutcomes[{index}].referenceActual: does not match evidence summary.json"
                             )
     for kind, data_key in (("ut", "utData"), ("tc", "tcData")):
         extension = execution.get(kind)

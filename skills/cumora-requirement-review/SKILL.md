@@ -187,8 +187,9 @@ python scripts\review_runner.py execute-ut --run <run-dir> --config review.confi
 依赖与失败分类说明（执行器已内置，无需手工干预）：
 
 - Maven `-pl <module>` 自动补 `-am` 在同 reactor 内构建依赖模块（解决本地未 install `common.api` 导致的 `找不到符号`），自动注入 `MAVEN_OPTS=-Dfile.encoding=UTF-8` 并按 UTF-8/GBK 解码中文日志。
-- Web 快照缺 `node_modules` 时，若源仓库存在 `node_modules`、锁文件 SHA-256 一致且 `.bin/vitest` 存在，会创建临时 junction/symlink 只读复用并在结束时只摘除链接本身；不自动执行 `pnpm install` / `npm install`。锁文件不一致或依赖不完整时按依赖未就绪失败，不会修改开发者工作区。
-- 失败模块在 `moduleOutcomes` 中标记 `status: "FAILED"` 并带 `category`（对应模块 `summary.json` 的 `failureCategory`）：`MISSING_TOOL`（命令缺失）、`MISSING_DEPENDENCY`（如 `vitest is not recognized`、缺依赖）、`COMPILE_FAILED`（如 `找不到符号`、`程序包...不存在`）、`TIMED_OUT`、`COMMAND_FAILED`、`COVERAGE_REPORT_INVALID`（如测试已跑完但因未处理错误等原因未产出 `coverage-final.json`，此时若已解析到 JUnit 计数，明细表仍会显示真实的单测通过/失败数，覆盖率为 `—`）。错误摘要抓根因行而非 `[Help 1]` 尾行。
+- Web 快照缺 `node_modules` 时，若源仓库存在 `node_modules`、锁文件 SHA-256 一致且 `.bin/vitest` 存在，会创建临时 junction/symlink 只读复用并在结束时只摘除链接本身；不自动执行 `pnpm install` / `npm install`。锁文件不一致或依赖不完整时按依赖未就绪失败；经 junction 复用源依赖时通过临时缓存重定向 wrapper（保持原 `cache:false` 语义）隔离 Vitest 缓存目录，避免改写源仓 `node_modules/.vitest`，不修改开发者工作区源码或配置。
+- Web Vitest 由执行器直接调 `node <快照>/node_modules/vitest/vitest.mjs run ...`（`CI=true`、置空 `NODE_PATH`），不经 `pnpm run` 或 `.bin/vitest.CMD`，不触发包管理器版本切换/自动 install，也不串用源仓写死路径；仓库原 `vitest.config.*` 与断言保持原样不改。
+- 失败模块在 `moduleOutcomes` 中标记 `status: "FAILED"` 并带 `category`（对应模块 `summary.json` 的 `failureCategory`）：`MISSING_TOOL`（命令缺失）、`MISSING_DEPENDENCY`（如 `vitest is not recognized`、缺依赖）、`COMPILE_FAILED`（如 `找不到符号`、`程序包...不存在`）、`TIMED_OUT`、`COMMAND_FAILED`、`COVERAGE_REPORT_MISSING`（单测已有有效 JUnit 结果，但覆盖率文件未生成；明细表显示真实单测通过/失败数）、`COVERAGE_REPORT_INVALID`（覆盖率文件存在但损坏、结构无效或遗漏变更生产文件）。Vitest Web 原配置未产出覆盖率且未超时时，会在系统 Temp 隔离临时 wrapper 配置中开启 `coverage.reportOnFailure=true` 重跑一次参考覆盖率（独立 JUnit/覆盖率/缓存路径，不改仓库原配置），写入 `referenceActual` 与证据 `reference/` 子目录（不计入主口径，`actual` 与 `utData` 保持 `null`；`provider: 'v8'` 时注明分支为块计数口径）。JUnit 缺失/0 字节/损坏时也会落盘 `run.log` 与异常详情。错误摘要抓根因行而非 `[Help 1]` 尾行。
 - `PARTIAL` / `FAILED` 时 `execution.ut` 携带 `moduleOutcomes`（逐模块状态、原因分类、测试计数与参考覆盖率），报告在「模块执行明细（未形成主口径指标，仅供参考）」表中展示；`utData` 仍为 `null`，不生成主口径指标或基线对比。按 spec §7.1，目标范围以 `change-set` 受影响模块为准（例如提交同时命中 `recircle-common` 与业务模块时 `recircle-common` 也在目标内），不因某模块当前需求变更行为 0 行而剔除。
 
 `manifest.execution.ut.requested=false` 时不扫描 UT 工具、不编译、不执行测试，也不生成 `ut-result.json`。

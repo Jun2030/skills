@@ -7,9 +7,11 @@ import json
 import locale
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -42,7 +44,8 @@ FAILURE_CATEGORY_LABELS = {
     "COMPILE_FAILED": "编译或依赖符号失败",
     "TIMED_OUT": "执行超时",
     "COMMAND_FAILED": "测试命令异常退出",
-    "COVERAGE_REPORT_INVALID": "覆盖率报告缺失或不完整",
+    "COVERAGE_REPORT_MISSING": "覆盖率报告未生成",
+    "COVERAGE_REPORT_INVALID": "覆盖率报告不完整",
 }
 
 
@@ -525,6 +528,281 @@ def _full_test_command(target: UtTarget) -> list[str]:
     return command
 
 
+_WEB_RUNNER_TOKENS = frozenset(
+    {
+        "run",
+        "exec",
+        "dlx",
+        "test:unit",
+        "test:unit:run",
+        "test",
+        "unit",
+        "vitest",
+        "vitest.mjs",
+        "watch",
+    }
+)
+_WEB_PNPM_VALUE_FLAGS = frozenset({"-c", "--dir", "-C", "--filter"})
+_WEB_PNPM_FLAG_NAMES = frozenset(
+    {token.lstrip("-").replace("-", "") for token in _WEB_PNPM_VALUE_FLAGS}
+)
+
+
+def _is_test_file_arg(token: str) -> bool:
+    normalized = token.replace("\\", "/").lower()
+    return bool(re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", normalized))
+
+
+def _web_runner_args_from_contract(target: UtTarget) -> list[str]:
+    evidence = target.contract["modes"]["evidence"]
+    raw = [
+        str(token)
+        for token in evidence.get("command") or []
+        if str(token).strip() and not PLACEHOLDER_RE.search(str(token))
+    ]
+    if not raw:
+        raise UtExecutionError(f"单元测试 evidence 命令为空: {target.name}")
+    head = Path(raw[0]).name.lower()
+    if head not in {"pnpm", "pnpm.cmd", "npm", "npm.cmd", "npx", "npx.cmd", "yarn", "yarn.cmd"}:
+        args = list(raw)
+        if Path(args[0]).name.lower() in {"node", "node.exe"} and len(args) > 1:
+            args = args[1:]
+        cleaned: list[str] = []
+        for token in args:
+            if token.startswith("-"):
+                cleaned.append(token)
+            elif Path(token).name.lower() in _WEB_RUNNER_TOKENS and not cleaned:
+                continue
+            elif not _is_test_file_arg(token):
+                cleaned.append(token)
+        return cleaned
+
+    rest = raw[1:]
+    args: list[str] = []
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        flag_name = token.split("=", 1)[0].lstrip("-").replace("-", "")
+        if token.startswith("-") and "=" not in token and flag_name in _WEB_PNPM_FLAG_NAMES:
+            index += 2
+            continue
+        if token == "--":
+            index += 1
+            continue
+        if token.startswith("-"):
+            args.append(token)
+            index += 1
+            continue
+        if Path(token).name.lower() in _WEB_RUNNER_TOKENS:
+            index += 1
+            continue
+        if _is_test_file_arg(token):
+            index += 1
+            continue
+        args.append(token)
+        index += 1
+    return args
+
+
+def _resolve_web_vitest_mjs(target: UtTarget) -> Path:
+    local = target.snapshot / "node_modules" / "vitest" / "vitest.mjs"
+    if local.is_file():
+        return local.resolve()
+    raise UtExecutionError(
+        f"{target.name}: 快照 node_modules 中缺少 vitest 入口（node_modules/vitest/vitest.mjs），"
+        "源仓库依赖未就绪或不完整",
+        category="MISSING_DEPENDENCY",
+    )
+
+
+def _is_vitest_web_target(target: UtTarget) -> bool:
+    if target.kind != "web":
+        return False
+    try:
+        raw = [
+            str(token).lower()
+            for token in (target.contract.get("modes", {}).get("evidence", {}).get("command") or [])
+        ]
+    except AttributeError:
+        raw = []
+    if any("vitest" in token for token in raw):
+        return True
+    package_json = target.snapshot / "package.json"
+    if package_json.is_file():
+        try:
+            scripts = json.loads(package_json.read_text(encoding="utf-8-sig")).get("scripts") or {}
+        except (OSError, ValueError):
+            scripts = {}
+        for name in ("test:unit", "test"):
+            if "vitest" in str(scripts.get(name) or "").lower():
+                return True
+    return (target.snapshot / "node_modules" / "vitest" / "vitest.mjs").is_file()
+
+
+def _resolve_node_executable() -> str:
+    resolved = shutil.which("node")
+    return resolved or "node"
+
+
+def _build_web_runtime_command(
+    target: UtTarget,
+    *,
+    config_path: Path | None = None,
+    force_report_on_failure: bool = False,
+    junit_files: Sequence[Path] = (),
+) -> list[str]:
+    runner_args = _web_runner_args_from_contract(target)
+    filtered_args: list[str] = []
+    index = 0
+    while index < len(runner_args):
+        arg = runner_args[index]
+        index += 1
+        if arg in {"--run", "--watch", "-w"}:
+            continue
+        if force_report_on_failure and (
+            arg == "--coverage" or arg == "--coverage=true"
+        ):
+            continue
+        if force_report_on_failure and (
+            arg == "--outputFile" or arg.startswith("--outputFile.")
+        ):
+            if "=" not in arg and index < len(runner_args) and not runner_args[index].startswith("-"):
+                index += 1
+            continue
+        if force_report_on_failure and arg.startswith("--coverage.reportsDirectory"):
+            if "=" not in arg and index < len(runner_args) and not runner_args[index].startswith("-"):
+                index += 1
+            continue
+        filtered_args.append(arg)
+    has_coverage_enabled = any(
+        arg == "--coverage" or arg.startswith("--coverage.enabled")
+        for arg in filtered_args
+    )
+    command = [
+        _resolve_node_executable(),
+        str(_resolve_web_vitest_mjs(target)),
+        "run",
+        *filtered_args,
+    ]
+    if not has_coverage_enabled:
+        command.append("--coverage.enabled")
+    if config_path is not None:
+        command.extend(["-c", str(config_path.resolve())])
+    if junit_files and not force_report_on_failure:
+        command.extend(["--outputFile.junit", str(junit_files[0].resolve())])
+    return command
+
+
+def _write_web_reference_config(
+    target: UtTarget,
+    destination_dir: Path,
+    *,
+    reports_dir: Path,
+    junit_files: Sequence[Path] = (),
+) -> Path:
+    candidates = [
+        target.snapshot / "vitest.config.ts",
+        target.snapshot / "vitest.config.mts",
+        target.snapshot / "vitest.config.mjs",
+        target.snapshot / "vitest.config.js",
+        target.snapshot / "vite.config.ts",
+        target.snapshot / "vite.config.mts",
+        target.snapshot / "vite.config.mjs",
+    ]
+    base_config = next((path for path in candidates if path.is_file()), None)
+    if base_config is None:
+        raise UtExecutionError(
+            f"{target.name}: 快照内未找到 vitest.config / vite.config，无法构造隔离参考配置",
+            category="COVERAGE_REPORT_MISSING",
+        )
+    base_url = base_config.resolve().as_uri()
+    cache_dir = (destination_dir / "cache").resolve().as_posix()
+    wrapper_text = (
+        f"import baseConfig from {json.dumps(base_url)}\n"
+        "export default async function reviewReferenceConfig(env) {\n"
+        "  const resolved = typeof baseConfig === 'function' ? await baseConfig(env) : await baseConfig\n"
+        "  const base = resolved && typeof resolved === 'object' ? resolved : {}\n"
+        "  const baseTest = base.test && typeof base.test === 'object' ? base.test : {}\n"
+        "  const baseCoverage = baseTest.coverage && typeof baseTest.coverage === 'object' ? baseTest.coverage : {}\n"
+        "  const baseCache = baseTest.cache && typeof baseTest.cache === 'object' ? baseTest.cache : {}\n"
+        "  return {\n"
+        "    ...base,\n"
+        f"    cacheDir: {json.dumps(cache_dir)},\n"
+        "    test: {\n"
+        "      ...baseTest,\n"
+        "      watch: false,\n"
+        f"      cache: {{ ...baseCache, dir: {json.dumps(cache_dir + '/vitest')} }},\n"
+        "      coverage: {\n"
+        "        ...baseCoverage,\n"
+        "        enabled: true,\n"
+        "        reportOnFailure: true,\n"
+        f"        reportsDirectory: {json.dumps(reports_dir.resolve().as_posix())},\n"
+        "      },\n"
+    )
+    if junit_files:
+        junit_path = json.dumps(junit_files[0].resolve().as_posix())
+        wrapper_text += (
+            "      reporters: Array.isArray(baseTest.reporters)\n"
+            "        ? (baseTest.reporters.some((r) => (Array.isArray(r) ? r[0] : r) === 'junit') ? baseTest.reporters : [...baseTest.reporters, 'junit'])\n"
+            "        : ['default', 'junit'],\n"
+            "      outputFile: {\n"
+            "        ...(baseTest.outputFile && typeof baseTest.outputFile === 'object' ? baseTest.outputFile : {}),\n"
+            f"        junit: {junit_path},\n"
+            "      },\n"
+        )
+    wrapper_text += "    },\n  }\n}\n"
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    config_path = destination_dir / "review-ut-reference.vitest.config.mjs"
+    config_path.write_text(wrapper_text, encoding="utf-8")
+    return config_path
+
+
+def _write_web_cache_guard_config(
+    target: UtTarget,
+    destination_dir: Path,
+    *,
+    cache_dir: Path,
+) -> Path | None:
+    candidates = [
+        target.snapshot / "vitest.config.ts",
+        target.snapshot / "vitest.config.mts",
+        target.snapshot / "vitest.config.mjs",
+        target.snapshot / "vitest.config.js",
+        target.snapshot / "vite.config.ts",
+        target.snapshot / "vite.config.mts",
+        target.snapshot / "vite.config.mjs",
+    ]
+    base_config = next((path for path in candidates if path.is_file()), None)
+    if base_config is None:
+        return None
+    base_url = base_config.resolve().as_uri()
+    vite_cache_dir = cache_dir.resolve().as_posix()
+    cache_guard_dir = (cache_dir / "vitest").resolve().as_posix()
+    wrapper_text = (
+        f"import baseConfig from {json.dumps(base_url)}\n"
+        "export default async function reviewCacheGuardConfig(env) {\n"
+        "  const resolved = typeof baseConfig === 'function' ? await baseConfig(env) : await baseConfig\n"
+        "  const base = resolved && typeof resolved === 'object' ? resolved : {}\n"
+        "  const baseTest = base.test && typeof base.test === 'object' ? base.test : {}\n"
+        "  const cacheSetting = baseTest.cache === false ? false : { ...(baseTest.cache || {}), dir: "
+        + json.dumps(cache_guard_dir)
+        + " }\n"
+        "  return {\n"
+        "    ...base,\n"
+        f"    cacheDir: {json.dumps(vite_cache_dir)},\n"
+        "    test: {\n"
+        "      ...baseTest,\n"
+        "      cache: cacheSetting,\n"
+        "    },\n"
+        "  }\n"
+        "}\n"
+    )
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    config_path = destination_dir / "review-ut-cache-guard.vitest.config.mjs"
+    config_path.write_text(wrapper_text, encoding="utf-8")
+    return config_path
+
+
 def _test_environment(target: UtTarget) -> dict[str, str]:
     environment = dict(os.environ)
     environment.pop("QUALITY_CHANGED_SOURCE_FILES", None)
@@ -533,6 +811,10 @@ def _test_environment(target: UtTarget) -> dict[str, str]:
         encoding_opt = "-Dfile.encoding=UTF-8"
         if encoding_opt not in existing:
             environment["MAVEN_OPTS"] = f"{existing} {encoding_opt}".strip()
+    else:
+        environment["CI"] = "true"
+        environment["NODE_PATH"] = ""
+        environment["npm_config_manage_package_manager_versions"] = "false"
     return environment
 
 
@@ -1188,6 +1470,16 @@ def _prepare_web_node_modules(
     return link_path, f"复用源仓库依赖目录（{pm} 锁文件一致）"
 
 
+def _rmtree_with_retry(path: Path | None) -> None:
+    if path is None or not path.exists():
+        return
+    for attempt in range(5):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(0.2 * (attempt + 1))
+
+
 def _timeout_text(value: str | bytes | None) -> str:
     if isinstance(value, bytes):
         return _decode_output_bytes(value)
@@ -1264,6 +1556,249 @@ def _copy_evidence(
     return relative, evidence_dir
 
 
+@dataclass
+class _RunArtifacts:
+    command: list[str]
+    returncode: int
+    elapsed: float
+    stdout: str
+    stderr: str
+    timed_out: bool
+    tests: dict[str, Any]
+    junit_parse_error: str = ""
+    dependency_note: str = ""
+
+    def command_record(self, target: UtTarget) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "target": target.name,
+            "repository": target.repo_name,
+            "module": target.module,
+            "command": self.command,
+            "exitCode": self.returncode,
+            "timedOut": self.timed_out,
+            "elapsedSeconds": round(self.elapsed, 2),
+        }
+        if self.dependency_note:
+            record["dependencyResolution"] = self.dependency_note
+        if self.junit_parse_error:
+            record["junitParseError"] = self.junit_parse_error
+        return record
+
+    def log_text(self) -> str:
+        return (
+            f"$ {' '.join(self.command)}\n"
+            f"exit_code={self.returncode}\n"
+            f"elapsed_seconds={self.elapsed:.2f}\n"
+            f"timed_out={self.timed_out}\n\n"
+            f"--- stdout ---\n{self.stdout}\n"
+            f"--- stderr ---\n{self.stderr}\n"
+        )
+
+
+def _temp_root_of_artifacts(artifacts: _RunArtifacts | None) -> Path | None:
+    if artifacts is None:
+        return None
+    for index, token in enumerate(artifacts.command):
+        if token == "-c" and index + 1 < len(artifacts.command):
+            parent = Path(artifacts.command[index + 1]).resolve().parent
+            if (
+                parent.name.startswith(("review-ut-ref-", "review-ut-cache-"))
+                and parent.parent == Path(tempfile.gettempdir()).resolve()
+            ):
+                return parent
+    return None
+
+
+def _run_web_reference_coverage(
+    target: UtTarget,
+    *,
+    timeout: int,
+    environment: dict[str, str],
+) -> tuple[_RunArtifacts | None, dict[str, int] | None, dict[str, int] | None, Path | None, str, Path | None]:
+    config_tmp: Path | None = None
+    snap_ref_root = Path(
+        tempfile.mkdtemp(prefix=".ut-reference-", dir=str(target.snapshot))
+    )
+    try:
+        config_tmp = Path(tempfile.mkdtemp(prefix="review-ut-ref-"))
+        ref_junit_paths = [
+            snap_ref_root / f"ref-junit-{index}.xml"
+            for index in range(max(1, len(_report_patterns(target, "tests"))))
+        ]
+        config_path = _write_web_reference_config(
+            target,
+            config_tmp,
+            reports_dir=snap_ref_root / "coverage",
+            junit_files=ref_junit_paths,
+        )
+        command = _build_web_runtime_command(
+            target,
+            config_path=config_path,
+            force_report_on_failure=True,
+        )
+        returncode, elapsed, stdout, stderr, timed_out = _run_command(
+            command,
+            cwd=target.snapshot,
+            timeout=timeout,
+            environment=environment,
+        )
+        parse_patterns = [
+            p.relative_to(target.snapshot).as_posix() for p in ref_junit_paths if p.is_file()
+        ]
+        if not parse_patterns:
+            parse_patterns = list(_report_patterns(target, "tests"))
+        try:
+            tests = _parse_junit(parse_patterns, target.snapshot)
+            junit_parse_error = ""
+        except UtExecutionError as exc:
+            tests = _empty_junit_summary()
+            junit_parse_error = str(exc)
+        artifacts = _RunArtifacts(
+            command=command,
+            returncode=returncode,
+            elapsed=elapsed,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            tests=tests,
+            junit_parse_error=junit_parse_error,
+        )
+        if timed_out or int(tests["total"]) <= 0:
+            note = f"参考重跑未取得有效单测结果（exit_code={returncode}）"
+            if junit_parse_error:
+                note += f"：{junit_parse_error}"
+            _rmtree_with_retry(snap_ref_root / "coverage")
+            return artifacts, None, None, None, note, snap_ref_root
+        rel_cov = (snap_ref_root / "coverage" / "coverage-final.json").relative_to(
+            target.snapshot
+        ).as_posix()
+        try:
+            changed, actual, _coverage_reports = _parse_istanbul(
+                target,
+                [rel_cov],
+            )
+        except UtExecutionError as exc:
+            _rmtree_with_retry(snap_ref_root / "coverage")
+            return artifacts, None, None, None, str(exc), snap_ref_root
+        note = "隔离快照临时开启 coverage.reportOnFailure=true 重跑"
+        if int(actual.get("lineTotal") or 0) <= 0:
+            note += "（未统计到可执行行）"
+            _rmtree_with_retry(snap_ref_root / "coverage")
+            return artifacts, None, None, None, note, snap_ref_root
+        return artifacts, changed, actual, snap_ref_root / "coverage", note, snap_ref_root
+    except (UtExecutionError, OSError, ReviewError) as exc:
+        _rmtree_with_retry(snap_ref_root)
+        _rmtree_with_retry(config_tmp)
+        return None, None, None, None, str(exc), None
+
+
+def _write_compact_istanbul_reference(
+    source: Path,
+    destination: Path,
+    *,
+    keep_paths: set[str],
+    snapshot: Path,
+    extra_secrets: Sequence[str],
+) -> None:
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8", errors="replace"))
+    except ValueError:
+        return
+    if not isinstance(payload, dict) or not keep_paths:
+        return
+    filtered: dict[str, Any] = {}
+    for raw_key, file_data in payload.items():
+        rel = _relative_coverage_path(str(raw_key), snapshot)
+        if rel in keep_paths and isinstance(file_data, dict):
+            filtered[rel] = {
+                key: file_data[key]
+                for key in ("statementMap", "s", "branchMap", "b")
+                if key in file_data
+            }
+    if not filtered:
+        return
+    write_json(destination, redact_sensitive_value(filtered, extra_secrets=extra_secrets))
+
+
+def _coverage_provider_label(target: UtTarget) -> str:
+    if target.kind != "web":
+        return "JaCoCo"
+    config_files = sorted(
+        path
+        for pattern in ("vitest.config.*", "vite.config.*")
+        for path in target.snapshot.glob(pattern)
+        if path.is_file()
+    )
+    for config_file in config_files:
+        try:
+            content = config_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if re.search(r"provider\s*:\s*['\"]istanbul['\"]", content):
+            return "Istanbul"
+    return "V8"
+
+
+def _format_cov_rate(payload: Mapping[str, Any], *, branch: bool = False) -> str:
+    if branch:
+        covered, total, rate = (
+            int(payload.get("branchCovered") or 0),
+            int(payload.get("branchTotal") or 0),
+            payload.get("branchRate"),
+        )
+    else:
+        covered, total, rate = (
+            int(payload.get("lineCovered") or 0),
+            int(payload.get("lineTotal") or 0),
+            payload.get("lineRate"),
+        )
+    rate_text = "—" if rate is None else f"{rate}%"
+    return f"{rate_text}（{covered}/{total}）"
+
+
+def _reference_summary_sentence(
+    reference_actual: Mapping[str, Any] | None,
+    reference_changed: Mapping[str, Any] | None,
+    reference_note: str,
+    target: UtTarget,
+    *,
+    tests_consistent: bool | None = None,
+) -> str:
+    if not reference_actual:
+        return f"参考覆盖率重跑未产出可用指标（{reference_note or '未执行或执行失败'}）。" if reference_note else ""
+    if int(reference_actual.get("lineTotal") or 0) <= 0:
+        return f"参考覆盖率重跑未统计到可执行行（{reference_note}）。"
+    provider_label = _coverage_provider_label(target)
+    v8_note = (
+        "V8 分支为块计数口径，非多出口分支；失败现场路径不完整，仅供参考"
+        if provider_label == "V8"
+        else "失败现场覆盖路径不完整，仅供参考"
+    )
+    line_part = f"整模块行 {_format_cov_rate(reference_actual)}"
+    branch_part = (
+        f"、分支 {_format_cov_rate(reference_actual, branch=True)}"
+        if int(reference_actual.get("branchTotal") or 0) > 0
+        else ""
+    )
+    changed_part = ""
+    if reference_changed is not None and int(reference_changed.get("lineTotal") or 0) > 0:
+        c_line = f"变更行 {_format_cov_rate(reference_changed)}"
+        c_branch = (
+            f"/分支 {_format_cov_rate(reference_changed, branch=True)}"
+            if int(reference_changed.get("branchTotal") or 0) > 0
+            else ""
+        )
+        changed_part = f"；变更范围：{c_line}{c_branch}"
+    consistency_part = (
+        ""
+        if tests_consistent is not False
+        else "；注意：参考重跑失败用例集合与原样不一致，指标偏差风险更高"
+    )
+    return (
+        f"【失败现场参考】{line_part}{branch_part}{changed_part}（临时开 reportOnFailure 重跑，{v8_note}{consistency_part}）。"
+    )
+
+
 def _execute_target(
     target: UtTarget,
     *,
@@ -1276,97 +1811,327 @@ def _execute_target(
     test_patterns = _report_patterns(target, "tests")
     coverage_patterns = _report_patterns(target, "coverage")
     _clean_stale_reports(target, [*test_patterns, *coverage_patterns])
-    command = _full_test_command(target)
     environment = _test_environment(target)
     created_link: Path | None = None
     dependency_note = ""
-    stdout = ""
-    stderr = ""
-    elapsed = 0.0
-    returncode = 1
-    timed_out = False
-    tests = _empty_junit_summary()
+    original: _RunArtifacts | None = None
+    vitest_web = _is_vitest_web_target(target)
+    ref_art: _RunArtifacts | None = None
+    ref_snap_root: Path | None = None
+    original_stage_dir: Path | None = None
+    cache_guard_tmp: Path | None = None
     try:
         if target.kind == "web":
             created_link, dependency_note = _prepare_web_node_modules(
                 target, source_repo_path
             )
+            if vitest_web:
+                config_arg: Path | None = None
+                if created_link is not None:
+                    cache_guard_tmp = Path(tempfile.mkdtemp(prefix="review-ut-cache-"))
+                    config_arg = _write_web_cache_guard_config(
+                        target,
+                        cache_guard_tmp,
+                        cache_dir=cache_guard_tmp / "cache",
+                    )
+                    if config_arg is not None:
+                        dependency_note = (
+                            f"{dependency_note} 已通过临时缓存重定向配置隔离 Vitest 缓存，避免写入源仓 node_modules/.vitest。"
+                        ).strip()
+                    else:
+                        _rmtree_with_retry(cache_guard_tmp)
+                        cache_guard_tmp = None
+                command = _build_web_runtime_command(target, config_path=config_arg)
+            else:
+                command = _full_test_command(target)
+        else:
+            command = _full_test_command(target)
         returncode, elapsed, stdout, stderr, timed_out = _run_command(
             command,
             cwd=target.snapshot,
             timeout=timeout,
             environment=environment,
         )
-        tests = _parse_junit(test_patterns, target.snapshot)
-        command_record = {
-            "target": target.name,
-            "repository": target.repo_name,
-            "module": target.module,
-            "command": command,
-            "exitCode": returncode,
-            "timedOut": timed_out,
-            "elapsedSeconds": round(elapsed, 2),
-        }
-        if dependency_note:
-            command_record["dependencyResolution"] = dependency_note
-        log_text = (
-            f"$ {' '.join(command)}\n"
-            f"exit_code={returncode}\n"
-            f"elapsed_seconds={elapsed:.2f}\n"
-            f"timed_out={timed_out}\n\n"
-            f"--- stdout ---\n{stdout}\n"
-            f"--- stderr ---\n{stderr}\n"
+        try:
+            tests = _parse_junit(test_patterns, target.snapshot)
+            junit_parse_error = ""
+        except UtExecutionError as exc:
+            tests = _empty_junit_summary()
+            junit_parse_error = str(exc)
+        staged_tests = dict(tests)
+        if tests["reports"]:
+            safe = _safe_name(target.name)
+            original_stage_dir = (
+                run_dir
+                / "evidence"
+                / "ut"
+                / run_id
+                / ".staging"
+                / f"{safe}-{int(time.time() * 1000)}"
+            )
+            staged_reports: list[Path] = []
+            original_stage_dir.mkdir(parents=True, exist_ok=True)
+            for index, source_report in enumerate(tests["reports"]):
+                if source_report.is_file():
+                    sub_dir = original_stage_dir / f"r{index}"
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    dest_report = sub_dir / source_report.name
+                    shutil.copyfile(source_report, dest_report)
+                    staged_reports.append(dest_report)
+            staged_tests["reports"] = staged_reports
+        original = _RunArtifacts(
+            command=list(command),
+            returncode=returncode,
+            elapsed=elapsed,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            tests=staged_tests,
+            junit_parse_error=junit_parse_error,
+            dependency_note=dependency_note,
         )
-    finally:
-        if created_link is not None:
-            _remove_directory_link(created_link)
+        tests = staged_tests
 
-    def persist_failure_evidence(
-        status: str,
-        failure_category: str,
-        message: str,
-        reports: Sequence[Path] = (),
-    ) -> str:
-        evidence_path, _ = _copy_evidence(
-            run_dir=run_dir,
-            run_id=run_id,
-            target=target,
-            reports=list(reports),
-            summary={
+        ref_changed: dict[str, int] | None = None
+        ref_actual: dict[str, int] | None = None
+        ref_cov_dir: Path | None = None
+        ref_note = ""
+        ran_reference = False
+        if (
+            vitest_web
+            and not timed_out
+            and not _report_paths(target.snapshot, coverage_patterns)
+        ):
+            ran_reference = True
+            (
+                ref_art,
+                ref_changed,
+                ref_actual,
+                ref_cov_dir,
+                ref_note,
+                ref_snap_root,
+            ) = _run_web_reference_coverage(
+                target,
+                timeout=timeout,
+                environment=environment,
+            )
+        reference_actual_payload = (
+            _coverage_payload(ref_actual) if ref_actual is not None else None
+        )
+        reference_changed_payload = (
+            _coverage_payload(ref_changed) if ref_changed is not None else None
+        )
+        reference_tests_consistent: bool | None = None
+        if ref_art is not None and reference_actual_payload is not None:
+            reference_tests_consistent = (
+                set(ref_art.tests.get("failed_names") or [])
+                == set(tests.get("failed_names") or [])
+                and int(ref_art.tests.get("total") or 0) > 0
+            )
+
+        command_record = original.command_record(target)
+        if target.kind == "web":
+            command_record["coverageStrategy"] = (
+                "original-then-isolated-reference"
+                if ran_reference
+                else "original"
+            )
+        log_text = original.log_text()
+        if ref_art is not None:
+            log_text += (
+                f"\n\n=== reference coverage run summary ===\n"
+                f"note: {ref_note}\n"
+                f"command: {' '.join(ref_art.command)}\n"
+                f"exit_code={ref_art.returncode} elapsed_seconds={ref_art.elapsed:.2f} "
+                f"timed_out={ref_art.timed_out}\n"
+                f"full reference log: reference/run.log\n"
+            )
+        tests = original.tests
+        returncode = original.returncode
+        elapsed = original.elapsed
+        timed_out = original.timed_out
+        stdout = original.stdout
+        stderr = original.stderr
+
+        def _write_reference_artifacts(ref_dir: Path) -> None:
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            if ref_art is not None:
+                (ref_dir / "run.log").write_text(
+                    redact_sensitive_text(ref_art.log_text(), extra_secrets=extra_secrets),
+                    encoding="utf-8",
+                )
+                write_json(
+                    ref_dir / "command.json",
+                    redact_sensitive_value(
+                        ref_art.command_record(target),
+                        extra_secrets=extra_secrets,
+                    ),
+                )
+                ref_summary_tests: dict[str, Any] = {
+                    "total": int(ref_art.tests.get("total") or 0),
+                    "passed": int(ref_art.tests.get("passed") or 0),
+                    "failed": int(ref_art.tests.get("failed") or 0),
+                    "skipped": int(ref_art.tests.get("skipped") or 0),
+                    "duration": _duration_text(float(ref_art.tests.get("seconds") or 0)),
+                }
+            if ref_cov_dir is not None:
+                coverage_json = ref_cov_dir / "coverage-final.json"
+                if coverage_json.is_file():
+                    _write_compact_istanbul_reference(
+                        coverage_json,
+                        ref_dir / "coverage-final.json",
+                        keep_paths=set(target.changed_lines),
+                        snapshot=target.snapshot,
+                        extra_secrets=extra_secrets,
+                    )
+            ref_summary_payload: dict[str, Any] = {
+                "note": ref_note,
+                "actual": reference_actual_payload,
+                "changed": reference_changed_payload,
+            }
+            if ref_art is not None:
+                ref_summary_payload["tests"] = ref_summary_tests
+            if reference_tests_consistent is not None:
+                ref_summary_payload["failedTestsMatchOriginal"] = reference_tests_consistent
+            write_json(
+                ref_dir / "summary.json",
+                redact_sensitive_value(
+                    ref_summary_payload,
+                    extra_secrets=extra_secrets,
+                ),
+            )
+
+        def persist_failure_evidence(
+            status: str,
+            failure_category: str,
+            message: str,
+            reports: Sequence[Path] = (),
+        ) -> str:
+            summary_payload: dict[str, Any] = {
                 "target": target.name,
                 "status": status,
                 "failureCategory": failure_category,
                 "message": message,
-                "tests": {
+            }
+            if int(tests["total"]) > 0:
+                summary_payload["tests"] = {
                     "total": tests["total"],
                     "passed": tests["passed"],
                     "failed": tests["failed"],
                     "skipped": tests["skipped"],
                     "duration": _duration_text(tests["seconds"] or elapsed),
-                },
-            },
-            log_text=log_text,
+                }
+            if reference_actual_payload is not None:
+                summary_payload["referenceActual"] = reference_actual_payload
+            if reference_changed_payload is not None:
+                summary_payload["referenceChanged"] = reference_changed_payload
+            if reference_tests_consistent is not None:
+                summary_payload["referenceFailedTestsMatchOriginal"] = reference_tests_consistent
+            evidence_path, evidence_dir = _copy_evidence(
+                run_dir=run_dir,
+                run_id=run_id,
+                target=target,
+                reports=list(reports),
+                summary=summary_payload,
+                log_text=log_text,
+                command_record=command_record,
+                extra_secrets=extra_secrets,
+            )
+            if ran_reference:
+                _write_reference_artifacts(evidence_dir / "reference")
+            return evidence_path
+
+        def failure_test_counts() -> dict[str, Any] | None:
+            if int(tests["total"]) <= 0:
+                return None
+            return {
+                "total": int(tests["total"]),
+                "passed": int(tests["passed"]),
+                "failed": int(tests["failed"]),
+                "duration": _duration_text(tests["seconds"] or elapsed),
+            }
+
+        return _classify_and_finish_target(
+            target,
+            tests=tests,
+            elapsed=elapsed,
+            stdout=stdout,
+            stderr=stderr,
+            returncode=returncode,
+            timed_out=timed_out,
+            timeout=timeout,
             command_record=command_record,
+            log_text=log_text,
+            test_patterns=test_patterns,
+            coverage_patterns=coverage_patterns,
+            run_dir=run_dir,
+            run_id=run_id,
             extra_secrets=extra_secrets,
+            persist_failure_evidence=persist_failure_evidence,
+            failure_test_counts=failure_test_counts,
+            reference_actual_payload=reference_actual_payload,
+            reference_changed_payload=reference_changed_payload,
+            reference_note=ref_note,
+                reference_tests_consistent=reference_tests_consistent,
         )
-        return evidence_path
+    finally:
+        for cleanup_dir in (
+            _temp_root_of_artifacts(ref_art),
+            ref_snap_root,
+            original_stage_dir,
+            cache_guard_tmp,
+        ):
+            if cleanup_dir is not None:
+                _rmtree_with_retry(cleanup_dir)
+        staging_root = run_dir / "evidence" / "ut" / run_id / ".staging"
+        try:
+            if staging_root.is_dir() and not any(staging_root.iterdir()):
+                staging_root.rmdir()
+        except OSError:
+            pass
+        if created_link is not None:
+            _remove_directory_link(created_link)
 
-    def failure_test_counts() -> dict[str, Any] | None:
-        if int(tests["total"]) <= 0:
-            return None
-        return {
-            "total": int(tests["total"]),
-            "passed": int(tests["passed"]),
-            "failed": int(tests["failed"]),
-            "duration": _duration_text(tests["seconds"] or elapsed),
-        }
 
+def _classify_and_finish_target(
+    target: UtTarget,
+    *,
+    tests: Mapping[str, Any],
+    elapsed: float,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    timed_out: bool,
+    timeout: int,
+    command_record: Mapping[str, Any],
+    log_text: str,
+    test_patterns: Sequence[str],
+    coverage_patterns: Sequence[str],
+    run_dir: Path,
+    run_id: str,
+    extra_secrets: Sequence[str],
+    persist_failure_evidence: Any,
+    failure_test_counts: Any,
+    reference_actual_payload: dict[str, Any] | None,
+    reference_changed_payload: dict[str, Any] | None,
+    reference_note: str,
+    reference_tests_consistent: bool | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     excerpt = _extract_failure_excerpt(stdout, stderr)
+    junit_parse_error = str(command_record.get("junitParseError") or "")
+    ref_sentence = _reference_summary_sentence(
+        reference_actual_payload,
+        reference_changed_payload,
+        reference_note,
+        target,
+        tests_consistent=reference_tests_consistent,
+    )
     if timed_out:
+        message = f"全量单测超时（{timeout}s）。"
         evidence_path = persist_failure_evidence(
             "TIMED_OUT",
             "TIMED_OUT",
-            f"全量单测超时（{timeout}s）。",
+            message,
             tests["reports"],
         )
         raise UtExecutionError(
@@ -1380,15 +2145,20 @@ def _execute_target(
         )
     if tests["total"] <= 0:
         category = _classify_failure(f"{excerpt}\n{stderr}", default="MISSING_DEPENDENCY")
+        detail = junit_parse_error or excerpt
+        evidence_message = (
+            f"单测命令已运行但未取得有效单测结果（{FAILURE_CATEGORY_LABELS[category]}，"
+            f"exit_code={returncode}）：{detail}"
+        )
         evidence_path = persist_failure_evidence(
             "NO_TEST_REPORT",
             category,
-            excerpt,
+            evidence_message,
             tests["reports"],
         )
         raise UtExecutionError(
             redact_sensitive_text(
-                f"未取得有效单测结果（{FAILURE_CATEGORY_LABELS[category]}）：{excerpt}；证据: {evidence_path}",
+                f"未取得有效单测结果（{FAILURE_CATEGORY_LABELS[category]}）：{detail}；证据: {evidence_path}",
                 extra_secrets=extra_secrets,
             ),
             category=category,
@@ -1425,18 +2195,34 @@ def _execute_target(
                 coverage_patterns,
             )
     except UtExecutionError as exc:
+        exc_text = str(exc)
+        existing_cov_files = _report_paths(target.snapshot, coverage_patterns)
+        is_missing = "未生成" in exc_text and not existing_cov_files
+        category = "COVERAGE_REPORT_MISSING" if is_missing else "COVERAGE_REPORT_INVALID"
+        tests_sentence = (
+            f"单测已完整执行 {tests['total']} 项（通过 {tests['passed']} 项、"
+            f"失败 {tests['failed']} 项、跳过 {tests['skipped']} 项）"
+        )
+        if is_missing and int(tests["failed"]) > 0:
+            reason_sentence = (
+                f"；{exc}"
+                "（通常因存在失败用例且 coverage.reportOnFailure 默认 false）"
+            )
+        else:
+            reason_sentence = f"；{exc}（{FAILURE_CATEGORY_LABELS[category]}）"
+        message = f"{tests_sentence}{reason_sentence}。{ref_sentence}".strip()
         evidence_path = persist_failure_evidence(
-            "COVERAGE_REPORT_INVALID",
-            "COVERAGE_REPORT_INVALID",
-            str(exc),
+            category,
+            category,
+            message,
             tests["reports"],
         )
         raise UtExecutionError(
             redact_sensitive_text(
-                f"{exc}；证据: {evidence_path}",
+                f"{message}（证据: {evidence_path}）",
                 extra_secrets=extra_secrets,
             ),
-            category="COVERAGE_REPORT_INVALID",
+            category=category,
             evidence_path=evidence_path,
             tests=failure_test_counts(),
         ) from exc
@@ -1487,12 +2273,23 @@ def _execute_target(
         },
         "failures": failures,
     }
-    return module, changed, {
+    outcome: dict[str, Any] = {
+        "name": target.name,
+        "status": "COMPLETED",
+        "category": "COMPLETED",
+        "evidencePath": evidence_path,
+        "actual": _coverage_payload(actual),
+        "tests": dict(module["tests"]),
+        "message": "",
+    }
+    detail = {
         "exitCode": returncode,
         "testsSkipped": tests["skipped"],
         "testSeconds": test_seconds,
-        "command": command,
+        "command": command_record.get("command") or [],
+        "outcome": outcome,
     }
+    return module, changed, detail
 
 
 def _empty_junit_summary() -> dict[str, Any]:
@@ -1584,21 +2381,43 @@ def run_ut_execution(
         except (UtExecutionError, ReviewError, OSError) as exc:
             category = exc.category if isinstance(exc, UtExecutionError) else "COMMAND_FAILED"
             message = redact_sensitive_text(str(exc), extra_secrets=extra_secrets)
+            # 附加 cause（如 _parse_istanbul 的具体原因）已在 message 中，不重复拼接超长尾部
             error_entry = f"{target.name} [{category}]：{message}"
             errors.append(error_entry)
-            outcomes.append(
-                {
-                    "name": target.name,
-                    "status": "FAILED",
-                    "category": category,
-                    "evidencePath": (
-                        exc.evidence_path if isinstance(exc, UtExecutionError) else ""
-                    ),
-                    "actual": None,
-                    "tests": exc.tests if isinstance(exc, UtExecutionError) else None,
-                    "message": message[:600],
-                }
+            evidence_path_value = (
+                exc.evidence_path if isinstance(exc, UtExecutionError) else ""
             )
+            reference_actual_value = None
+            if evidence_path_value:
+                summary_file = (
+                    run_dir
+                    / "evidence"
+                    / "ut"
+                    / run_id
+                    / _safe_name(target.name)
+                    / "summary.json"
+                )
+                if summary_file.is_file():
+                    try:
+                        summary_payload = json.loads(
+                            summary_file.read_text(encoding="utf-8")
+                        )
+                        if isinstance(summary_payload.get("referenceActual"), dict):
+                            reference_actual_value = summary_payload["referenceActual"]
+                    except (OSError, ValueError):
+                        pass
+            outcome_item: dict[str, Any] = {
+                "name": target.name,
+                "status": "FAILED",
+                "category": category,
+                "evidencePath": evidence_path_value,
+                "actual": None,
+                "tests": exc.tests if isinstance(exc, UtExecutionError) else None,
+                "message": message,
+            }
+            if reference_actual_value is not None:
+                outcome_item["referenceActual"] = reference_actual_value
+            outcomes.append(outcome_item)
             continue
         completed += 1
         modules.append(module)
@@ -1637,6 +2456,8 @@ def run_ut_execution(
                 "actual": outcome["actual"],
                 "message": outcome["message"],
             }
+            if "referenceActual" in outcome:
+                item["referenceActual"] = outcome["referenceActual"]
             compact_outcomes.append(item)
         return redact_sensitive_value(
             {
