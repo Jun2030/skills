@@ -100,8 +100,8 @@
 
 | 指标 | 当前 | 较基线 | 较上次 | 覆盖明细 |
 | --- | ---: | ---: | ---: | --- |
-| 行覆盖率 | {{line_rate}} | {{baseline_line_delta}} | {{previous_line_delta}} | {{line_covered}} / {{line_total}} 行被覆盖 |
-| 分支覆盖率 | {{branch_rate}} | {{baseline_branch_delta}} | {{previous_branch_delta}} | {{branch_covered}} / {{branch_total}} 分支被覆盖 |
+| 变更行覆盖率 | {{line_rate}} | {{baseline_line_delta}} | {{previous_line_delta}} | {{line_covered}} / {{line_total}} 变更行被覆盖 |
+| 变更分支覆盖率 | {{branch_rate}} | {{baseline_branch_delta}} | {{previous_branch_delta}} | {{branch_covered}} / {{branch_total}} 变更分支被覆盖 |
 
 > 较基线是指这批需求对比首次跑完的覆盖率。
 > 较上次是指这批需求对比上次跑完的覆盖率。
@@ -114,10 +114,10 @@
 - **失败数**：{{ut_tests_failed}} 项
 - **总耗时**：{{ut_duration}}
 
-| 模块 / 仓库 | 执行记录 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |
-| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| 模块 / 仓库 | 执行记录 | 变更行 · 覆盖率 | 变更分支 · 覆盖率 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 {{#each ut_modules}}
-| {{name}} / {{sublabel}} | {{record}} · {{evidence_path}} | {{line_rate}} | {{branch_rate}} | {{tests_total}} | {{tests_passed}} / {{tests_failed}} | {{duration}} | 已完成 |
+| {{name}} / {{sublabel}} | {{record}} · {{evidence_path}} | {{changed_line_rate}} | {{changed_branch_rate}} | {{line_rate}} | {{branch_rate}} | {{tests_total}} | {{tests_passed}} / {{tests_failed}} | {{duration}} | 已完成 |
 {{/each}}
 
 {{#if ut_failure_summary}}

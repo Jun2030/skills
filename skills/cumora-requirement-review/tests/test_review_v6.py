@@ -122,6 +122,14 @@ def make_ut_data(
                 "status": "COMPLETED",
                 "record": "ut-repo-a-01",
                 "evidencePath": f".data/evidence/ut/{RUN_ID}/repo-a/",
+                "changed": {
+                    "lineCovered": 50,
+                    "lineTotal": 80,
+                    "lineRate": 62.5,
+                    "branchCovered": 20,
+                    "branchTotal": 40,
+                    "branchRate": 50.0,
+                },
                 "actual": {
                     "lineCovered": 800,
                     "lineTotal": 1000,
@@ -222,6 +230,7 @@ def write_completed_evidence(
             module_dir / "summary.json",
             {
                 "target": module.get("name"),
+                "changed": module.get("changed"),
                 "actual": module.get("actual"),
                 "tests": tests,
             },
@@ -1306,7 +1315,7 @@ class TcAndStateValidationTests(unittest.TestCase):
             )
             markdown = report.render_markdown(data)
             self.assertIn("## 03 UT 覆盖率", markdown)
-            self.assertIn("行 80.0% · 分支 80.0%", markdown)
+            self.assertIn("变更行 80.0% · 变更分支 80.0%", markdown)
             self.assertIn("DOC_SCHEMA_INVALID", markdown)
             self.assertNotIn("| TC通过率 | **50.0%**", markdown)
 
@@ -1364,8 +1373,13 @@ class RenderingAndRunnerTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("| 执行组合 | 审查 / UT / TC |", markdown)
         self.assertIn("核心指标 · 需求变更", markdown)
-        self.assertIn("| 行覆盖率 | 80.0% | +10.0% | +5.0% |", markdown)
-        self.assertIn("| 分支覆盖率 | 80.0% | +20.0% | +15.0% |", markdown)
+        self.assertIn("| 变更行覆盖率 | 80.0% | +10.0% | +5.0% | 80 / 100 变更行被覆盖 |", markdown)
+        self.assertIn("| 变更分支覆盖率 | 80.0% | +20.0% | +15.0% | 40 / 50 变更分支被覆盖 |", markdown)
+        self.assertIn(
+            "| 模块 / 仓库 | 执行记录 | 变更行 · 覆盖率 | 变更分支 · 覆盖率 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |",
+            markdown,
+        )
+        self.assertIn("62.5%（50/80） | 50.0%（20/40） | 80.0% | 80.0%", markdown)
         self.assertNotIn(" pp", markdown)
         self.assertIn("单测失败 1 项：入库导入失败 1 项。", markdown)
         self.assertNotIn("不形成需求级", markdown)
@@ -1460,11 +1474,11 @@ class RenderingAndRunnerTests(unittest.TestCase):
             [],
         )
         markdown = report.render_markdown(base)
-        self.assertIn("| 行覆盖率 | 6.3% | +2.5% | — |", markdown)
-        self.assertIn("| 分支覆盖率 | 6.3% | -1.3% | — |", markdown)
+        self.assertIn("| 变更行覆盖率 | 6.3% | +2.5% | — | 1 / 16 变更行被覆盖 |", markdown)
+        self.assertIn("| 变更分支覆盖率 | 6.3% | -1.3% | — | 1 / 16 变更分支被覆盖 |", markdown)
         self.assertIn("| 3.4% | 6.3% |", markdown)
         self.assertNotIn("3.5%", markdown)
-        self.assertIn("行 6.3% · 分支 6.3%", markdown)
+        self.assertIn("变更行 6.3% · 变更分支 6.3%", markdown)
 
     def test_skipped_markdown_has_no_metrics(self) -> None:
         manifest, change_set, docs_index = build_inputs()
@@ -1549,7 +1563,7 @@ class RenderingAndRunnerTests(unittest.TestCase):
         markdown = report.render_markdown(data)
         self.assertIn("| 已保留证据 | 已完成 1/2 个模块", markdown)
         self.assertIn(f"| 证据目录 | `.data/evidence/ut/{RUN_ID}/` |", markdown)
-        self.assertNotIn("行 80.0% · 分支 80.0%", markdown)
+        self.assertNotIn("变更行 80.0% · 变更分支 80.0%", markdown)
 
         bad = copy.deepcopy(data)
         bad["execution"]["ut"]["status"] = "COMPLETED"
@@ -1574,6 +1588,47 @@ class RenderingAndRunnerTests(unittest.TestCase):
         self.assertIn('"requirementKey":"4187"', html)
         self.assertIn('id="utContent"', html)
         self.assertIn('id="tcExplorer"', html)
+
+    def test_ut_module_table_renders_changed_columns_and_handles_legacy(self) -> None:
+        data, _ = make_completed_report()
+        html = report.render_html(data)
+        md = report.render_markdown(data)
+        self.assertIn(
+            "<th>执行记录</th><th>变更行 · 覆盖率</th><th>变更分支 · 覆盖率</th><th>整模块 · 行覆盖率</th><th>整模块 · 分支覆盖率</th>",
+            html,
+        )
+        self.assertIn("module.changed?.lineCovered", html)
+        self.assertIn("62.5%（50/80） | 50.0%（20/40） | 80.0% | 80.0%", md)
+        self.assertEqual(report.validate_report_data(data), [])
+
+        empty_changed = copy.deepcopy(data)
+        empty_changed["utData"]["modules"][0]["changed"] = {
+            "lineCovered": 0,
+            "lineTotal": 0,
+            "lineRate": None,
+            "branchCovered": 0,
+            "branchTotal": 0,
+            "branchRate": None,
+        }
+        self.assertEqual(report.validate_report_data(empty_changed), [])
+        self.assertIn(
+            "—（0/0） | —（0/0） | 80.0% | 80.0%",
+            report.render_markdown(empty_changed),
+        )
+
+        legacy = copy.deepcopy(data)
+        legacy["utData"]["modules"][0].pop("changed")
+        self.assertEqual(report.validate_report_data(legacy), [])
+        self.assertIn("— | — | 80.0% | 80.0%", report.render_markdown(legacy))
+
+        bad_changed = copy.deepcopy(data)
+        bad_changed["utData"]["modules"][0]["changed"]["lineRate"] = 99.0
+        errors = report.validate_report_data(bad_changed)
+        self.assertTrue(any("changed.line" in e for e in errors), errors)
+
+        bad_sum = copy.deepcopy(data)
+        bad_sum["utData"]["aggregate"]["lineCovered"] = 999
+        self.assertTrue(report.validate_report_data(bad_sum))
 
     def test_markdown_tc_detail_adds_document_column_only_for_cross_document_duplicates(
         self,
@@ -2477,6 +2532,13 @@ class ReportAuthenticityTests(unittest.TestCase):
             errors = validate(tampered)
             self.assertTrue(
                 any("evidencePath" in error for error in errors), errors
+            )
+
+            tampered = copy.deepcopy(data)
+            tampered["utData"]["modules"][0]["changed"]["lineCovered"] = 99
+            errors = validate(tampered)
+            self.assertTrue(
+                any("changed" in error for error in errors), errors
             )
 
             tampered = copy.deepcopy(data)

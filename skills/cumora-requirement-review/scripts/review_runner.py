@@ -3156,6 +3156,10 @@ def _validate_ut_provenance(
             errors.append(
                 f"utData.modules[{index}].actual: does not match evidence summary.json"
             )
+        if "changed" in module and summary.get("changed") != module.get("changed"):
+            errors.append(
+                f"utData.modules[{index}].changed: does not match evidence summary.json"
+            )
         summary_tests = (
             summary.get("tests") if isinstance(summary.get("tests"), dict) else {}
         )

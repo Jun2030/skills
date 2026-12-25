@@ -1465,7 +1465,7 @@ def _validate_ut_data(
             errors.append(f"{prefix}: must be an object")
             duration_ok = False
             continue
-        allowed = {
+        required_keys = {
             "name",
             "sublabel",
             "status",
@@ -1475,10 +1475,11 @@ def _validate_ut_data(
             "tests",
             "failures",
         }
-        if set(module) != allowed:
+        module_keys = set(module)
+        if not (required_keys <= module_keys <= required_keys | {"changed"}):
             errors.append(
                 f"{prefix}: fields must be name, sublabel, status, record, "
-                "evidencePath, actual, tests, failures"
+                "evidencePath, actual, tests, failures with optional changed"
             )
         name = module.get("name")
         module_identity_valid = False
@@ -1529,6 +1530,35 @@ def _validate_ut_data(
                 actual.get("branchCovered"),
                 actual.get("branchTotal"),
             )
+
+        changed = module.get("changed")
+        if changed is not None:
+            if not isinstance(changed, dict) or set(changed) != {
+                "lineCovered",
+                "lineTotal",
+                "lineRate",
+                "branchCovered",
+                "branchTotal",
+                "branchRate",
+            }:
+                errors.append(
+                    f"{prefix}.changed: fields must be line/branch covered, total and rate"
+                )
+            else:
+                _validate_rate(
+                    errors,
+                    f"{prefix}.changed.line",
+                    changed.get("lineRate"),
+                    changed.get("lineCovered"),
+                    changed.get("lineTotal"),
+                )
+                _validate_rate(
+                    errors,
+                    f"{prefix}.changed.branch",
+                    changed.get("branchRate"),
+                    changed.get("branchCovered"),
+                    changed.get("branchTotal"),
+                )
 
         tests = module.get("tests")
         if not isinstance(tests, dict) or set(tests) != {
@@ -1625,7 +1655,6 @@ def _validate_ut_data(
                     expected_scope_key=scope_key,
                     module_names=module_names,
                 )
-
 
 def _validate_tc_data(
     data: Any,
@@ -2829,6 +2858,20 @@ def _rate_text(value: Any) -> str:
     return "—" if rounded is None else f"{rounded:.1f}%"
 
 
+def _ut_changed_rate_text(coverage: dict[str, Any] | None, prefix: str) -> str:
+    if not isinstance(coverage, dict):
+        return "—"
+    rate = _count_rate(coverage.get(f"{prefix}Covered"), coverage.get(f"{prefix}Total"))
+    text = _rate_text(rate)
+    if text == "—" and coverage.get(f"{prefix}Total") != 0:
+        return text
+    covered = coverage.get(f"{prefix}Covered")
+    total = coverage.get(f"{prefix}Total")
+    if not _is_int(covered) or not _is_int(total):
+        return "—"
+    return f"{text}（{covered}/{total}）" if rate is not None else f"—（{covered}/{total}）"
+
+
 def _delta_text(current: Any, base: Any) -> str:
     if not _is_rate(current) or not _is_rate(base):
         return "—"
@@ -2997,8 +3040,8 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
         ]
     )
     for label, prefix, unit in (
-        ("行覆盖率", "line", "行"),
-        ("分支覆盖率", "branch", "分支"),
+        ("变更行覆盖率", "line", "变更行"),
+        ("变更分支覆盖率", "branch", "变更分支"),
     ):
         current_rate = _count_rate(
             aggregate.get(f"{prefix}Covered"),
@@ -3028,19 +3071,20 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
         [
             "### 执行范围与结果",
             "",
-            "受影响模块的执行记录、单测结果与整模块覆盖率。",
+            "受影响模块的执行记录、单测结果、需求变更覆盖率与整模块覆盖率。",
             "",
             f"- **模块数**：{len(modules)} 个",
             f"- **单测数**：{aggregate['testsTotal']} 项",
             f"- **失败数**：{aggregate['testsFailed']} 项",
             f"- **总耗时**：{aggregate['duration']}",
             "",
-            "| 模块 / 仓库 | 执行记录 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |",
-            "| --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+            "| 模块 / 仓库 | 执行记录 | 变更行 · 覆盖率 | 变更分支 · 覆盖率 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
         ]
     )
     for module in modules:
         actual = module["actual"]
+        changed = module.get("changed")
         tests = module["tests"]
         lines.append(
             "| "
@@ -3052,6 +3096,8 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
                     _table_cell(
                         f"{module['record']} · {module['evidencePath']}"
                     ),
+                    _ut_changed_rate_text(changed, "line"),
+                    _ut_changed_rate_text(changed, "branch"),
                     _rate_text(
                         _count_rate(actual.get("lineCovered"), actual.get("lineTotal"))
                     ),
@@ -3233,8 +3279,8 @@ def render_markdown(data: dict[str, Any]) -> str:
     if ut_execution["status"] == "COMPLETED" and isinstance(data.get("utData"), dict):
         ut_aggregate = data["utData"]["aggregate"]
         ut_summary = (
-            f"行 {_rate_text(_count_rate(ut_aggregate.get('lineCovered'), ut_aggregate.get('lineTotal')))} · "
-            f"分支 {_rate_text(_count_rate(ut_aggregate.get('branchCovered'), ut_aggregate.get('branchTotal')))}"
+            f"变更行 {_rate_text(_count_rate(ut_aggregate.get('lineCovered'), ut_aggregate.get('lineTotal')))} · "
+            f"变更分支 {_rate_text(_count_rate(ut_aggregate.get('branchCovered'), ut_aggregate.get('branchTotal')))}"
         )
         ut_note = (
             f"{len(data['utData']['modules'])} 个模块 · "

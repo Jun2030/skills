@@ -208,9 +208,9 @@ function enhanceSummaryV6(scenario){
       const aggregate = utAggregateViewV6();
       const modules = REPORT_V6.utData.modules || [];
       if (hasRateV6(aggregate.lineRate)) {
-        const branchText = hasRateV6(aggregate.branchRate) ? `分支 ${pctTextV6(aggregate.branchRate)} · ` : '分支无可统计代码 · ';
+        const branchText = hasRateV6(aggregate.branchRate) ? `变更分支 ${pctTextV6(aggregate.branchRate)} · ` : '变更分支无可统计代码 · ';
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
-          <div class="summary-value">${pctTextV6(aggregate.lineRate)}<small> · 行</small></div>
+          <div class="summary-value">${pctTextV6(aggregate.lineRate)}<small> · 变更行</small></div>
           <span class="summary-note">${branchText}${modules.length} 个模块执行完成</span>`;
       } else {
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
@@ -283,22 +283,22 @@ function renderUTChartV6(){
   const metrics = [
     {
       key: 'lineRate',
-      label: '行覆盖率',
+      label: '变更行覆盖率',
       current: aggregate.lineRate,
       covered: aggregate.lineCovered,
       total: aggregate.lineTotal,
-      unit: '行',
+      unit: '变更行',
       baseline: comparison.baseline?.main?.lineRate,
       previous: comparison.previous?.main?.lineRate,
       cls: ''
     },
     {
       key: 'branchRate',
-      label: '分支覆盖率',
+      label: '变更分支覆盖率',
       current: aggregate.branchRate,
       covered: aggregate.branchCovered,
       total: aggregate.branchTotal,
-      unit: '分支',
+      unit: '变更分支',
       baseline: comparison.baseline?.main?.branchRate,
       previous: comparison.previous?.main?.branchRate,
       cls: 'branch'
@@ -466,7 +466,7 @@ function renderExtensionStatePanelV6(kind, extension){
     ].filter(Boolean);
   const rules = skipped
     ? (isUt
-      ? ['不扫描仓库覆盖率工具，不编译或执行单元测试', '不采集行覆盖率、分支覆盖率与执行记录', '四角色审查与已请求的 TC 真实执行继续运行']
+      ? ['不扫描仓库覆盖率工具，不编译或执行单元测试', '不采集变更行覆盖率、变更分支覆盖率与执行记录', '四角色审查与已请求的 TC 真实执行继续运行']
       : ['不执行阶段四“执行准入”校验与计划编译', '不发现 API 能力、不创建测试数据、不启动 ego-browser', '阶段四文档仍在审查范围内；若 UT 已请求，覆盖率继续执行'])
     : ['保留已产生的执行记录、日志与错误摘要', '不为未完整执行的结果生成覆盖率或通过率结论', '其他已请求扩展与四角色审查继续运行'];
   return `
@@ -563,6 +563,8 @@ function renderUTV6(scenario){
   const moduleRows = modules.map(module => {
     const baselineModule = comparison.baseline?.modules?.[module.name];
     const previousModule = comparison.previous?.modules?.[module.name];
+    const changedLineRate = rateFromCountsV6(module.changed?.lineCovered, module.changed?.lineTotal);
+    const changedBranchRate = rateFromCountsV6(module.changed?.branchCovered, module.changed?.branchTotal);
     const lineRate = rateFromCountsV6(module.actual?.lineCovered, module.actual?.lineTotal);
     const branchRate = rateFromCountsV6(module.actual?.branchCovered, module.actual?.branchTotal);
     const lineDeltas = [
@@ -580,6 +582,8 @@ function renderUTV6(scenario){
     return `<tr>
       <td><b>${esc(module.name)}</b><span class="v6-case-note">${esc(module.sublabel)}</span></td>
       <td><span class="v6-proof-record">${esc(module.record)}</span><span class="v6-case-note">${esc(module.evidencePath)}</span></td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(changedLineRate) ? pctTextV6(changedLineRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.changed?.lineCovered || 0)}/${Number(module.changed?.lineTotal || 0)}</span></td>
+      <td class="v6-module-coverage-cell"><b>${hasRateV6(changedBranchRate) ? pctTextV6(changedBranchRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.changed?.branchCovered || 0)}/${Number(module.changed?.branchTotal || 0)}</span></td>
       <td class="v6-module-coverage-cell"><b>${hasRateV6(lineRate) ? pctTextV6(lineRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.lineCovered || 0)}/${Number(module.actual?.lineTotal || 0)}</span>${lineDeltas.length ? `<br>${lineDeltas.join(' · ')}` : ''}</td>
       <td class="v6-module-coverage-cell"><b>${hasRateV6(branchRate) ? pctTextV6(branchRate) : '—'}</b> <span class="v6-baseline-cell">${Number(module.actual?.branchCovered || 0)}/${Number(module.actual?.branchTotal || 0)}</span>${branchDeltas.length ? `<br>${branchDeltas.join(' · ')}` : ''}</td>
       <td>${testsTotal.toLocaleString()}</td>
@@ -594,7 +598,7 @@ function renderUTV6(scenario){
     return `<article class="v6-core-metric-card ${params.branch ? 'branch' : ''}">
       <div class="v6-core-metric-top">
         <div class="v6-core-metric-label">${params.label}<small>核心指标 · 需求变更 ${helpIcon(V6_COVERAGE_SCOPE_TIP)}</small></div>
-        ${statusPillV6(available ? 'done' : 'skipped', available ? '已采集' : '无可统计代码')}
+        ${statusPillV6(available ? 'done' : 'skipped', available ? '已采集' : `无可统计${params.unit}`)}
       </div>
       <div class="v6-core-metric-value-row">
         <div class="v6-core-metric-value">${available ? pctTextV6(current) : '—'}</div>
@@ -609,31 +613,31 @@ function renderUTV6(scenario){
   root.innerHTML = `
     <div class="v6-core-coverage-grid">
       ${coreCard({
-        label: '行覆盖率',
+        label: '变更行覆盖率',
         metricKey: 'lineRate',
         rate: agg.lineRate,
         baseline: comparison.baseline?.main?.lineRate,
         previous: comparison.previous?.main?.lineRate,
         covered: Number(agg.lineCovered || 0),
         total: Number(agg.lineTotal || 0),
-        unit: '行',
+        unit: '变更行',
         branch: false
       })}
       ${coreCard({
-        label: '分支覆盖率',
+        label: '变更分支覆盖率',
         metricKey: 'branchRate',
         rate: agg.branchRate,
         baseline: comparison.baseline?.main?.branchRate,
         previous: comparison.previous?.main?.branchRate,
         covered: Number(agg.branchCovered || 0),
         total: Number(agg.branchTotal || 0),
-        unit: '分支',
+        unit: '变更分支',
         branch: true
       })}
     </div>
     <section class="v6-scope-proof">
       <div class="v6-scope-proof-head">
-        <div><h3>执行范围与结果</h3><p>受影响模块的执行记录、单测结果与整模块覆盖率。</p></div>
+        <div><h3>执行范围与结果</h3><p>受影响模块的执行记录、单测结果、需求变更覆盖率与整模块覆盖率。</p></div>
         <span class="v6-pill ${completedModules === modules.length ? 'done' : 'partial'}">${completedModules} / ${modules.length} 个模块执行完成</span>
       </div>
       <div class="v6-proof-summary">
@@ -642,10 +646,12 @@ function renderUTV6(scenario){
         <div class="v6-proof-stat"><span>失败数</span><b>${agg.testsFailed}<small>项</small></b></div>
         <div class="v6-proof-stat"><span>总耗时</span><b>${esc(agg.duration || '—')}</b></div>
       </div>
-      <table class="data-table v6-execution-table">
-        <thead><tr><th>模块 / 仓库</th><th>执行记录</th><th>整模块 · 行覆盖率</th><th>整模块 · 分支覆盖率</th><th>单测</th><th>通过 / 失败</th><th>耗时</th><th>状态${helpIcon('执行状态表示测试命令是否完成；单测结果看“通过 / 失败”列。')}</th></tr></thead>
-        <tbody>${moduleRows}</tbody>
-      </table>
+      <div class="table-scroll">
+        <table class="data-table v6-execution-table">
+          <thead><tr><th>模块 / 仓库</th><th>执行记录</th><th>变更行 · 覆盖率</th><th>变更分支 · 覆盖率</th><th>整模块 · 行覆盖率</th><th>整模块 · 分支覆盖率</th><th>单测</th><th>通过 / 失败</th><th>耗时</th><th>状态${helpIcon('执行状态表示测试命令是否完成；单测结果看“通过 / 失败”列。')}</th></tr></thead>
+          <tbody>${moduleRows}</tbody>
+        </table>
+      </div>
       ${failedModules.length ? `<div class="v6-failure-note"><b>单测失败 ${agg.testsFailed} 项</b>：${failedModules.map(module => esc(module.failures)).filter(Boolean).join('；')}。</div>` : ''}
     </section>`;
 }

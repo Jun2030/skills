@@ -402,7 +402,7 @@
 ### 7.2 主口径与参考口径
 
 - 核心指标只突出 `核心指标 · 需求变更` 的行覆盖率与分支覆盖率。
-- 整模块行 / 分支覆盖率放在“执行范围与结果”表格内，作为执行完整性参考，不进入核心指标卡。
+- 需求变更行 / 分支覆盖率与整模块行 / 分支覆盖率并列放在“执行范围与结果”表格内，前者对应主口径的分模块明细，后者作为执行完整性参考，均不替代核心指标卡。
 - 不展示独立的“参考覆盖率明细（实际执行范围）”模块。
 
 ### 7.3 基线与上次
@@ -451,6 +451,14 @@ UT 执行完成后，执行器先写入 `<run-dir>/ut-result.json`（以下是 `
         "status": "COMPLETED",
         "record": "ut-recircle-platform-01",
         "evidencePath": ".data/evidence/ut/20261222-163654-abcdef0/recircle-platform/",
+        "changed": {
+          "lineCovered": 201,
+          "lineTotal": 240,
+          "lineRate": 83.8,
+          "branchCovered": 133,
+          "branchTotal": 188,
+          "branchRate": 70.7
+        },
         "actual": {
           "lineCovered": 201,
           "lineTotal": 240,
@@ -701,11 +709,12 @@ HTML 与 Markdown 顺序固定：
 
 ### 9.4 UT 覆盖率章节
 
-- 顶部两张核心指标卡：`行覆盖率`、`分支覆盖率`。
+- 顶部两张核心指标卡：`变更行覆盖率`、`变更分支覆盖率`（图表与 Markdown 核心指标表同名；概览统计带与 Markdown 概览中的主口径摘要分别表述为 `变更行 xx.x%`、`变更分支 xx.x%`，未执行时的采集说明同样使用 `变更行覆盖率`、`变更分支覆盖率`；计数后缀统一为 `变更行被覆盖`、`变更分支被覆盖`）。
 - 标题说明使用 `核心指标 · 需求变更`。
 - 差异徽标使用 `较基线 +x.x%`、`较上次 +x.x%`。
 - “执行范围与结果”保留模块数、单测数、失败数、总耗时。
-- 表格列固定为：模块 / 仓库、执行记录、整模块 · 行覆盖率、整模块 · 分支覆盖率、单测、通过 / 失败、耗时、状态。
+- 表格列固定为：模块 / 仓库、执行记录、变更行 · 覆盖率、变更分支 · 覆盖率、整模块 · 行覆盖率、整模块 · 分支覆盖率、单测、通过 / 失败、耗时、状态。
+- `变更行 · 覆盖率` / `变更分支 · 覆盖率` 读取 `utData.modules[].changed`（需求变更口径的行/分支覆盖计数对象，字段与 `actual` 相同）；HTML 单元格展示百分比与 `covered/total` 计数明细（样式与整模块列一致），Markdown 展示 `百分比（covered/total）`。历史无 `changed` 字段的已发布 `utData` 仍视为结构有效（渲染为 `—`），不参与本模块覆盖率数值伪造；本执行器新产出的 `modules[]` 必含 `changed`，且 run 上下文下必须与证据 `summary.json.changed` 完全一致。
 - 不设参考覆盖率明细区。
 - 有单测失败时只陈述结果，例如：`单测失败 8 项：入库导入测试 5 项、异常单服务测试 3 项。`，不追加通过 / 不通过解释。
 - `status` 为 `PARTIAL` / `FAILED` 且存在 `execution.ut.moduleOutcomes` 时，在状态面板下方追加「模块执行明细（未形成主口径指标，仅供参考）」表（列：模块、状态 / 原因分类、单测（通过 / 失败 / 总数）、整模块行覆盖率（参考）、整模块分支覆盖率（参考）、说明），同时保持 `utData = null` 与无核心指标卡/图表。
@@ -738,7 +747,7 @@ HTML 与 Markdown 顺序固定：
 - `meta.scopeGroups` 与阶段文档实际路径一致；目录分桶符合 §2.4；统计数字与问题、文档、提交明细一致。
 - `execution` 中 `requested`、`requestSource`、`status`、`progress`、`evidence` 满足状态组合约束；未请求时对应结果为 `null`，已请求但非 `COMPLETED` 时不得伪造主指标。
 - UT 结果满足 §7 的归一化、模块、覆盖率与对比规则；TC 结果满足 §8 的全量计划、状态计数、API 造数与证据规则。
-- 在 run 上下文下（`build-report`、`validate --run`、`render`、`publish`），必须回读 `<run-dir>/ut-result.json`、`<run-dir>/tc-result.json` 与 `run_dir/evidence/`：结果数据须与 `utData` / `tcData` 一致；UT 模块证据目录须包含 `summary.json`、`command.json`、`run.log` 且 `summary.json` 的 `actual` 与单测计数一致；TC 证据目录须存在，`screenshots`、`browserLogs`、`createdObjects`、`readOnlyAssertions` 须与证据文件及日志条目一致；非完成态引用的 `evidence.evidencePath` 也须真实存在。仅 `validate --data` 的独立结构校验不具备该能力，不得用于替代发布前校验。
+- 在 run 上下文下（`build-report`、`validate --run`、`render`、`publish`），必须回读 `<run-dir>/ut-result.json`、`<run-dir>/tc-result.json` 与 `run_dir/evidence/`：结果数据须与 `utData` / `tcData` 一致；UT 模块证据目录须包含 `summary.json`、`command.json`、`run.log` 且 `summary.json` 的 `actual`、（存在时的）`changed` 与单测计数一致；TC 证据目录须存在，`screenshots`、`browserLogs`、`createdObjects`、`readOnlyAssertions` 须与证据文件及日志条目一致；非完成态引用的 `evidence.evidencePath` 也须真实存在。仅 `validate --data` 的独立结构校验不具备该能力，不得用于替代发布前校验。
 - `execution.ut.moduleOutcomes` 仅允许在 `execution.ut.status` 为 `PARTIAL` / `FAILED` 时出现，字段、分类和 null 规则见 §7.4；在 run 上下文下必须与 `ut-result.json` 的 `moduleOutcomes`（或其已完成模块派生值）一致，非空 `evidencePath` 必须真实存在且属于本 run，完成项的 `actual` / `tests` 必须与对应 `summary.json` 一致。
 - 问题数据中不存在结论、放行、状态、复核、负责人字段，也不存在旧模型遗留的决定字段；负责人只由 `meta.requirementOwners` 派生，`execution` 中的状态仅表示 UT / TC 扩展执行状态；`report-data.json` 是渲染唯一数据源。
 

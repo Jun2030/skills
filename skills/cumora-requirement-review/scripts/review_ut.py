@@ -2264,6 +2264,7 @@ def _classify_and_finish_target(
         "status": "COMPLETED",
         "record": f"UT-{run_id}-{_safe_name(target.name)}",
         "evidencePath": evidence_path,
+        "changed": _coverage_payload(changed),
         "actual": _coverage_payload(actual),
         "tests": {
             "total": tests["total"],
