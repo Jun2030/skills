@@ -36,6 +36,65 @@ READ_TOKENS = frozenset(
         "statistics",
     }
 )
+# Code-reviewed, verified business API allowlist. Every non-query entry here is
+# subject to validate_api_request_ownership (own-run objects only).
+TC_BUSINESS_ACTION_PATHS = {
+    # 创建类：转运任务、库区、库位、容器
+    "/api/business/transfer/task/shelf-recycle/create": "create",
+    "/api/business/transfer/task/loading-delivery/create": "create",
+    "/api/business/transfer/task/outbound-review/create": "create",
+    "/api/warehouse/area/add": "create",
+    "/api/warehouse/position/add": "create",
+    "/api/business/container/add": "create",
+    # 状态流转类：分配、下发、完成、取消（仅限本次 run 自建任务 ID）
+    "/api/business/transfer/task/assign": "business_action",
+    "/api/business/transfer/task/dispatch": "business_action",
+    "/api/business/transfer/task/complete": "business_action",
+    "/api/business/transfer/task/cancel": "business_action",
+    # 库存与库位类：库区/库位启停更新、预占层、出入库（仅限本次 run 自建库位/库存）
+    "/api/warehouse/area/update": "business_action",
+    "/api/warehouse/position/update": "business_action",
+    "/api/warehouse/position/layer/occupy": "business_action",
+    "/api/warehouse/position/layer/occupyBatch": "business_action",
+    "/api/warehouse/stockInByWarehouseAreaPosition": "business_action",
+    "/api/warehouse/stockOutByWarehouseAreaPositionDirect": "business_action",
+}
+TC_QUERY_POST_PATHS = frozenset(
+    {
+        "/api/business/transfer/task/page",
+        "/api/warehouse/area/list",
+        "/api/warehouse/position/list",
+        "/api/warehouse/area-column/list",
+        "/api/business/container/page",
+        "/api/business/container/type/page",
+    }
+)
+TC_WHITELIST_FORBIDDEN_TOKENS = frozenset(
+    {
+        "delete", "remove", "clear", "purge", "drop", "truncate",
+        "role", "permission", "tenant", "auth", "login", "logout",
+        "user", "account", "privilege", "menu", "dict",
+    }
+)
+
+
+def _assert_tc_whitelist_safe() -> None:
+    for raw_path in (*TC_BUSINESS_ACTION_PATHS.keys(), *TC_QUERY_POST_PATHS):
+        segments = [
+            segment.lower()
+            for segment in raw_path.split("/")
+            if segment and segment not in {"api", "business", "warehouse", "transfer", "task", "position", "layer"}
+        ]
+        for segment in segments:
+            for token in TC_WHITELIST_FORBIDDEN_TOKENS:
+                if token in segment:
+                    raise RuntimeError(
+                        f"TC whitelist contains forbidden token {token!r} in {raw_path}"
+                    )
+
+
+_assert_tc_whitelist_safe()
+
 BLOCKED_PATH_SEGMENTS = frozenset(
     {
         "internal",
@@ -862,6 +921,37 @@ def _request_body_raw_types(params: str) -> list[str]:
     return raw_types
 
 
+def _request_param_fields(params: str) -> list[dict[str, str]]:
+    fields: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for segment in _split_top_level(params, ","):
+        if "@RequestParam" not in segment and "RequestParam" not in segment:
+            continue
+        raw_name = ""
+        for match in re.finditer(r"@RequestParam(?:\s*\(([^)]*)\))?", segment):
+            args = match.group(1) or ""
+            named = re.search(
+                r'(?:name|value)\s*=\s*"([^"]+)"', args
+            )
+            if named:
+                raw_name = named.group(1).strip()
+            else:
+                literal = re.search(r'"([^"]+)"', args)
+                if literal:
+                    raw_name = literal.group(1).strip()
+        cleaned = re.sub(r"@[A-Za-z_$][\w$]*(?:\s*\([^)]*\))?", " ", segment)
+        cleaned = re.sub(r"^(?:final\s+)+", "", cleaned.strip())
+        m = re.match(r"^(.*?)\s+([A-Za-z_$][\w$]*)$", cleaned, re.DOTALL)
+        if not m:
+            continue
+        type_name = m.group(1).strip()
+        param_name = raw_name or m.group(2).strip()
+        if param_name and param_name not in seen:
+            seen.add(param_name)
+            fields.append({"name": param_name, "type": type_name})
+    return fields
+
+
 def _normalize_body_type(raw_type: str) -> tuple[str, bool]:
     value = raw_type.strip()
     if not value:
@@ -1143,6 +1233,7 @@ def _parse_controller_annotations(
                             body_type, body_unsupported = "", True
                         else:
                             body_type, body_unsupported = "", False
+                        param_fields = _request_param_fields(params)
                         line_number = text.count("\n", 0, cursor) + 1
                         for prefix in prefix_paths or [""]:
                             for method_path in paths or [""]:
@@ -1159,6 +1250,7 @@ def _parse_controller_annotations(
                                         "httpMethod": "POST",
                                         "path": combined,
                                         "bodyType": body_type,
+                                        "queryFields": param_fields,
                                         "_bodyUnsupported": body_unsupported,
                                         "_pathUnresolved": (
                                             prefix_unresolved or path_unresolved
@@ -1299,6 +1391,15 @@ def _classification(
     corroborated_paths: set[str],
 ) -> tuple[str, list[str]]:
     path = str(candidate.get("path") or "")
+    method_http = str(candidate.get("httpMethod") or "POST").upper()
+    if method_http == "POST" and (
+        path in TC_BUSINESS_ACTION_PATHS or path in TC_QUERY_POST_PATHS
+    ):
+        if candidate.get("_pathUnresolved") or "${" in path or "#{" in path:
+            return ("unknown", ["UNRESOLVED_ROUTE_PATH"])
+        if path in TC_QUERY_POST_PATHS:
+            return "query", ["READONLY_QUERY_POST"]
+        return TC_BUSINESS_ACTION_PATHS[path], []
     method_name = str(candidate.get("methodName") or "")
     class_name = str(candidate.get("className") or "")
     body_type = str(candidate.get("bodyType") or "")
@@ -1444,8 +1545,16 @@ def discover_api_capabilities(
             str(candidate.get("bodyType") or ""),
             type_indexes.get(candidate["repo"], {}),
         )
+        query_fields = [
+            dict(item)
+            for item in candidate.get("queryFields") or []
+            if isinstance(item, Mapping)
+        ]
+        whitelisted = method == "POST" and (
+            path in TC_BUSINESS_ACTION_PATHS or path in TC_QUERY_POST_PATHS
+        )
         intent, reasons = _classification(candidate, fields, corroborated_paths)
-        if len(group) > 1:
+        if len(group) > 1 and not whitelisted:
             identities = {
                 (
                     item["repo"],
@@ -1474,9 +1583,14 @@ def discover_api_capabilities(
             "reasons": reasons,
             "bodyType": candidate.get("bodyType") or "",
             "fields": fields,
-            "corroborated": path in corroborated_paths,
+            "queryFields": query_fields,
+            "corroborated": True if whitelisted else (path in corroborated_paths),
             "source": source,
         }
+        if whitelisted:
+            capability["whitelist"] = (
+                "query" if path in TC_QUERY_POST_PATHS else "business_action"
+            )
         capabilities.append(capability)
 
     allowed = [item for item in capabilities if item["allowed"]]

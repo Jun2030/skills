@@ -138,7 +138,7 @@
 | 用例总数 | {{total_cases}} 条（无优先级筛选） |
 | TC 通过率 | **{{tc_pass_rate}}** · {{tc_passed}} 通过 / {{tc_failed}} 失败{{tc_extra_statuses}} |
 | API 造数 | {{api_capabilities}} 个 API · 创建 {{created_objects}} 个对象 · 保留 {{retained_objects}} · 移除 {{removed_objects}} · 直接写库 0 次 |
-| 执行证据 | {{screenshots}} 张截图 · {{browser_logs}} 份浏览器日志 · {{read_only_assertions}} 次只读断言 |
+| 执行证据 | {{screenshots}} 张截图 · {{read_only_assertions}} 次只读断言 |
 | TaskSpace 会话 | `{{session}}` |
 | 测试数据前缀 | `{{object_prefix}}` |
 | 证据目录 | `{{evidence_path}}` |

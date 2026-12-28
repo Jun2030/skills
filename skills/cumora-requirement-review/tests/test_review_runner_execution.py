@@ -858,8 +858,13 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             self.assertFalse((run_dir / "tc-result.json").exists())
             self.assertFalse((run_dir / "api-capabilities.json").exists())
 
-    def test_publish_evidence_is_enabled_by_default(self) -> None:
-        self.assertTrue(runner._publish_evidence_enabled({}))
+    def test_publish_evidence_summary_is_disabled_by_default(self) -> None:
+        self.assertFalse(runner._publish_evidence_enabled({}))
+        self.assertFalse(
+            runner._publish_evidence_enabled(
+                {"publish": {"evidence": {"enabled": True}}}
+            )
+        )
         self.assertFalse(
             runner._publish_evidence_enabled(
                 {"publish": {"evidence": {"enabled": False}}}

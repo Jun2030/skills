@@ -800,6 +800,7 @@ def _normalize_actions(payload: Any) -> dict[tuple[str, str], dict[str, Any]]:
         "apiAssertions",
         "dbAssertions",
         "dataSummary",
+        "note",
     }
     result: dict[tuple[str, str], dict[str, Any]] = {}
     for index, item in enumerate(items):
@@ -919,6 +920,7 @@ def compile_tc_plan(
                 "dbAssertions": list(action.get("dbAssertions") or []),
                 "blockedReason": blocked_reason,
                 "dataSummary": str(action.get("dataSummary") or "").strip(),
+                "note": str(action.get("note") or "").strip(),
             }
         )
     if errors:

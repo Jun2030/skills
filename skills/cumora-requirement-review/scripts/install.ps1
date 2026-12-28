@@ -65,6 +65,7 @@ foreach ($targetSkillsDir in Get-TargetDirs -AgentHomeRoot $agentHomeFull -Mode 
     if ($DryRun) { continue }
 
     $preservedConfig = $null
+    $preservedCredentials = $null
     if (Test-Path -LiteralPath $targetFull) {
         if (-not $Force) {
             throw "Target exists: $targetFull. Re-run with -Force to replace it."
@@ -72,6 +73,10 @@ foreach ($targetSkillsDir in Get-TargetDirs -AgentHomeRoot $agentHomeFull -Mode 
         $existingConfig = Join-Path $targetFull "review.config.json"
         if (Test-Path -LiteralPath $existingConfig -PathType Leaf) {
             $preservedConfig = [IO.File]::ReadAllBytes($existingConfig)
+        }
+        $existingCredentials = Join-Path $targetFull "config\tc-credentials.json"
+        if (Test-Path -LiteralPath $existingCredentials -PathType Leaf) {
+            $preservedCredentials = [IO.File]::ReadAllBytes($existingCredentials)
         }
         Remove-Item -LiteralPath $targetFull -Recurse -Force
     }
@@ -91,6 +96,14 @@ foreach ($targetSkillsDir in Get-TargetDirs -AgentHomeRoot $agentHomeFull -Mode 
         Copy-Item -LiteralPath (Join-Path $targetFull "config\review.config.example.json") `
             -Destination (Join-Path $targetFull "review.config.json")
         Write-Host "Created review.config.json from example; edit repository paths if needed"
+    }
+    if ($null -ne $preservedCredentials) {
+        $targetCredentialsDir = Join-Path $targetFull "config"
+        if (-not (Test-Path -LiteralPath $targetCredentialsDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $targetCredentialsDir -Force | Out-Null
+        }
+        [IO.File]::WriteAllBytes((Join-Path $targetFull "config\tc-credentials.json"), $preservedCredentials)
+        Write-Host "Preserved config\tc-credentials.json"
     }
     Write-Host "Installed $skillName -> $targetFull"
 }

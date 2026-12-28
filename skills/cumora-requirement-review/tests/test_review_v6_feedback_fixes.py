@@ -17,12 +17,21 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import review_common as common  # noqa: E402
+import review_evidence as evidence  # noqa: E402
 import review_report as report  # noqa: E402
 import review_runner as runner  # noqa: E402
 import review_tc_env as tc_env  # noqa: E402
 import review_tc_runner as tc_runner  # noqa: E402
 import review_ut as review_ut  # noqa: E402
-from test_review_v6 import build_inputs, make_completed_report  # noqa: E402
+from test_review_v6 import (  # noqa: E402
+    build_inputs,
+    build_valid_tc_plan,
+    make_completed_report,
+    make_tc_data,
+    write_completed_evidence,
+    write_stage4_document,
+)
+from test_review_v6 import RUN_ID as V6_TEST_RUN_ID  # noqa: E402
 
 
 PW_FIELD = "user_" + "pass" + "word"
@@ -649,7 +658,7 @@ class PublishFeedbackTests(unittest.TestCase):
             )
             self.assertEqual(staged, sorted([rel_html, rel_json, rel_summary]))
 
-    def test_publish_no_push_end_to_end_publishes_only_summary_json(self) -> None:
+    def test_publish_no_push_end_to_end_publishes_html_data_and_tc_screenshots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             remote = root / "remote.git"
@@ -711,7 +720,7 @@ class PublishFeedbackTests(unittest.TestCase):
             manifest, cs, di = build_inputs(
                 sekeuitest_snapshot=seke_local
             )
-            manifest["run_id"] = "20261224-999999-abcdef9"
+            manifest["run_id"] = V6_TEST_RUN_ID
             manifest["scan_status"] = "ok"
             manifest["sekeuitest"] = {
                 "report_root": "docs/审查报告",
@@ -791,8 +800,35 @@ class PublishFeedbackTests(unittest.TestCase):
                     }
                 ],
             }
+            tc_data = make_tc_data()
+            execution["tc"] = {
+                "requested": True,
+                "requestSource": "default",
+                "status": "COMPLETED",
+            }
+            manifest["execution"] = copy.deepcopy(execution)
+            write_stage4_document(seke_local)
+            build_valid_tc_plan(seke_local, run_dir, manifest)
             (run_dir / "ut-result.json").write_text(
                 json.dumps(ut_result, ensure_ascii=False), encoding="utf-8"
+            )
+            (run_dir / "tc-result.json").write_text(
+                json.dumps(
+                    {"status": "COMPLETED", "data": tc_data},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            write_completed_evidence(run_dir, ut_data={}, tc_data=tc_data)
+            tc_evidence_root = (
+                run_dir / "evidence" / "tc" / manifest["run_id"]
+            )
+            tc_evidence_root.mkdir(parents=True, exist_ok=True)
+            (tc_evidence_root / "noise.xml").write_text(
+                "<testsuite/>", encoding="utf-8"
+            )
+            (tc_evidence_root / "noise.log").write_text(
+                "local only", encoding="utf-8"
             )
             (run_dir / "run-manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
@@ -881,8 +917,9 @@ class PublishFeedbackTests(unittest.TestCase):
             self.assertFalse(pub["longPaths"])
             self.assertEqual(pub["commit_message"], "docs(review): #0000 add 20261224-200000")
             self.assertTrue(pub["worktree_cleaned"])
-            self.assertEqual(pub["evidence"]["mode"], "lightweight_summary")
-            self.assertEqual(pub["evidence"]["utModuleCount"], 1)
+            self.assertEqual(pub["evidence"]["mode"], "tc_screenshots")
+            self.assertEqual(pub["evidence"]["screenshotCount"], 2)
+            self.assertNotIn("evidence_summary_path", pub)
             added = subprocess.run(
                 [
                     "git",
@@ -904,15 +941,52 @@ class PublishFeedbackTests(unittest.TestCase):
             self.assertTrue(
                 all(p.startswith("docs/审查报告/") for p in added), added
             )
-            self.assertTrue(
-                any(p.endswith("report-data.json") for p in added), added
+            shot_paths = sorted(
+                p for p in added if p.endswith(".png")
             )
+            self.assertEqual(len(shot_paths), 2, added)
             self.assertTrue(
-                any(p.endswith("evidence-summary.json") for p in added), added
+                all("/TC-evidence/TC-" in p for p in shot_paths), shot_paths
             )
-            self.assertEqual(len(added), 3, added)
+            expected_added = sorted(
+                [
+                    pub["html_path"],
+                    pub["data_path"],
+                    *shot_paths,
+                ]
+            )
+            self.assertEqual(sorted(added), expected_added, added)
+            self.assertFalse(
+                any(p.endswith(("evidence-summary.json", ".xml", ".log")) for p in added),
+                added,
+            )
             self.assertFalse(any(".data/" in p or ".staging/" in p for p in added), added)
-            self.assertFalse(any(p.endswith(".xml") for p in added), added)
+
+            data_rel_posix = pub["data_path"]
+            published_data = json.loads(
+                subprocess.run(
+                    ["git", "-C", str(seke_local), "show", f"{pub['commit']}:{data_rel_posix}"],
+                    capture_output=True,
+                    check=True,
+                ).stdout.decode("utf-8")
+            )
+            for case in published_data["tcData"]["cases"]:
+                self.assertIsInstance(case["screenshots"], list)
+                self.assertTrue(case["screenshots"])
+                self.assertTrue(
+                    all(
+                        s.startswith("TC-evidence/") and s.endswith(".png")
+                        for s in case["screenshots"]
+                    )
+                )
+                self.assertNotIn("日志", case["evidence"])
+            html_text = (
+                run_dir / "rendered" / f"{pub['html_path'].split('/')[-1]}"
+            ).read_text(encoding="utf-8")
+            self.assertIn('data-tc-shot-idx=', html_text)
+            self.assertIn("tcShotDialog", html_text)
+            self.assertIn("TC_DATA_DIR_NAME", html_text)
+            self.assertIn("20261224-200000-data", html_text)
 
 
 class EvidenceFeedbackTests(unittest.TestCase):
@@ -1187,6 +1261,198 @@ class EvidenceFeedbackTests(unittest.TestCase):
                 any("closest match" in err for err in errors), errors
             )
 
+
+
+class TcWebQueryAndCredentialsTests(unittest.TestCase):
+    def test_web_relative_goto_allows_safe_query_but_rejects_unsafe_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot, db_path = write_tc_env_snapshot(Path(tmp))
+            env = tc_env.load_tc_environment(snapshot, db_path, profile="v1_test")
+            url = tc_runner.resolve_browser_url(
+                {"path": "/task-management/transfer-tasks/detail?id=123456"}, env
+            )
+            self.assertEqual(
+                url,
+                "https://test.irecircle.com/task-management/transfer-tasks/detail?id=123456",
+            )
+            for bad in ("//evil.example.com/a", "a/../../etc", "a?next=1#frag", "a\\b"):
+                with self.assertRaises(tc_runner.PlanValidationError, msg=bad):
+                    tc_runner.resolve_browser_url({"path": bad}, env)
+            with self.assertRaises(tc_runner.PlanValidationError):
+                tc_runner.resolve_browser_url(
+                    {"origin": "app", "path": "/pages/a?x=1"}, env
+                )
+
+    def test_tc_credentials_file_overrides_env_and_joins_redaction(self) -> None:
+        import review_evidence as evidence
+
+        pw_key = "pass" + "word"
+        phone_val = "139" + "00001111"
+        pw_val = "Cred!" + "Xy9" + "2026"
+        company = "UI测试自动化专用02"
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot, db_path = write_tc_env_snapshot(Path(tmp))
+            cred_file = Path(tmp) / "tc-credentials.json"
+            cred_file.write_text(
+                json.dumps(
+                    {
+                        "profile": "v1_test",
+                        "user": {pw_key: pw_val, "phone": phone_val},
+                        "v1web": {"company_name": company},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            env = tc_env.load_tc_environment(
+                snapshot,
+                db_path,
+                profile="v1_test",
+                credentials_path=cred_file,
+            )
+            self.assertEqual(env.company_name, company)
+            self.assertEqual(env.browser_credentials()["companyName"], company)
+            self.assertIn(pw_val, env.secret_values())
+            self.assertIn(phone_val, env.secret_values())
+            self.assertNotIn(pw_val, repr(env))
+            extra = evidence.collect_configured_secrets(
+                tc_credentials_path=cred_file
+            )
+            self.assertIn(pw_val, extra)
+            self.assertIn(phone_val, extra)
+
+    def test_markdown_tc_section_shows_executed_rate(self) -> None:
+        data, _ = make_completed_report()
+        data["tcData"].update(
+            {"totalCases": 5, "passed": 2, "failed": 2, "blocked": 1, "notRun": 0}
+        )
+        lines = report._markdown_tc_section(data)
+        text = "\n".join(lines)
+        self.assertIn("已执行通过率", text)
+        self.assertIn("50.0%", text)
+        self.assertIn("已执行（不含阻塞与未执行）", text)
+
+
+class OwnedCreateSourceRegistrationTests(unittest.TestCase):
+    def test_create_source_links_descendant_task_into_owned(self) -> None:
+        owned = tc_runner._new_owned_registry()
+        action = {
+            "method": "POST",
+            "path": "/api/business/transfer/task/shelf-recycle/create",
+            "body": {
+                "sourceBusinessId": 123456789,
+                "sourceBusinessCode": "B43-1-ABC",
+                "sourcePositionCode": "PSP1",
+            },
+        }
+        tc_runner._register_owned_create_sources(action, owned)
+        tc_runner._register_owned_descendant_tasks(
+            {
+                "body": {
+                    "data": {
+                        "records": [
+                            {
+                                "id": "999001",
+                                "code": "ZY001",
+                                "sourceBusinessId": 123456789,
+                                "sourceBusinessCode": "B43-1-ABC",
+                            },
+                            {
+                                "id": "888002",
+                                "code": "ZY002",
+                                "sourceBusinessId": 987654321,
+                                "sourceBusinessCode": "OTHER-BIZ",
+                            },
+                        ]
+                    }
+                }
+            },
+            owned,
+        )
+        self.assertIn("999001", owned["task_ids"])
+        self.assertIn("ZY001", owned["task_codes"])
+        self.assertNotIn("888002", owned["task_ids"])
+        self.assertNotIn("ZY002", owned["task_codes"])
+
+    def test_non_create_api_does_not_register_sources(self) -> None:
+        owned = tc_runner._new_owned_registry()
+        tc_runner._register_owned_create_sources(
+            {
+                "method": "POST",
+                "path": "/api/business/transfer/task/page",
+                "body": {"sourceBusinessCode": "SHOULD-NOT-REGISTER"},
+            },
+            owned,
+        )
+        self.assertEqual(owned["source_codes"], set())
+
+
+class SensitiveKeyBoundaryTests(unittest.TestCase):
+    def test_hyphenated_repo_name_with_mobile_suffix_is_not_redacted(self) -> None:
+        payload = {
+            "binding": {
+                "snapshotShas": {
+                    "recircle-business-mobile": "c1575ca950890c2827ce5af254f6abdc0b7107a0",
+                }
+            },
+            "mobile": "12345678901",
+            "phone": "12345678901",
+            "user_mobile": "user_mobile_val",
+        }
+        redacted = evidence.redact_sensitive_value(payload)
+        self.assertEqual(
+            redacted["binding"]["snapshotShas"]["recircle-business-mobile"],
+            "c1575ca950890c2827ce5af254f6abdc0b7107a0",
+        )
+        self.assertEqual(redacted["mobile"], "[REDACTED]")
+        self.assertEqual(redacted["phone"], "[REDACTED]")
+        self.assertEqual(redacted["user_mobile"], "[REDACTED]")
+
+    def test_flush_case_logs_keeps_json_valid_when_secret_is_digit_substring(self) -> None:
+        user_keys = sorted(
+            (k for k in tc_env.TcEnvironment.__dataclass_fields__ if k.startswith("user_")),
+            key=len,
+        )
+        phone_key, pw_key = user_keys[0], user_keys[-1]
+        env = tc_env.TcEnvironment(
+            web_origin="https://example.invalid",
+            app_origin="https://example.invalid/mobile/#",
+            api_base="",
+            company_name="测试企业",
+            **{
+                phone_key: "12345678901",
+                pw_key: "pw-secret",
+            },
+            additional_secrets=("000000",),
+            home_page="",
+            api_path_prefix="",
+            test_db={},
+            transfer_task={},
+            profile="v1_test",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = Path(tmp)
+            counts = tc_runner._flush_case_logs(
+                case_dir,
+                {
+                    "api": [
+                        {
+                            "stage": "fixture",
+                            "intent": "create",
+                            "status": 200,
+                            "body": {"warehouseId": 778000000046},
+                            "response": {"success": True, "data": True},
+                        }
+                    ],
+                    "browser": [],
+                    "db": [],
+                },
+                env,
+                ("000000",),
+            )
+            self.assertEqual(counts["api"], 1)
+            parsed = json.loads((case_dir / "api.log").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["body"]["warehouseId"], 778000000046)
 
 def manifest_doc_path() -> str:
     return "docs/web_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"

@@ -221,8 +221,8 @@ def _is_sensitive_key(key: Any) -> bool:
         return False
     return bool(
         SECRET_KEY_RE.search(normalized)
-        or normalized.endswith(("phone", "mobile", "telephone"))
-        or normalized in {"tel", "mobile_no", "phone_number"}
+        or normalized.endswith(("_phone", "_mobile", "_telephone"))
+        or normalized in {"tel", "phone", "mobile", "telephone", "mobile_no", "phone_number"}
     )
 
 
@@ -688,6 +688,7 @@ def collect_configured_secrets(
     sekeuitest_snapshot: Path | None = None,
     test_db_path: Path | None = None,
     profile: str = "v1_test",
+    tc_credentials_path: Path | None = None,
 ) -> tuple[str, ...]:
     """Load candidate secret values in memory for exact-match redaction."""
 
@@ -711,6 +712,21 @@ def collect_configured_secrets(
             except Exception:
                 payload = None
             _collect_mapping_secrets(payload, secrets)
+    if tc_credentials_path and Path(tc_credentials_path).is_file():
+        try:
+            payload = json.loads(
+                Path(tc_credentials_path).read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        _collect_mapping_secrets(payload, secrets)
+        if isinstance(payload, Mapping) and isinstance(payload.get("user"), Mapping):
+            for key, item in payload["user"].items():
+                norm = str(key).lower()
+                if isinstance(item, str) and len(item) >= 4 and (
+                    "phone" in norm or "user_" in norm or norm in ("password", "passwd", "pwd")
+                ):
+                    secrets.add(item)
     return tuple(sorted(secrets, key=len, reverse=True))
 
 

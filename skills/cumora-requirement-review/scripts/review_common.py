@@ -23,6 +23,26 @@ TEMPLATE_DIR = SKILL_ROOT / "references" / "templates"
 DEFAULT_CONFIG = SKILL_ROOT / "config" / "review.config.example.json"
 SPEC_VERSION = "6.0"
 SCHEMA_VERSION = "6.0"
+TC_EVIDENCE_DIR_NAME = "TC-evidence"
+TC_SCREENSHOT_REL_RE = re.compile(r"^TC-evidence/[^/\\]+/[^/\\]+\.png$")
+
+
+def tc_evidence_case_dirname(
+    case_id: str,
+    document_path: str,
+    doc_id_by_path: dict[str, str],
+    duplicate_ids: set[str],
+) -> str:
+    norm_path = str(document_path or "").replace("\\", "/")
+    case_id_clean = str(case_id or "").strip()
+    if case_id_clean in duplicate_ids:
+        doc_id = doc_id_by_path.get(norm_path, "d00")
+        return f"{doc_id}-{case_id_clean}"
+    return case_id_clean
+
+
+def tc_evidence_relative_path(case_dirname: str, filename: str) -> str:
+    return f"{TC_EVIDENCE_DIR_NAME}/{case_dirname}/{filename}"
 
 STAGES = [
     "阶段一-需求澄清",

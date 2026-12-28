@@ -544,12 +544,13 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），每条用例必须填写与阶段四文档一致的 `documentPath`，由 `prepare-tc-plan` 按 `(documentPath, id)` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
 - 未填写 `blockedReason` 的用例必须包含至少一个有效断言，来源为浏览器 `assertText` / `assertSelector`、只读 API 断言或只读 DB 断言；缺少有效断言的计划按 `PLAN_ACTION_INVALID` 拒绝，运行期仍未形成有效断言时记 `blocked`，不得判为 `passed`。
-- 受支持动作仅包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建能力，模板可使用 `{{objectKey}}`、`{{docId}}`、`{{documentPath}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}`。API 断言只允许 `GET`，数据库断言只允许只读查询。
+- 受支持基础动作包括 `goto`、`fill`、`click`、`select`、`wait`、`press`、`snapshot`、`screenshot`、`assertText`、`assertSelector`；并扩展受控交互与校验原语 `fillQueryField`、`selectQueryOption`、`clickText`、`clickRowButton`、`clickDialogButton`、`fillDateRange`、`setVar`、`extract`、`assertVar`、`apiRequest`（字段与条件以 `references/schemas/tc-actions.schema.json` 及 `review_tc_runner.py` 校验器为准）。`target` / `selector` 使用 `ego-browser` 支持的元素选择语法（CSS、`text=`、`loc=role:`、`xpath=` 等），`assertText.target` 仅支持 CSS selector，省略时检查 `body`。造数只引用允许的创建/业务动作能力，模板可使用 `{{objectKey}}`、`{{shortKey}}`、`{{nextBizId}}`、`{{caseBizId}}`、`{{caseWarehouseId}}`、`{{docId}}`、`{{documentPath}}`、`{{env.phone}}`、`{{env.webOrigin}}`、`{{env.appOrigin}}`、`{{env.companyName}}`、`{{alias.<id>}}` 及 `extract` / `apiRequest` 的 `saveAs` 变量。`apiAssertions` 允许只读 `GET` 及 `TC_QUERY_POST_PATHS` 白名单内的只读查询 `POST`；`apiRequest` 允许只读查询接口与白名单内业务接口（受下述自建对象归属门约束），数据库断言只允许只读 `SELECT` 且执行前先做模板解析。
 - 受控执行器按计划逐条调用可见的 `ego-browser` TaskSpace 执行。未配置 `execution.tc.browserProfileId` 时，每次 run 自动创建非默认专用 profile `rv6-<run-id>-<随机后缀>`；执行结束只清理本次调用创建的 profile，不删除任何既有 profile。显式配置的 profile 只复用、不删除。
 - 登录只在专用 profile 的可见页面中执行一次；企业名称按 trim 后的完整名称精确匹配，不使用子串匹配，企业切换后与首页回读均须确认当前企业名称一致；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
-- 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能匹配当前页面菜单时同时发送 `X-Menu-Url` 与 `X-Menu-Token`。缺少所需菜单上下文时不猜测，相关用例记 `blocked`。
+- 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能取得当前页面菜单上下文（`X-Menu-Url` 与 `X-Menu-Token`）时同时发送；后端对该接口不强制菜单上下文时不因缺少菜单 token 直接记 `blocked`。
+- 登录凭据读取：优先读取 `execution.tc.credentialsFile`（默认技能根目录 `config/tc-credentials.json`，该文件必须被 `.gitignore` 忽略且不得提交、不得随发布外发），其中 `user.user_phone`（或 `user.phone`）、`user.password`、`v1web.company_name`（或顶层 `company_name`）非空时覆盖 `v1_test.yml` 中对应值；凭据文件中的密码/手机号与运行期 token 一并纳入脱敏池。`install.ps1 -Force` 更新技能时保留已有 `config/tc-credentials.json`。
 - 每条用例至少保留：`TC-NNN`、`documentPath`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
-- 按 `tc-plan.documents` 顺序为每份文档生成短标识 `d01`、`d02`…；浏览器执行会话、对象前缀、证据目录、截图数、浏览器日志数、只读断言次数与 API 能力数写入执行档案；截图、快照与日志使用 `.data/evidence/tc/<run-id>/<文档短标识>/<TC编号>/...` 相对路径，不记录本机绝对路径。
+- 按 `tc-plan.documents` 顺序为每份文档生成短标识 `d01`、`d02`…；浏览器执行会话、对象前缀、证据目录、截图数、只读断言次数与 API 能力数写入执行档案展示；内部契约保留 `browserLogs` 计数供溯源，不在报告界面展示浏览器日志份数。本地 run 原始截图、快照与日志位于 `<run-dir>/evidence/tc/<run-id>/<文档短标识>/<TC编号>/...`；对外报告的截图放入 `-data/TC-evidence/<用例目录名>/<文件名>.png`（无重号时用 `TC编号`，跨文档重号时用 `<文档短标识>-<TC编号>`），并在 `cases[].screenshots` 记录该相对路径。
 
 ### 8.3 API 造数约束
 
@@ -558,10 +559,13 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - 创建的数据允许保留，不要求执行后删除。
 - 业务对象唯一标识使用 `RV6-<run-id>-<文档短标识>-<TC编号>-<序号>`（文档短标识如 `d01`、`d02`）；报告中记录统一对象前缀。
 - 创建对象数、保留数、移除数、直接写库次数和只读断言次数必须可从执行档案核对；`directWrites` 必须为 `0`。
-- 禁止在 fixture 的顶层或嵌套 `body` / `query` 中填写 `id`、`version`、`tenantId`、`isDeleted`、`create*`、`update*` 等系统或身份字段；模板解析后的请求体 / 查询参数也必须实际包含本次 `objectKey`。
+- 禁止在 fixture 的顶层或嵌套 `body` / `query` 中填写 `version`、`tenantId`、`isDeleted`、审计字段（`createBy`/`createName`/`createTime`/`updateBy`/`updateName`/`updateTime` 及 `created*`/`updated*`；日期查询参数 `createTimeStart`/`createTimeEnd` 不在禁止之列）等系统或身份字段；`id` 默认禁止，但对操作类白名单接口（如 `/assign`、`/dispatch`、`/complete`、`/cancel` 的 `query.id`，`/area/update`、`/position/update` 的 `body.id`）允许传入且必须属于本次 run 自建对象登记表。新建类 fixture 模板解析后的请求体 / 查询参数必须实际包含本次 `objectKey` 或 `shortKey`。
+- 自建对象归属门（硬约束）：执行器维护本次 run 创建的 `task_ids`、`task_codes`、`area_ids`、`position_ids`、`container_ids` 登记表。状态变更类 `apiRequest` 与操作类 fixture 在发起前强制校验目标 ID / 编码在登记表内；`apiRequest` 非白名单接口或路径命中 `delete`/`remove`/`role`/`tenant`/`auth`/`login`/`user`/`privilege`/`menu` 等禁用词直接拒绝执行并计入前置失败。
+- 默认 API 根地址：`DEFAULT_API_PATH_PREFIX` 默认为空，即未显式配置 `api.base_url` / `api.base_path` 时请求根为 `{web_origin}/api`（同源网关 `/api/**`），显式配置仍按原优先级生效。
+- 模板变量 `{{warehouseId}}` 与兼容别名 `{{caseWarehouseId}}` 指向当前测试环境真实仓库 ID（优先取环境配置 `transfer_task.warehouse_id`，缺失时从只读库查询现有库区仓库），禁止使用伪造仓库号。
 - API 能力由执行器从业务代码、接口契约与测试环境自动发现，再经过确定性规则判断可用性；无人工白名单审批环节。
 - 准入失败默认关闭：缺少可靠创建能力、字段约束不明确、接口无法证明写入测试环境或只能直接写库时，不用推测性造数继续执行。
-- API 根地址按以下优先级确定：`api.base_url` → `v1web.api_base` → 顶层 `api_base`；配置值可以是完整 API 根（如 `https://test.irecircle.com/prod-api/api`）或 API 前的部署基址（如 `https://test.irecircle.com/prod-api`），缺少 `/api` 时自动补齐。均未配置时，使用 `v1web.base_url` + `api.base_path`；当前测试环境默认 `api.base_path=/prod-api`，最终请求根为 `{base_url}/prod-api/api`。仅允许已识别测试环境的 HTTP(S) 地址，拒绝查询串、片段、路径穿越和凭据。
+- API 根地址按以下优先级确定：`api.base_url` → `v1web.api_base` → 顶层 `api_base`；配置值可以是完整 API 根（如 `https://test.irecircle.com/prod-api/api`）或 API 前的部署基址（如 `https://test.irecircle.com/prod-api`），缺少 `/api` 时自动补齐。均未配置时，使用 `v1web.base_url` + `api.base_path`；未显式配置 `api.base_path` 时默认前缀为空，最终请求根为 `{base_url}/api`（与前端页面同源 `/api` 网关一致）。仅允许已识别测试环境的 HTTP(S) 地址，拒绝查询串、片段、路径穿越和凭据。
 - 固定安全策略（仅测试环境、仅 API 造数、禁止直接写库、凭据不落盘、证据脱敏、只读断言）在运行期不可被 Agent 临时改写。
 
 ### 8.4 状态
@@ -576,12 +580,12 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 
 用例级状态：
 
-- `passed`：通过；
-- `failed`：失败；
-- `blocked`：前置不满足，未形成有效断言；
+- `passed`：用例步骤执行到位且全部断言通过；
+- `failed`：已执行到目标步骤，但断言与文档预期不符（含文档预期与代码行为/文案冲突）、或 UI 交互未达预期；
+- `blocked`：前置不满足（如安全约束/白名单内无法合成的前置、fixture 业务失败导致核心步骤未执行、执行目标未定位到且无断言失败）；
 - `not_run`：未进入执行。
 
-通过率只统计计划内全部用例：`passed / totalCases`。`blocked` 与 `not_run` 保留在逐项状态和图表中，不伪装成通过或失败。
+主通过率保持计划内全部用例口径：`passed / totalCases`（`tcData` 字段契约不变）。报告在 TC 汇总区同时并列展示 `passed` / `failed` / `blocked` / `notRun` 原始计数与“已执行通过率 `passed/(passed+failed)`”（分母为 0 时显示 `-`），HTML 与 Markdown 口径一致；`blocked` 与 `not_run` 保留在逐项状态和图表中，不伪装成通过或失败。每条 `failed` / `blocked` 用例的 `note` 写入具体实测值或未满足前置原因，并在明细表“场景与结果说明”列展示。
 
 ### 8.5 无可执行用例
 
@@ -632,7 +636,10 @@ TC 执行结束后写入 `<run-dir>/tc-result.json`：
         "data": "API · 已创建 2/2 个对象",
         "status": "passed",
         "duration": "10s",
-        "evidence": "1 截图 · 1 路径日志"
+        "evidence": "1 张截图",
+        "screenshots": [
+          "TC-evidence/TC-001/TC-001-01.png"
+        ]
       }
     ]
   }
@@ -727,6 +734,8 @@ HTML 与 Markdown 顺序固定：
 - 不设置“详情”列或详情按钮。
 - 最多显示 10 行，超过 10 行时表格区域内部纵向滚动，并保持横向自适应滚动。
 - 状态标签与 UT 执行记录保持一致样式。
+- 汇总区与 TC 图表说明并列展示主通过率 `passed / totalCases` 与“已执行通过率 `passed/(passed+failed)`”（分母为 0 显示 `-`），并列出 `passed` / `failed` / `blocked` / `notRun` 原始计数；Markdown 汇总表同步包含 `TC 通过率` 与 `已执行通过率` 两行。
+- 明细“证据”列与 Markdown 对应列只展示截图数与耗时：有 `screenshots` 时展示 `N 张截图 · <耗时>`，无截图时展示 `无截图 · <耗时>`（或 `无执行证据 · <耗时>`）；HTML 中 `N 张截图` 为可点击链接，点击后在报告内弹窗内嵌 `<img>` 预览（支持多图左右切换、`Esc`/关闭按钮退出、新窗口查看原图），路径为 `./<...>-data/TC-evidence/...` 相对路径，不依赖网络资源；界面不展示浏览器日志入口与日志份数。
 
 ### 9.6 跳过与失败展示
 
@@ -760,11 +769,13 @@ HTML 与 Markdown 顺序固定：
   <requirement_key>-<YYYYMMDD-HHmmss>-审查报告.html
   <requirement_key>-<YYYYMMDD-HHmmss>-data/
     report-data.json
-    evidence-summary.json（可选，仅有执行证据且证据发布开启时写入）
+    TC-evidence/
+      <TC编号或dNN-TC编号>/
+        <截图文件>.png
 ```
 
 - 时间戳使用 `Asia/Shanghai` 的本地时间，精确到秒。
-- HTML 文件放在上述目录；同次渲染的最终数据放在同级、同时间戳的 `-data/` 目录中，目录只保留 `report-data.json` 与可选的轻量证据汇总 `evidence-summary.json`，不重复存 HTML、Markdown、旧版数据、原始 XML 或过程日志。
+- HTML 文件放在上述目录；同次渲染的最终数据放在同级、同时间戳的 `-data/` 目录中，目录只保留 `report-data.json` 与 `TC-evidence/` 下的 PNG 截图，不生成 `evidence-summary.json`，不重复存 HTML、Markdown、旧版数据、原始 XML、`.log` 或 `tc-plan.json` 等过程文件（这些只留在本地 run 目录）。
 - 同一需求集合多次审查按时间戳保留历史 HTML 与数据目录；不覆盖其他需求集合、其他端或模块的报告。
 - 数据文件名固定为 `report-data.json`，其内容注入 HTML 与 Markdown 模板时不得改写业务含义。
 - 同一渲染过程在 run 目录生成 `<requirement_key>-审查报告.md`，供更新 Cumora 当前主文档；Markdown 不进入报告仓库的 `-data/` 目录。
@@ -772,13 +783,13 @@ HTML 与 Markdown 顺序固定：
 ### 9.9 发布与历史
 
 - **HTML、数据与证据**：提交到文档仓库的 `test` 分支。发布前重新核验远端，基于最新 `origin/test` 创建独立发布 worktree 将本次产物写入；只允许改动 `docs/审查报告/`，不更动需求文档、业务代码、他人报告或已有 `.data` 历史清理状态。远端前进时基于最新树重放，最多重试 2 次，禁止 force push、禁止改动开发者主工作区。提交信息使用 `docs(review): #0000 add <YYYYMMDD-HHmmss>`（用占位 ID `#0000` 通过文档仓 `commit-msg` hook，不绑定具体需求号）。
-- **执行证据（轻量汇总）**：默认开启（`publish.evidence.enabled=true`），但只向 `<...>-data/evidence-summary.json` 写入轻量汇总 JSON：包含 UT 各模块 `summary.json`、白名单字段内的 `command.json` 摘要（命令、退出码、超时、耗时）、参考覆盖率摘要、脱敏后的 `run.log` 首尾短摘要（默认 ≤ 2 KiB），以及 TC 用例维度的截图数、浏览器/接口/DB 日志计数与 API 断言条目数；内容全部脱敏并归一化本机绝对路径，总量上限 2 MiB。JUnit XML、覆盖率 JSON/XML、`.staging`、截图和完整日志只保留在本地 `<run-dir>/evidence/` 用于发布前溯源校验，绝不写入 `.data/` 或进入 Git。设置 `publish.evidence.enabled=false` 时仅发布 HTML 与 `-data/report-data.json`。
-- **不发布 `.data` 目录**：文档仓库只保留审查报告 HTML、`-data/report-data.json` 和可选的 `-data/evidence-summary.json`。文档仓库 `.gitignore` 必须忽略 `.data/` 与 `.staging/`，并为 `docs/审查报告/**/report-data.json` 和 `docs/审查报告/**/evidence-summary.json` 提供 `!` 白名单；`publish` 不创建、不删除、不恢复 `.data/` 下任何文件。
-- **Git 暂存与普通路径**：`publish` 只把通过范围校验（严格位于 `<report_root>/` 内）的目标 HTML、`report-data.json` 与可选 `evidence-summary.json` 加入暂存清单，随后统一调用普通 `git -C <worktree> add -- <paths>`（自动分批、按 UTF-16 字符数控制命令长度），不使用 `-f`、不设置 `core.longpaths=true`；`git diff --cached` 复核暂存路径必须等于预期清单且不包含 `.data/`、`.staging/` 或 `*.xml`。`manifest.publish` 在 `local_only` / `published` / `publish_pending` 三种结果中均记录 `forcedAdd: false` 与 `longPaths: false`，成功时 `manifest.publish.evidence` 记录轻量汇总的路径、字节数与模块/用例计数。Agent 不得自行 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手改 HTML / `report-data.json` 绕过发布校验。
+- **TC 截图证据**：`render` 将报告引用的 PNG 截图复制到 `-data/TC-evidence/<子目录>/` 并把相对路径写入 `report-data.json` 的 `cases[].screenshots`；`publish` 发布这些 PNG，供 HTML 弹窗通过同次相对路径 `./<...>-data/TC-evidence/...` 加载。`evidence-summary.json` 不再生成或发布（`publish.evidence` 配置停用）。JUnit XML、覆盖率 JSON/XML、`.staging`、日志文件（`.log` / `browser.log` / `api.log` / `db.log`）、`tc-plan.json` 与 `tc-actions.json` 只保留在本地 `<run-dir>/evidence/` 等运行目录，绝不进入 Git。
+- **不发布 `.data` 目录**：文档仓库只保留审查报告 HTML、`-data/report-data.json` 和 `-data/TC-evidence/**/*.png`。文档仓库 `.gitignore` 必须继续忽略 `.data/` 与 `.staging/`，保留对 `report-data.json` 的 `!` 白名单即可（`TC-evidence/**/*.png` 不被忽略，普通 `git add` 即可）；`publish` 不创建、不删除、不恢复 `.data/` 下任何文件。
+- **Git 暂存与普通路径**：`publish` 只把通过范围校验（严格位于 `<report_root>/` 内）的目标 HTML、`report-data.json` 与 `TC-evidence/**/*.png` 加入暂存清单，随后统一调用普通 `git -C <worktree> add -- <paths>`（自动分批、按 UTF-16 字符数控制命令长度），不使用 `-f`、不设置 `core.longpaths=true`；`git diff --cached` 复核暂存路径必须严格等于上述预期清单，且不包含 `.data/`、`.staging/`、`*.xml`、`*.log` 或 `report-data.json` 以外的 `.json`。`manifest.publish` 在 `local_only` / `published` / `publish_pending` 三种结果中均记录 `forcedAdd: false` 与 `longPaths: false`，成功时 `manifest.publish.evidence` 记录 `{"mode": "tc_screenshots", "path": ".../TC-evidence/", "screenshotCount": N}`。Agent 不得自行 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手改 HTML / `report-data.json` 绕过发布校验。
 - **Markdown**：由固定 Markdown 模板用同一份 `report-data.json` 渲染，发布到 Cumora 云文档。同一 `requirement_key` 只维护一份当前主文档，文件名 `<requirement_key>-审查报告.md`；新一次审查更新覆盖为最近一次结果，不在 Cumora 建时间戳历史。历史以文档仓库中带时间戳的 HTML 与数据目录为准。
 - **完成判定**：HTML 推送后核对远端提交与全部应发布文件存在，再完成 Cumora 文档创建或更新并核对写入结果。任一步失败都不向触发人声称已完整发布，应明确说明成功部分与失败原因；失败时保留本次生成产物，不写虚假链接。
 - **历史口径**：已发布的 `-data/report-data.json` 是 UT “基线 / 上次”的权威历史来源；不维护第二套历史数据库。同一需求集合、同一次 run 不重复计入历史；发布失败不得记为已完成历史，对比只使用远端核验成功的历史报告。
-- **内容约束**：HTML 自包含、无需网络资源；报告与证据不出现凭据、个人敏感信息、本机绝对路径或被刻意隐藏的 AI 判定。
+- **内容约束**：HTML 的脚本、样式与数据内嵌，不依赖外部网络资源；截图通过同次 `-data/TC-evidence/` 相对路径在本地 `file://` 与线上均可查看。报告与证据不出现凭据、个人敏感信息、本机绝对路径或被刻意隐藏的 AI 判定。
 
 ---
 
@@ -880,5 +891,5 @@ HTML 与 Markdown 顺序固定：
 - [ ] HTML 与 Markdown 由固定模板、同一份数据生成；没有手改版式、模块顺序、文案或 AI 自行增加结论。
 - [ ] 问题详情保留“建议动作”；AI 提示词以问题类型对应开头，仅包含“现状问题 / 处理方案 / 验收标准”，HTML 可展开并一键复制完整内容，Markdown 用代码块展示相同提示词。
 - [ ] 报告固定包含 `01 审查概览`、`02 评审问题`、`03 UT 覆盖率`、`04 TC 真实执行`、`05 评审范围`；未执行或失败状态符合 §9.6，不产生 `0%`、空图或伪造明细。
-- [ ] HTML、数据与轻量证据汇总位于 `<report_root>/<端或跨端>/<模块或跨模块>/` 规定路径；`-data/` 只含 `report-data.json` 与可选 `evidence-summary.json`，不发布 `.data/`、`.staging/`、XML、覆盖率原文或截图。
+- [ ] HTML、数据与截图证据位于 `<report_root>/<端或跨端>/<模块或跨模块>/` 规定路径；`-data/` 只含 `report-data.json` 与 `TC-evidence/**/*.png`，不生成或发布 `evidence-summary.json`，不发布 `.data/`、`.staging/`、XML、日志或覆盖率原文。
 - [ ] HTML 已在独立发布 worktree 中推送并核验，Markdown 已更新同一需求集合的 Cumora 主文档；任一步失败均如实反馈，未伪造成功或链接。

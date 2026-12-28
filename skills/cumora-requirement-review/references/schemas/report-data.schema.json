@@ -704,6 +704,13 @@
         "status": { "enum": ["passed", "failed", "blocked", "not_run"] },
         "duration": { "type": "string", "minLength": 1 },
         "evidence": { "type": "string", "minLength": 1 },
+        "screenshots": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^TC-evidence/[^/\\\\]+/[^/\\\\]+\\.png$"
+          }
+        },
         "note": { "type": "string" }
       }
     },

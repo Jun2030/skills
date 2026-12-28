@@ -3,83 +3,207 @@
   "title": "Cumora v6 tc-actions.json",
   "description": "Nova 为阶段四全部用例编写的声明式动作；prepare-tc-plan 会将其与阶段四文档合并编译为 tc-plan.json。本 schema 约束结构与动作字段组合；动作语义由计划编译与受控执行器校验，数据库断言另由 review_tc_env.validate_readonly_sql 校验只读规则。",
   "type": "object",
-  "required": ["schemaVersion", "cases"],
+  "required": [
+    "schemaVersion",
+    "cases"
+  ],
   "properties": {
-    "schemaVersion": { "const": "6.0" },
+    "schemaVersion": {
+      "const": "6.0"
+    },
     "cases": {
       "type": "array",
-      "items": { "$ref": "#/$defs/case" }
+      "items": {
+        "$ref": "#/$defs/case"
+      }
     }
   },
   "$defs": {
     "case": {
       "type": "object",
-      "required": ["id", "documentPath"],
+      "required": [
+        "id",
+        "documentPath"
+      ],
       "properties": {
-        "id": { "type": "string", "pattern": "^TC-[0-9]{3,}$" },
-        "documentPath": { "type": "string", "minLength": 1 },
-        "blockedReason": { "type": "string" },
+        "id": {
+          "type": "string",
+          "pattern": "^TC-[0-9]{3,}$"
+        },
+        "documentPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blockedReason": {
+          "type": "string"
+        },
         "fixtures": {
           "type": "array",
-          "items": { "$ref": "#/$defs/fixture" }
+          "items": {
+            "$ref": "#/$defs/fixture"
+          }
         },
         "browser": {
           "type": "array",
-          "items": { "$ref": "#/$defs/browserAction" }
+          "items": {
+            "$ref": "#/$defs/browserAction"
+          }
         },
         "apiAssertions": {
           "type": "array",
-          "items": { "$ref": "#/$defs/apiAssertion" }
+          "items": {
+            "$ref": "#/$defs/apiAssertion"
+          }
         },
         "dbAssertions": {
           "type": "array",
-          "items": { "$ref": "#/$defs/dbAssertion" }
+          "items": {
+            "$ref": "#/$defs/dbAssertion"
+          }
         },
-        "dataSummary": { "type": "string" }
-      },
-      "anyOf": [
-        {
-          "required": ["browser"],
-          "properties": { "browser": { "minItems": 1 } }
+        "dataSummary": {
+          "type": "string"
         },
-        {
-          "required": ["blockedReason"],
-          "properties": { "blockedReason": { "minLength": 1 } }
+        "note": {
+          "type": "string"
         }
-      ],
-      "additionalProperties": false
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "browser"
+              ],
+              "properties": {
+                "browser": {
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "blockedReason"
+              ],
+              "properties": {
+                "blockedReason": {
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
     },
     "fixture": {
       "type": "object",
-      "description": "只能引用 API 能力清单中 allowed=true 的创建接口；解析后必须包含本次 objectKey。",
+      "description": "只能引用 API 能力清单中 allowed=true 的创建接口或受控白名单业务动作；创建类接口解析后必须包含本次 objectKey 或 shortKey，改状态动作只能作用于本次登记的对象。",
       "properties": {
-        "capability": { "type": "string", "minLength": 1 },
-        "capabilityId": { "type": "string", "minLength": 1 },
-        "id": { "type": "string", "minLength": 1 },
-        "method": { "type": "string", "minLength": 1 },
-        "path": { "type": "string", "pattern": "^/api/" },
-        "alias": { "type": "string", "minLength": 1 },
-        "body": { "type": "object" },
-        "query": { "type": "object" }
+        "capability": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capabilityId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/api/"
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1
+        },
+        "body": {
+          "oneOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object"
+              }
+            }
+          ]
+        },
+        "query": {
+          "type": "object"
+        },
+        "prelude": {
+          "type": "boolean"
+        },
+        "allowFailure": {
+          "type": "boolean"
+        }
       },
       "allOf": [
         {
           "anyOf": [
-            { "required": ["capability"] },
-            { "required": ["capabilityId"] },
-            { "required": ["id"] },
-            { "required": ["method", "path"] }
+            {
+              "required": [
+                "capability"
+              ]
+            },
+            {
+              "required": [
+                "capabilityId"
+              ]
+            },
+            {
+              "required": [
+                "id"
+              ]
+            },
+            {
+              "required": [
+                "method",
+                "path"
+              ]
+            }
           ]
         },
         {
           "anyOf": [
             {
-              "required": ["body"],
-              "properties": { "body": { "minProperties": 1 } }
+              "required": [
+                "body"
+              ],
+              "properties": {
+                "body": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "minProperties": 1
+                    },
+                    {
+                      "type": "array",
+                      "minItems": 1
+                    }
+                  ]
+                }
+              }
             },
             {
-              "required": ["query"],
-              "properties": { "query": { "minProperties": 1 } }
+              "required": [
+                "query"
+              ],
+              "properties": {
+                "query": {
+                  "minProperties": 1
+                }
+              }
             }
           ]
         }
@@ -89,7 +213,9 @@
     "browserAction": {
       "type": "object",
       "description": "target/selector 使用 ego-browser 支持的元素选择语法；assertText.target 仅允许 CSS selector，省略时检查 body。结构上按 type 约束必填字段组合，动作域语义由 prepare-tc-plan / execute-tc 校验。",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "properties": {
         "type": {
           "enum": [
@@ -102,118 +228,820 @@
             "snapshot",
             "screenshot",
             "assertText",
-            "assertSelector"
+            "assertSelector",
+            "fillQueryField",
+            "selectQueryOption",
+            "clickText",
+            "clickRowButton",
+            "extract",
+            "assertVar",
+            "apiRequest",
+            "clickDialogButton",
+            "fillDateRange",
+            "setVar"
           ]
         },
-        "target": { "type": "string", "minLength": 1 },
-        "selector": { "type": "string", "minLength": 1 },
-        "url": { "type": "string", "minLength": 1 },
-        "path": { "type": "string", "minLength": 1 },
-        "origin": { "enum": ["web", "app"] },
-        "value": {},
-        "label": { "type": "string" },
-        "values": { "type": "array" },
-        "ms": { "type": "number", "minimum": 0 },
-        "state": {
-          "enum": ["visible", "hidden", "attached", "detached"]
+        "target": {
+          "type": "string",
+          "minLength": 1
         },
-        "key": { "type": "string", "minLength": 1 },
-        "scope": { "enum": ["viewport", "full_page"] },
-        "fullPage": { "type": "boolean" },
-        "name": { "type": "string", "minLength": 1 },
-        "text": { "type": "string", "minLength": 1 },
-        "expected": { "type": "string", "minLength": 1 },
-        "contains": { "type": "string", "minLength": 1 },
-        "equals": { "type": "string" },
-        "notContains": { "type": "string", "minLength": 1 },
-        "timeout": { "type": "number", "exclusiveMinimum": 0 }
+        "selector": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin": {
+          "enum": [
+            "web",
+            "app"
+          ]
+        },
+        "value": {},
+        "label": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array"
+        },
+        "ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "state": {
+          "enum": [
+            "visible",
+            "hidden",
+            "attached",
+            "detached"
+          ]
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string"
+        },
+        "fullPage": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contains": {},
+        "equals": {},
+        "notContains": {},
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "option": {},
+        "openOnly": {
+          "type": "boolean"
+        },
+        "closeDropdown": {
+          "type": "boolean"
+        },
+        "rowCode": {
+          "type": "string"
+        },
+        "buttonText": {
+          "type": "string",
+          "minLength": 1
+        },
+        "codeColumn": {
+          "type": "string"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "expectDialog": {
+          "type": "boolean"
+        },
+        "as": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string"
+        },
+        "field": {
+          "type": "string"
+        },
+        "notEquals": {},
+        "lengthEquals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lengthMin": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lengthMax": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "everyEquals": {},
+        "everyContains": {
+          "type": "string"
+        },
+        "orderedEquals": {
+          "type": "array"
+        },
+        "regex": {
+          "type": "string"
+        },
+        "allMatchRegex": {
+          "type": "string"
+        },
+        "notEmpty": {
+          "type": "boolean"
+        },
+        "isEmpty": {
+          "type": "boolean"
+        },
+        "greaterThan": {
+          "type": "number"
+        },
+        "greaterOrEqual": {
+          "type": "number"
+        },
+        "allowMissing": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "query": {
+          "type": "object"
+        },
+        "body": {
+          "oneOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "requests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "object"
+              },
+              "body": {
+                "oneOf": [
+                  {
+                    "type": "object"
+                  },
+                  {
+                    "type": "array"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "saveAs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "expectBusinessError": {
+          "type": "boolean"
+        },
+        "numEquals": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$|^[+-]\\d+(?:\\.\\d+)?$"
+            }
+          ]
+        },
+        "numNotEquals": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$|^[+-]\\d+(?:\\.\\d+)?$"
+            }
+          ]
+        },
+        "everyNotEmpty": {
+          "type": "boolean"
+        },
+        "from": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "expectBusinessErrorCode": {
+          "type": "boolean"
+        }
       },
       "allOf": [
         {
-          "if": { "properties": { "type": { "const": "goto" } }, "required": ["type"] },
+          "if": {
+            "properties": {
+              "type": {
+                "const": "goto"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "then": {
             "anyOf": [
-              { "required": ["url"] },
-              { "required": ["path"] }
-            ]
-          }
-        },
-        {
-          "if": { "properties": { "type": { "const": "fill" } }, "required": ["type"] },
-          "then": {
-            "allOf": [
               {
-                "anyOf": [
-                  { "required": ["target"] },
-                  { "required": ["selector"] }
-                ]
-              },
-              { "required": ["value"] }
-            ]
-          }
-        },
-        {
-          "if": { "properties": { "type": { "const": "click" } }, "required": ["type"] },
-          "then": {
-            "anyOf": [
-              { "required": ["target"] },
-              { "required": ["selector"] }
-            ]
-          }
-        },
-        {
-          "if": { "properties": { "type": { "const": "select" } }, "required": ["type"] },
-          "then": {
-            "allOf": [
-              {
-                "anyOf": [
-                  { "required": ["target"] },
-                  { "required": ["selector"] }
+                "required": [
+                  "url"
                 ]
               },
               {
-                "anyOf": [
-                  { "required": ["value"] },
-                  { "required": ["label"] },
-                  { "required": ["values"] }
+                "required": [
+                  "path"
                 ]
               }
             ]
           }
         },
         {
-          "if": { "properties": { "type": { "const": "wait" } }, "required": ["type"] },
+          "if": {
+            "properties": {
+              "type": {
+                "const": "fill"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "then": {
-            "anyOf": [
-              { "required": ["ms"] },
-              { "required": ["url"] },
-              { "required": ["target"] },
-              { "required": ["selector"] }
+            "allOf": [
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "target"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "selector"
+                    ]
+                  }
+                ]
+              },
+              {
+                "required": [
+                  "value"
+                ]
+              }
             ]
           }
         },
         {
-          "if": { "properties": { "type": { "const": "press" } }, "required": ["type"] },
-          "then": { "required": ["key"] }
-        },
-        {
-          "if": { "properties": { "type": { "const": "assertText" } }, "required": ["type"] },
+          "if": {
+            "properties": {
+              "type": {
+                "const": "click"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "then": {
             "anyOf": [
-              { "required": ["text"] },
-              { "required": ["expected"] },
-              { "required": ["contains"] },
-              { "required": ["equals"] },
-              { "required": ["notContains"] }
+              {
+                "required": [
+                  "target"
+                ]
+              },
+              {
+                "required": [
+                  "selector"
+                ]
+              }
             ]
           }
         },
         {
-          "if": { "properties": { "type": { "const": "assertSelector" } }, "required": ["type"] },
+          "if": {
+            "properties": {
+              "type": {
+                "const": "select"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "target"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "selector"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "value"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "label"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "values"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "wait"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "then": {
             "anyOf": [
-              { "required": ["target"] },
-              { "required": ["selector"] }
+              {
+                "required": [
+                  "ms"
+                ]
+              },
+              {
+                "required": [
+                  "url"
+                ]
+              },
+              {
+                "required": [
+                  "target"
+                ]
+              },
+              {
+                "required": [
+                  "selector"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "press"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "key"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "assertText"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "text"
+                ]
+              },
+              {
+                "required": [
+                  "expected"
+                ]
+              },
+              {
+                "required": [
+                  "contains"
+                ]
+              },
+              {
+                "required": [
+                  "equals"
+                ]
+              },
+              {
+                "required": [
+                  "notContains"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "assertSelector"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "target"
+                ]
+              },
+              {
+                "required": [
+                  "selector"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "fillQueryField"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "label",
+              "value"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "selectQueryOption"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "required": [
+                  "label"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "option"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "openOnly"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "closeDropdown"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "clickText"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "text"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "clickRowButton"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "rowCode",
+              "buttonText"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "extract"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "as"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "assertVar"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "contains"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "equals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "notEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "notContains"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "lengthEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "lengthMin"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "lengthMax"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "everyEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "everyContains"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "orderedEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "regex"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "allMatchRegex"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "notEmpty"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "isEmpty"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "greaterThan"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "greaterOrEqual"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "numEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "numNotEquals"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "everyNotEmpty"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "apiRequest"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "clickDialogButton"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "buttonText"
+                ]
+              },
+              {
+                "required": [
+                  "text"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "fillDateRange"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "setVar"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "name"
             ]
           }
         }
@@ -222,30 +1050,70 @@
     },
     "apiAssertion": {
       "type": "object",
-      "required": ["path"],
+      "required": [
+        "path"
+      ],
       "properties": {
-        "method": { "const": "GET" },
-        "path": { "type": "string", "pattern": "^/api/" },
-        "query": { "type": "object" },
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/api/"
+        },
+        "query": {
+          "type": "object"
+        },
         "expectStatus": {
           "oneOf": [
-            { "type": "integer" },
+            {
+              "type": "integer"
+            },
             {
               "type": "array",
               "minItems": 1,
-              "items": { "type": "integer" }
+              "items": {
+                "type": "integer"
+              }
             }
           ]
         },
         "expectJson": {},
-        "expectContains": { "type": "string" }
+        "expectContains": {
+          "type": "string"
+        },
+        "body": {
+          "oneOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "saveAs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectSuccess": {
+          "type": "boolean"
+        },
+        "expectMessageContains": {
+          "type": "string"
+        }
       },
       "additionalProperties": false
     },
     "dbAssertion": {
       "type": "object",
       "description": "只读数据库断言；schema 仅约束基本结构与 SELECT 前缀，完整只读语义由 review_tc_env.validate_readonly_sql 校验。",
-      "required": ["sql"],
+      "required": [
+        "sql"
+      ],
       "properties": {
         "sql": {
           "type": "string",
@@ -253,22 +1121,100 @@
           "pattern": "^\\s*[Ss][Ee][Ll][Ee][Cc][Tt]\\b",
           "description": "结构上要求以 SELECT 开头；单条 SELECT、禁止注释、写操作、DDL、UNION、锁读、系统库查询与自动补 LIMIT 20 等语义由 review_tc_env.validate_readonly_sql 校验。"
         },
-        "expectRowCount": { "type": "integer", "minimum": 0 },
-        "expectRows": { "type": "integer", "minimum": 0 },
-        "expectMinRows": { "type": "integer", "minimum": 0 },
-        "expectMaxRows": { "type": "integer", "minimum": 0 },
-        "expectFirst": { "type": "object" },
-        "expectContains": { "type": "object" },
-        "expectEmpty": { "type": "boolean" }
+        "expectRowCount": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$"
+            }
+          ]
+        },
+        "expectRows": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$"
+            }
+          ]
+        },
+        "expectMinRows": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$"
+            }
+          ]
+        },
+        "expectMaxRows": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\{\\{[^}]+\\}\\}$"
+            }
+          ]
+        },
+        "expectFirst": {
+          "type": "object"
+        },
+        "expectContains": {
+          "type": "object"
+        },
+        "expectEmpty": {
+          "type": "boolean"
+        }
       },
       "anyOf": [
-        { "required": ["expectRowCount"] },
-        { "required": ["expectRows"] },
-        { "required": ["expectMinRows"] },
-        { "required": ["expectMaxRows"] },
-        { "required": ["expectFirst"] },
-        { "required": ["expectContains"] },
-        { "required": ["expectEmpty"] }
+        {
+          "required": [
+            "expectRowCount"
+          ]
+        },
+        {
+          "required": [
+            "expectRows"
+          ]
+        },
+        {
+          "required": [
+            "expectMinRows"
+          ]
+        },
+        {
+          "required": [
+            "expectMaxRows"
+          ]
+        },
+        {
+          "required": [
+            "expectFirst"
+          ]
+        },
+        {
+          "required": [
+            "expectContains"
+          ]
+        },
+        {
+          "required": [
+            "expectEmpty"
+          ]
+        }
       ],
       "additionalProperties": false
     }

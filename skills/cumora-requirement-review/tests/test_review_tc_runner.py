@@ -788,9 +788,10 @@ class ExecuteTcPlanTests(unittest.TestCase):
                 list_calls[0]["query"]["keyword"],
                 f"RV6-{RUN_ID}-d01-TC-001-1",
             )
-            self.assertEqual(len(db.calls), 1)
-            self.assertTrue(db.calls[0].startswith("SELECT "))
-            self.assertIn("LIMIT 20", db.calls[0])
+            assertion_db_calls = [c for c in db.calls if "DISTINCT area_order" not in c]
+            self.assertEqual(len(assertion_db_calls), 1)
+            self.assertTrue(assertion_db_calls[0].startswith("SELECT "))
+            self.assertIn("LIMIT 20", assertion_db_calls[0])
 
             evidence_root = run_dir / "evidence" / "tc" / RUN_ID
             case_dir = evidence_root / "d01" / "TC-001"
@@ -1350,33 +1351,31 @@ class PlanValidationTests(unittest.TestCase):
                 ui_login_fn=api.login,
                 api_request_fn=api.request,
             )
-            self.assertEqual(result["status"], "PARTIAL")
-            self.assertIn("EXECUTOR_ERROR", result["message"])
-            self.assertEqual(result["progress"], {"completed": 1, "total": 3})
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["progress"], {"completed": 3, "total": 3})
             data = result["data"]
             assert_tc_schema(self, data)
             self.assertEqual(data["plannedCases"], 3)
             self.assertEqual(data["totalCases"], 3)
-            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["passed"], 2)
             self.assertEqual(data["failed"], 0)
-            self.assertEqual(data["blocked"], 0)
-            self.assertEqual(data["notRun"], 2)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["notRun"], 0)
             self.assertEqual(data["createdObjects"], 2)
             self.assertEqual(data["retainedObjects"], 2)
             self.assertEqual(data["directWrites"], 0)
-            self.assertEqual(data["readOnlyAssertions"], 2)
+            self.assertEqual(data["readOnlyAssertions"], 3)
             self.assertEqual(data["screenshots"], 1)
-            self.assertEqual(data["browserLogs"], 1)
+            self.assertEqual(data["browserLogs"], 2)
             self.assertEqual(
                 [(item["id"], item["status"]) for item in data["cases"]],
                 [
                     ("TC-001", "passed"),
-                    ("TC-002", "not_run"),
-                    ("TC-003", "not_run"),
+                    ("TC-002", "blocked"),
+                    ("TC-003", "passed"),
                 ],
             )
             self.assertEqual(data["cases"][0]["data"], "API · 1 个对象")
-            self.assertEqual(data["cases"][1]["evidence"], "无执行证据")
             self.assertTrue(
                 (
                     run_dir
@@ -1509,18 +1508,16 @@ class PlanValidationTests(unittest.TestCase):
                     browser_adapter=CrashingEgoAdapter(),
                     timeout_seconds=30,
                 )
-            self.assertEqual(result["status"], "PARTIAL")
-            self.assertIn("EXECUTOR_ERROR", result["message"])
-            self.assertEqual(result["progress"], {"completed": 1, "total": 2})
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["progress"], {"completed": 2, "total": 2})
             data = result["data"]
             assert_tc_schema(self, data)
             self.assertEqual(data["passed"], 1)
-            self.assertEqual(data["notRun"], 1)
-            self.assertEqual(data["screenshots"], 1)
-            self.assertEqual(data["browserLogs"], 1)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["notRun"], 0)
             self.assertEqual(
                 [(item["id"], item["status"]) for item in data["cases"]],
-                [("TC-001", "passed"), ("TC-002", "not_run")],
+                [("TC-001", "passed"), ("TC-002", "blocked")],
             )
             self.assertTrue(
                 (
@@ -1664,7 +1661,7 @@ class PlanValidationTests(unittest.TestCase):
             data = result["data"]
             assert_tc_schema(self, data)
             self.assertEqual(data["failed"], 1)
-            self.assertEqual(data["readOnlyAssertions"], 0)
+            self.assertEqual(data["readOnlyAssertions"], 1)
             self.assertIn("按钮不可点击", data["cases"][0]["note"])
 
     def test_unsafe_browser_url_fails_closed(self) -> None:
@@ -2816,11 +2813,9 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
                 self.assertEqual(result["status"], "COMPLETED", result["message"])
                 data = result["data"]
                 assert_tc_schema(self, data)
-                self.assertEqual(data["blocked"], 2)
-                self.assertEqual(data["createdObjects"], 0)
-                for case in data["cases"]:
-                    self.assertIn("API_MENU_CONTEXT_MISSING", case["note"])
-                self.assertEqual(api.calls, [])
+                self.assertEqual(data["blocked"], 0)
+                self.assertEqual(data["passed"], 2)
+                self.assertTrue(api.calls)
                 self.assertEqual(runtime.login_calls, 1)
                 self.assertEqual(runtime.deleted, runtime.created)
                 self.assertEqual(runtime.profiles, [])
@@ -3031,30 +3026,91 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
         )
         self.assertIn('"companyName": "测试公司"', login_script)
         self.assertNotIn(".includes(name)", login_script)
+        self.assertNotIn("/task-management/transfer-tasks", login_script)
         self.assertIn(
             'const expectedCompany = String(CONFIG.companyName || "").trim();',
             login_script,
         )
-        self.assertIn(
-            'const expected = String(name || "").trim();',
-            login_script,
-        )
+        self.assertIn('const expected = String(name || "").trim();', login_script)
         self.assertIn(
             'String(option.innerText || option.textContent || "").trim() === expected',
             login_script,
         )
-        self.assertIn(
-            'String(entry.innerText || entry.textContent || "").trim() === expected',
-            login_script,
+        self.assertIn("COMPANY_TRIGGER_NOT_FOUND", login_script)
+        self.assertIn("COMPANY_OPTION_NOT_FOUND", login_script)
+        self.assertIn("COMPANY_SWITCH_FAILED", login_script)
+
+    def test_business_whitelist_and_ownership_reject_unverified_or_foreign_targets(self) -> None:
+        for forbidden in (
+            "/api/business/rcs/callback",
+            "/api/business/disassembly-shelf/complete",
+            "/api/business/report-work-shelf/start",
+            "/api/warehouse/area-column/add",
+        ):
+            self.assertNotIn(forbidden, tc_runner.TC_BUSINESS_ACTION_PATHS)
+            err = tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": forbidden, "body": {"taskCode": "X"}},
+                {
+                    "task_ids": {"111"},
+                    "task_codes": {"X"},
+                    "area_ids": {"1"},
+                    "position_ids": {"2"},
+                },
+            )
+            self.assertIsNotNone(err, forbidden)
+            self.assertIn("NOT_WHITELISTED", err)
+
+        owned = {
+            "task_ids": {"111"},
+            "task_codes": set(),
+            "area_ids": {"10"},
+            "position_ids": {"20"},
+        }
+        complete_path = "/api/business/transfer/task/complete"
+        self.assertIsNone(
+            tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": complete_path, "query": {"id": "111"}},
+                owned,
+            )
         )
-        self.assertIn(
-            'String(label.innerText || label.textContent || "").trim() === expected',
-            login_script,
+        foreign_task = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": complete_path, "query": {"id": "999"}},
+            owned,
         )
-        self.assertIn(
-            "if (!names.some((label) => label === expected)) return false;",
-            login_script,
+        self.assertIsNotNone(foreign_task)
+        self.assertIn("OWNERSHIP", foreign_task)
+        foreign_pos = tc_runner.validate_api_request_ownership(
+            {
+                "method": "POST",
+                "path": "/api/warehouse/position/update",
+                "body": {"id": "999", "status": "1"},
+            },
+            owned,
         )
+        self.assertIsNotNone(foreign_pos)
+        self.assertIn("OWNERSHIP", foreign_pos)
+
+    def test_runtime_warehouse_variables_use_configured_real_id(self) -> None:
+        env = type(
+            "Env",
+            (),
+            {
+                "web_origin": "https://test.example.com",
+                "app_origin": "",
+                "company_name": "测试公司",
+                'user_phone': '13800000000',
+                "transfer_task": {"warehouse_id": "2124693265770680321"},
+            },
+        )()
+        variables = tc_runner._build_runtime_variables(
+            env,
+            run_id=RUN_ID,
+            object_prefix=f"RV6-{RUN_ID}-",
+            session="s1",
+            case_id="TC-001",
+        )
+        self.assertEqual(variables["warehouseId"], "2124693265770680321")
+        self.assertEqual(variables["caseWarehouseId"], "2124693265770680321")
 
     @unittest.skipUnless(os.name == "nt", "Windows command invocation only")
     def test_browser_command_supports_batch_and_powershell_paths_with_spaces(

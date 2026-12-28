@@ -22,6 +22,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -34,13 +35,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from review_api_caps import discover_api_capabilities, verify_capability_manifest
+from review_api_caps import (
+    TC_BUSINESS_ACTION_PATHS,
+    TC_QUERY_POST_PATHS,
+    discover_api_capabilities,
+    verify_capability_manifest,
+)
 from review_common import (
     ReviewError,
     command_for_subprocess,
     read_json,
     review_time_for_zone,
     sha256_file,
+    tc_evidence_case_dirname,
+    tc_evidence_relative_path,
     write_json,
     write_text,
 )
@@ -90,9 +98,19 @@ SUPPORTED_BROWSER_ACTIONS = frozenset(
         "screenshot",
         "assertText",
         "assertSelector",
+        "fillQueryField",
+        "selectQueryOption",
+        "clickText",
+        "clickRowButton",
+        "extract",
+        "assertVar",
+        "apiRequest",
+        "setVar",
+        "clickDialogButton",
+        "fillDateRange",
     }
 )
-BROWSER_ASSERTION_ACTIONS = frozenset({"assertText", "assertSelector"})
+BROWSER_ASSERTION_ACTIONS = frozenset({"assertText", "assertSelector", "assertVar"})
 ACTION_TYPE_BY_LOWER = {name.lower(): name for name in SUPPORTED_BROWSER_ACTIONS}
 DB_EXPECTATION_KEYS = frozenset(
     {
@@ -114,9 +132,65 @@ FORBIDDEN_FIXTURE_FIELDS = frozenset(
         "createby",
         "createname",
         "createtime",
+        "createuser",
         "updateby",
         "updatename",
         "updatetime",
+        "updateuser",
+    }
+)
+VAR_ASSERTION_KEYS = frozenset(
+    {
+        "equals",
+        "notEquals",
+        "contains",
+        "notContains",
+        "lengthEquals",
+        "lengthMin",
+        "lengthMax",
+        "everyEquals",
+        "everyContains",
+        "orderedEquals",
+        "regex",
+        "allMatchRegex",
+        "notEmpty",
+        "isEmpty",
+        "greaterThan",
+        "greaterOrEqual",
+        "numEquals",
+        "numNotEquals",
+        "everyNotEmpty",
+    }
+)
+EXTRACT_MODES = frozenset(
+    {
+        "text",
+        "texts",
+        "headers",
+        "rows",
+        "rowCells",
+        "detailRows",
+        "detailHeaders",
+        "detailMap",
+        "rowButtons",
+        "rowButtonClasses",
+        "formItemMap",
+        "detailMap",
+        "sections",
+        "collapseSections",
+        "queryLabels",
+        "queryValues",
+        "colValues",
+        "activeTabLabels",
+        "dropdownOptions",
+        "paginationTotal",
+        "toasts",
+        "toastClasses",
+        "url",
+        "value",
+        "count",
+        "visibleButtonTexts",
+        "formLabels",
     }
 )
 
@@ -278,6 +352,116 @@ def validate_browser_action(action: Any) -> None:
         state = action.get("state", "visible")
         if state not in SAFE_WAIT_STATES:
             raise PlanValidationError(f"assertSelector.state 无效: {state!r}")
+    elif kind == "fillQueryField":
+        if not isinstance(action.get("label"), str) or not action.get("label", "").strip():
+            raise PlanValidationError("fillQueryField 需要非空 label")
+        if "value" not in action:
+            raise PlanValidationError("fillQueryField 需要 value")
+    elif kind == "selectQueryOption":
+        if not isinstance(action.get("label"), str) or not action.get("label", "").strip():
+            raise PlanValidationError("selectQueryOption 需要非空 label")
+        if not action.get("openOnly") and action.get("option") is None and not action.get("closeDropdown"):
+            raise PlanValidationError("selectQueryOption 需要 option（或 openOnly/closeDropdown）")
+        if "as" in action and (
+            not isinstance(action.get("as"), str) or not str(action.get("as")).strip()
+        ):
+            raise PlanValidationError("selectQueryOption.as 必须是非空字符串")
+    elif kind == "clickText":
+        if not isinstance(action.get("text"), str) or not action.get("text", "").strip():
+            raise PlanValidationError("clickText 需要非空 text")
+    elif kind == "clickRowButton":
+        if not isinstance(action.get("rowCode"), str) or not action.get("rowCode", "").strip():
+            raise PlanValidationError("clickRowButton 需要非空 rowCode")
+        if not isinstance(action.get("buttonText"), str) or not action.get("buttonText", "").strip():
+            raise PlanValidationError("clickRowButton 需要非空 buttonText")
+        for key in ("codeColumn", "saveAs"):
+            if key in action and (
+                not isinstance(action.get(key), str) or not str(action.get(key)).strip()
+            ):
+                raise PlanValidationError(f"clickRowButton.{key} 必须是非空字符串")
+        for key in ("confirm", "expectDialog"):
+            if key in action and not isinstance(action.get(key), bool):
+                raise PlanValidationError(f"clickRowButton.{key} 必须是布尔值")
+    elif kind == "extract":
+        if not isinstance(action.get("as"), str) or not str(action.get("as")).strip():
+            raise PlanValidationError("extract 需要非空 as 变量名")
+        mode = str(action.get("mode") or "text")
+        if mode not in EXTRACT_MODES:
+            raise PlanValidationError(f"extract.mode 不支持: {mode!r}")
+        if mode in {"rowButtons", "rowButtonClasses", "rowCells"} and not action.get("rowCode"):
+            raise PlanValidationError(f"extract mode={mode} 需要 rowCode")
+        if mode == "colValues" and not (action.get("target") or action.get("column") or action.get("scope")):
+            raise PlanValidationError("extract mode=colValues 需要 target/column/scope 指定列名")
+    elif kind == "clickDialogButton":
+        btn_text = action.get("buttonText") or action.get("text")
+        if not isinstance(btn_text, str) or not btn_text.strip():
+            raise PlanValidationError("clickDialogButton 需要非空 buttonText")
+    elif kind == "fillDateRange":
+        val = action.get("value")
+        if not isinstance(val, list) or len(val) < 2:
+            raise PlanValidationError("fillDateRange 需要长度为 2 的日期数组")
+    elif kind == "setVar":
+        if not isinstance(action.get("name"), str) or not action.get("name", "").strip():
+            raise PlanValidationError("setVar 需要非空 name")
+    elif kind == "assertVar":
+        if not isinstance(action.get("name"), str) or not action.get("name", "").strip():
+            raise PlanValidationError("assertVar 需要非空 name")
+        if "field" in action and (
+            not isinstance(action.get("field"), str) or not str(action.get("field")).strip()
+        ):
+            raise PlanValidationError("assertVar.field 必须是非空字符串")
+        if not any(key in action for key in VAR_ASSERTION_KEYS):
+            raise PlanValidationError(
+                "assertVar 至少需要一个断言条件: " + ", ".join(sorted(VAR_ASSERTION_KEYS))
+            )
+        if "notEmpty" in action and not isinstance(action.get("notEmpty"), bool):
+            raise PlanValidationError("assertVar.notEmpty 必须是布尔值")
+        if "isEmpty" in action and not isinstance(action.get("isEmpty"), bool):
+            raise PlanValidationError("assertVar.isEmpty 必须是布尔值")
+        for key in ("regex", "allMatchRegex"):
+            if key in action:
+                try:
+                    re.compile(str(action[key]))
+                except re.error as exc:
+                    raise PlanValidationError(f"assertVar.{key} 正则无效: {exc}") from exc
+    elif kind == "apiRequest":
+        method = str(action.get("method") or "POST").upper()
+        if method not in {"GET", "POST"}:
+            raise PlanValidationError(f"apiRequest.method 只允许 GET/POST: {method}")
+        path = action.get("path")
+        if not isinstance(path, str) or not path.startswith("/api/") or ".." in path:
+            raise PlanValidationError("apiRequest.path 必须是以 /api/ 开头的相对路径")
+        for key in ("query", "body"):
+            if key in action and action[key] is not None and not isinstance(
+                action[key], (Mapping, list)
+            ):
+                raise PlanValidationError(f"apiRequest.{key} 必须是对象或数组")
+        if "query" in action and action["query"] is not None and not isinstance(action["query"], Mapping):
+            raise PlanValidationError("apiRequest.query 必须是对象")
+        if "requests" in action:
+            reqs = action["requests"]
+            if not isinstance(reqs, list) or not reqs or len(reqs) > 10:
+                raise PlanValidationError("apiRequest.requests 必须是 1..10 个元素的数组")
+            for item in reqs:
+                if not isinstance(item, Mapping):
+                    raise PlanValidationError("apiRequest.requests 元素必须是对象")
+                if "query" in item and item["query"] is not None and not isinstance(item["query"], Mapping):
+                    raise PlanValidationError("apiRequest.requests[].query 必须是对象")
+                if "body" in item and item["body"] is not None and not isinstance(item["body"], (Mapping, list)):
+                    raise PlanValidationError("apiRequest.requests[].body 必须是对象或数组")
+        if "concurrency" in action:
+            conc = action["concurrency"]
+            if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
+                raise PlanValidationError("apiRequest.concurrency 必须是 1..10 的整数")
+        if "expectBusinessError" in action and not isinstance(action.get("expectBusinessError"), bool):
+            raise PlanValidationError("apiRequest.expectBusinessError 必须是布尔值")
+        if "expectBusinessErrorCode" in action and not isinstance(action.get("expectBusinessErrorCode"), bool):
+            raise PlanValidationError("apiRequest.expectBusinessErrorCode 必须是布尔值")
+        for key in ("saveAs",):
+            if key in action and (
+                not isinstance(action.get(key), str) or not str(action.get(key)).strip()
+            ):
+                raise PlanValidationError(f"apiRequest.{key} 必须是非空字符串")
 
 
 def _fixture_capability_id(fixture: Mapping[str, Any]) -> str:
@@ -303,23 +487,60 @@ def _is_forbidden_fixture_field(name: Any) -> bool:
     if not normalized:
         return False
     return normalized in FORBIDDEN_FIXTURE_FIELDS or normalized.startswith(
-        ("create", "created", "update", "updated")
+        ("created", "updated")
     )
 
 
-def _forbidden_fixture_fields(value: Any, path: str = "") -> list[str]:
+def _forbidden_fixture_fields(
+    value: Any,
+    path: str = "",
+    *,
+    allow_body_id: bool = False,
+    allow_query_id: bool = False,
+) -> list[str]:
     forbidden: list[str] = []
     if isinstance(value, Mapping):
         for key, item in value.items():
             child_path = f"{path}.{key}" if path else str(key)
-            if _is_forbidden_fixture_field(key):
+            norm_key = _normalize_field_name(key)
+            if allow_body_id and norm_key == "id" and path == "body":
+                continue
+            if allow_query_id and norm_key == "id" and path == "query":
+                continue
+            if _is_forbidden_fixture_field(key) or (
+                allow_body_id and path != "body" and norm_key == "id" and path != "query"
+            ):
                 forbidden.append(child_path)
                 continue
-            forbidden.extend(_forbidden_fixture_fields(item, child_path))
+            forbidden.extend(
+                _forbidden_fixture_fields(
+                    item,
+                    child_path,
+                    allow_body_id=allow_body_id,
+                    allow_query_id=allow_query_id,
+                )
+            )
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            forbidden.extend(_forbidden_fixture_fields(item, f"{path}[{index}]"))
+            forbidden.extend(
+                _forbidden_fixture_fields(
+                    item,
+                    f"{path}[{index}]",
+                    allow_body_id=allow_body_id,
+                    allow_query_id=allow_query_id,
+                )
+            )
     return forbidden
+
+
+def _fixture_path_hint(fixture: Mapping[str, Any]) -> str:
+    path = str(fixture.get("path") or "").strip()
+    if path:
+        return path
+    cap = _fixture_capability_id(fixture)
+    if " " in cap:
+        return cap.split(" ", 1)[1].strip()
+    return ""
 
 
 def validate_fixture(fixture: Any) -> None:
@@ -329,12 +550,23 @@ def validate_fixture(fixture: Any) -> None:
         raise PlanValidationError("fixture 需要 capability 或 method+path")
     body = fixture.get("body")
     query = fixture.get("query")
-    if body is not None and not isinstance(body, Mapping):
-        raise PlanValidationError("fixture.body 必须是对象")
+    if body is not None and not isinstance(body, (Mapping, list)):
+        raise PlanValidationError("fixture.body 必须是对象或数组")
     if query is not None and not isinstance(query, Mapping):
         raise PlanValidationError("fixture.query 必须是对象")
-    forbidden = _forbidden_fixture_fields(body, "body") + _forbidden_fixture_fields(
-        query, "query"
+    path_hint = _fixture_path_hint(fixture)
+    is_update = path_hint.endswith(("/area/update", "/position/update"))
+    is_action = path_hint in {
+        p for p, intent in TC_BUSINESS_ACTION_PATHS.items() if intent != "create"
+    } or path_hint in TC_QUERY_POST_PATHS
+    forbidden = _forbidden_fixture_fields(
+        body, "body", allow_body_id=is_update
+    ) + _forbidden_fixture_fields(
+        query,
+        "query",
+        allow_query_id=path_hint in {
+            p for p, intent in TC_BUSINESS_ACTION_PATHS.items() if intent != "create"
+        },
     )
     if forbidden:
         raise PlanValidationError(
@@ -342,17 +574,21 @@ def validate_fixture(fixture: Any) -> None:
         )
     if not body and not query:
         raise PlanValidationError("fixture 至少需要非空 body 或 query")
+    if "prelude" in fixture and not isinstance(fixture.get("prelude"), bool):
+        raise PlanValidationError("fixture.prelude 必须是布尔值")
     alias = fixture.get("alias")
     if alias is not None and (not isinstance(alias, str) or not alias.strip()):
         raise PlanValidationError("fixture.alias 必须是非空字符串")
+    if is_action and path_hint in TC_QUERY_POST_PATHS:
+        raise PlanValidationError("只读查询接口不能作为 fixture，请使用 apiAssertions 或 apiRequest")
 
 
 def validate_api_assertion(assertion: Any) -> None:
     if not isinstance(assertion, Mapping):
         raise PlanValidationError("apiAssertions 项必须是对象")
     method = str(assertion.get("method") or "GET").upper()
-    if method != "GET":
-        raise PlanValidationError(f"API 只读断言方法只允许 GET: {method}")
+    if method not in {"GET", "POST"}:
+        raise PlanValidationError(f"API 只读断言方法只允许 GET/POST: {method}")
     path = assertion.get("path")
     if not isinstance(path, str) or not path.startswith("/api/"):
         raise PlanValidationError("API 断言 path 必须以 /api/ 开头")
@@ -360,8 +596,15 @@ def validate_api_assertion(assertion: Any) -> None:
         raise PlanValidationError("API 断言 path 无效")
     if "query" in assertion and not isinstance(assertion.get("query"), Mapping):
         raise PlanValidationError("API 断言 query 必须是对象")
-    if "body" in assertion:
+    if "body" in assertion and body_is_present(assertion):
+        if method != "POST" or path not in TC_QUERY_POST_PATHS:
+            raise PlanValidationError("API 只读断言仅白名单查询 POST 可携带 body")
+        if not isinstance(assertion.get("body"), (Mapping, list)):
+            raise PlanValidationError("API 断言 body 必须是对象或数组")
+    elif "body" in assertion and assertion.get("body") is not None and method != "POST":
         raise PlanValidationError("API 只读断言不能携带 body")
+    if method == "POST" and path not in TC_QUERY_POST_PATHS:
+        raise PlanValidationError(f"API 只读断言 POST 路径不在只读白名单内: {path}")
     status = assertion.get("expectStatus")
     if status is not None:
         values = status if isinstance(status, list) else [status]
@@ -373,6 +616,18 @@ def validate_api_assertion(assertion: Any) -> None:
         assertion.get("expectContains"), str
     ):
         raise PlanValidationError("API 断言 expectContains 必须是字符串")
+    if "expectSuccess" in assertion and not isinstance(assertion.get("expectSuccess"), bool):
+        raise PlanValidationError("API 断言 expectSuccess 必须是布尔值")
+    if "expectMessageContains" in assertion and not isinstance(assertion.get("expectMessageContains"), str):
+        raise PlanValidationError("API 断言 expectMessageContains 必须是字符串")
+    if "saveAs" in assertion and (
+        not isinstance(assertion.get("saveAs"), str) or not str(assertion.get("saveAs")).strip()
+    ):
+        raise PlanValidationError("API 断言 saveAs 必须是非空字符串")
+
+
+def body_is_present(assertion: Mapping[str, Any]) -> bool:
+    return "body" in assertion and assertion.get("body") not in (None, {})
 
 
 def validate_db_assertion(assertion: Any) -> None:
@@ -393,7 +648,13 @@ def validate_db_assertion(assertion: Any) -> None:
     for key in ("expectRowCount", "expectRows", "expectMinRows", "expectMaxRows"):
         if key in assertion:
             value = assertion.get(key)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            is_int_template = (
+                isinstance(value, str)
+                and bool(TEMPLATE_RE.fullmatch(value.strip()))
+            )
+            if isinstance(value, bool) or (
+                not isinstance(value, int) and not is_int_template
+            ) or (isinstance(value, int) and value < 0):
                 raise PlanValidationError(f"DB 断言 {key} 必须是非负整数")
     for key in ("expectFirst", "expectContains"):
         if key in assertion and not isinstance(assertion.get(key), Mapping):
@@ -477,6 +738,8 @@ def _validate_case_actions(
         errors.append(f"PLAN_INVALID: {label}.blockedReason 必须是字符串")
     if "dataSummary" in case and not isinstance(case.get("dataSummary"), str):
         errors.append(f"PLAN_INVALID: {label}.dataSummary 必须是字符串")
+    if "note" in case and not isinstance(case.get("note"), str):
+        errors.append(f"PLAN_INVALID: {label}.note 必须是字符串")
     if not browser and not str(blocked_reason or "").strip():
         errors.append(
             f"PLAN_ACTION_INVALID: {label} 缺少 browser 动作且无 blockedReason"
@@ -771,16 +1034,24 @@ def _valid_allowed_capability(item: Any) -> bool:
         return False
     if item.get("allowed") is not True or item.get("corroborated") is not True:
         return False
-    if item.get("intent") != "create":
+    intent = item.get("intent")
+    if intent not in {"create", "business_action"}:
         return False
     reasons = item.get("reasons")
     if not isinstance(reasons, list) or reasons:
         return False
     fields = item.get("fields")
-    if not isinstance(fields, list) or not fields:
-        return False
     query_fields = item.get("queryFields", [])
+    if not isinstance(fields, list):
+        return False
+    is_whitelist_action = item.get("whitelist") == "business_action" or (
+        item.get("path") in TC_BUSINESS_ACTION_PATHS and intent == "business_action"
+    )
+    if not fields and not query_fields and not is_whitelist_action:
+        return False
     if not isinstance(query_fields, list):
+        return False
+    if intent == "create" and not fields:
         return False
     for field in [*fields, *query_fields]:
         if not isinstance(field, Mapping):
@@ -851,14 +1122,29 @@ def normalize_capability_set(capabilities: Any) -> CapabilitySet:
 
 
 def _lookup_variable(name: str, variables: Mapping[str, Any]) -> tuple[bool, Any]:
+    if name == "nextBizId" and isinstance(variables, dict):
+        base_val = variables.get("bizId")
+        next_val = (int(base_val) if isinstance(base_val, (int, str)) and str(base_val).lstrip("-").isdigit() else 0) + 1
+        variables["bizId"] = next_val
+        variables.setdefault("vars", {})["bizId"] = next_val
+        return True, next_val
     if name in variables:
         return True, variables[name]
     parts = name.split(".")
-    current: Any = variables
+    if parts and parts[0] == "vars" and isinstance(variables.get("vars"), Mapping):
+        current: Any = variables["vars"]
+        parts = parts[1:]
+    else:
+        current = variables
     for part in parts:
         if isinstance(current, Mapping) and part in current:
             current = current[part]
             continue
+        if isinstance(current, (list, tuple)) and re.fullmatch(r"\d+", part):
+            idx = int(part)
+            if 0 <= idx < len(current):
+                current = current[idx]
+                continue
         return False, None
     return True, current
 
@@ -928,7 +1214,7 @@ def _plan_requires_app(plan: Mapping[str, Any]) -> bool:
     for case in plan.get("cases") or []:
         if not isinstance(case, Mapping):
             continue
-        for step in case.get("browserActions") or case.get("actions") or []:
+        for step in case.get("browser") or case.get("browserActions") or case.get("actions") or []:
             if isinstance(step, Mapping) and str(step.get("origin") or "").lower() == "app":
                 return True
     return False
@@ -1097,7 +1383,487 @@ def normalize_browser_action(
         normalized["target"] = resolve_templates(target, variables)
         normalized["state"] = str(action.get("state") or "visible")
         normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "fillQueryField":
+        normalized["label"] = str(resolve_templates(action["label"], variables))
+        value = resolve_templates(action.get("value"), variables)
+        if isinstance(value, list):
+            normalized["value"] = [_stringify_template(v) for v in value]
+        else:
+            normalized["value"] = _stringify_template(value)
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "selectQueryOption":
+        normalized["label"] = str(resolve_templates(action["label"], variables))
+        if "option" in action:
+            opt = resolve_templates(action["option"], variables)
+            normalized["option"] = _stringify_template(opt) if opt is not None else ""
+        normalized["openOnly"] = bool(action.get("openOnly") is True)
+        normalized["closeDropdown"] = bool(action.get("closeDropdown") is True)
+        if action.get("as"):
+            normalized["as"] = str(action["as"])
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "clickDialogButton":
+        normalized["buttonText"] = str(resolve_templates(action.get("buttonText") or action.get("text") or "", variables))
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "fillDateRange":
+        normalized["label"] = str(resolve_templates(action.get("label") or "创建日期", variables))
+        val = resolve_templates(action.get("value"), variables)
+        normalized["value"] = [str(val[0]), str(val[1])]
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "clickText":
+        normalized["text"] = str(resolve_templates(action["text"], variables))
+        if action.get("scope"):
+            normalized["scope"] = str(action["scope"])
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "clickRowButton":
+        normalized["rowCode"] = str(resolve_templates(action["rowCode"], variables))
+        normalized["buttonText"] = str(resolve_templates(action["buttonText"], variables))
+        if action.get("codeColumn"):
+            normalized["codeColumn"] = str(action["codeColumn"])
+        if "confirm" in action:
+            normalized["confirm"] = bool(action["confirm"])
+        if "expectDialog" in action:
+            normalized["expectDialog"] = bool(action["expectDialog"])
+        if action.get("saveAs"):
+            normalized["saveAs"] = str(action["saveAs"])
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "extract":
+        normalized["as"] = str(action["as"])
+        normalized["mode"] = str(action.get("mode") or "text")
+        if target:
+            normalized["target"] = resolve_templates(target, variables)
+        if action.get("rowCode") is not None:
+            normalized["rowCode"] = str(resolve_templates(action["rowCode"], variables))
+        if action.get("codeColumn"):
+            normalized["codeColumn"] = str(action["codeColumn"])
+        if action.get("scope"):
+            normalized["scope"] = str(resolve_templates(action["scope"], variables))
+        if action.get("column"):
+            normalized["column"] = str(resolve_templates(action["column"], variables))
+        normalized["timeout"] = _timeout_ms(action, timeout_ms)
+    elif kind == "setVar":
+        normalized["name"] = str(action["name"])
+        if "value" in action:
+            normalized["value"] = resolve_templates(action["value"], variables)
+        elif action.get("from"):
+            src_name = str(action["from"])
+            fnd, val = _lookup_variable(src_name, variables)
+            normalized["value"] = val if fnd else None
+        normalized["fromExpr"] = str(action["from"]) if action.get("from") else ""
+    elif kind == "assertVar":
+        normalized["name"] = str(action["name"])
+        if "field" in action:
+            normalized["field"] = str(action["field"])
+        for key in VAR_ASSERTION_KEYS:
+            if key in action:
+                val = resolve_templates(action[key], variables)
+                if key in ("numEquals", "numNotEquals") and isinstance(val, str):
+                    m_delta = re.fullmatch(r"([+-]\d+(?:\.\d+)?)", val.strip())
+                    if m_delta and action.get("base"):
+                        bfound, bval = _lookup_variable(str(action["base"]), variables)
+                        try:
+                            bnum = float(bval)
+                            val = bnum + float(m_delta.group(1))
+                        except (TypeError, ValueError):
+                            pass
+                normalized[key] = val
+        if action.get("note"):
+            normalized["note"] = str(action["note"])
+        if action.get("allowMissing") is True:
+            normalized["allowMissing"] = True
+    elif kind == "apiRequest":
+        method = str(action.get("method") or "POST").upper()
+        normalized["method"] = method
+        normalized["path"] = str(resolve_templates(action["path"], variables))
+        if "query" in action and action["query"] is not None:
+            normalized["query"] = resolve_templates(action["query"], variables)
+        if "body" in action and action["body"] is not None:
+            normalized["body"] = resolve_templates(action["body"], variables)
+        if "requests" in action:
+            normalized["requests"] = resolve_templates(action["requests"], variables)
+        if "concurrency" in action:
+            normalized["concurrency"] = int(action["concurrency"])
+        if action.get("saveAs"):
+            normalized["saveAs"] = str(action["saveAs"])
+        if action.get("expectBusinessError") is True:
+            normalized["expectBusinessError"] = True
+            if action.get("expectBusinessErrorCode") is False:
+                normalized["expectBusinessErrorCode"] = False
+        normalized["timeout"] = min(_timeout_ms(action, timeout_ms), max(1000, timeout_ms))
     return normalized
+
+
+def _new_owned_registry() -> dict[str, set[str]]:
+    return {
+        "task_ids": set(),
+        "task_codes": set(),
+        "source_ids": set(),
+        "source_codes": set(),
+        "area_ids": set(),
+        "position_ids": set(),
+        "container_ids": set(),
+        "storage_ids": set(),
+        "owned_area_ids": set(),
+        "owned_position_ids": set(),
+    }
+
+
+def _store_variable(variables: dict[str, Any], name: str, value: Any) -> None:
+    variables[name] = value
+    if "." not in name:
+        variables.setdefault("vars", {})[name] = value
+
+
+def _register_storage_ids(payload: Any, owned: dict[str, set[str]]) -> None:
+    candidates: list[Any] = []
+    if isinstance(payload, Mapping):
+        data = payload.get("data")
+        if isinstance(data, list):
+            candidates.extend(data)
+        elif isinstance(data, Mapping):
+            candidates.append(data)
+    elif isinstance(payload, list):
+        candidates.extend(payload)
+    for item in candidates:
+        if isinstance(item, Mapping):
+            sid = item.get("storageId") or item.get("storage_id")
+            if sid is not None and str(sid).strip():
+                owned["storage_ids"].add(str(sid).strip())
+
+
+
+def _register_owned_descendant_tasks(payload: Any, owned: dict[str, set[str]]) -> None:
+    records: list[Any] = []
+    if isinstance(payload, Mapping):
+        data = payload.get("data")
+        if isinstance(data, Mapping):
+            for key in ("records", "list", "rows"):
+                if isinstance(data.get(key), list):
+                    records.extend(data.get(key) or [])
+                    break
+            else:
+                records.append(data)
+        elif isinstance(data, list):
+            records.extend(data)
+        if isinstance(payload.get("body"), Mapping) or isinstance(payload.get("body"), list):
+            _register_owned_descendant_tasks(payload.get("body"), owned)
+    elif isinstance(payload, list):
+        records.extend(payload)
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        rid = str(rec.get("id") or "").strip()
+        rcode = str(rec.get("code") or rec.get("taskCode") or "").strip()
+        src_code = str(rec.get("sourceBusinessCode") or "").strip()
+        src_id = str(rec.get("sourceBusinessId") or "").strip()
+        linked = (
+            (src_code and src_code in owned["task_codes"])
+            or (src_id and src_id in owned["task_ids"])
+            or (rcode and rcode in owned["task_codes"])
+            or (src_code and src_code in owned.get("source_codes", set()))
+            or (src_id and src_id in owned.get("source_ids", set()))
+        )
+        if linked:
+            if rid:
+                owned["task_ids"].add(rid)
+            if rcode:
+                owned["task_codes"].add(rcode)
+
+
+def _register_owned_create_sources(
+    action: Mapping[str, Any],
+    owned: dict[str, set[str]],
+) -> None:
+    path = str(action.get("path") or "")
+    if not path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")):
+        return
+    bodies: list[Any] = []
+    if isinstance(action.get("body"), list):
+        bodies.extend(action["body"])
+    elif isinstance(action.get("body"), Mapping):
+        bodies.append(action["body"])
+    for item in action.get("requests") or []:
+        if isinstance(item, Mapping) and isinstance(item.get("body"), Mapping):
+            bodies.append(item["body"])
+    for item in bodies:
+        if not isinstance(item, Mapping):
+            continue
+        src_id = item.get("sourceBusinessId")
+        src_code = item.get("sourceBusinessCode")
+        if src_id is not None and str(src_id).strip():
+            owned.setdefault("source_ids", set()).add(str(src_id).strip())
+        if src_code is not None and str(src_code).strip():
+            owned.setdefault("source_codes", set()).add(str(src_code).strip())
+
+def _short_value(value: Any, limit: int = 500) -> str:
+    try:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(value)
+    if len(text) > limit:
+        return text[:limit] + f"...(共{len(text)}字符)"
+    return text
+
+
+def _loose_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected or actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return actual == expected
+    if actual is None or expected is None:
+        return actual is expected or (actual in (None, "") and expected in (None, ""))
+    return actual == expected or str(actual) == str(expected)
+
+
+def evaluate_var_assertion(
+    found: bool,
+    raw_actual: Any,
+    assertion: Mapping[str, Any],
+) -> tuple[bool, Any, str]:
+    name = str(assertion.get("name") or "")
+    if not found:
+        if assertion.get("allowMissing") is True:
+            return True, None, ""
+        return False, None, f"assertVar 变量不存在: {name}"
+    actual = raw_actual
+    field = assertion.get("field")
+    if field:
+        def project(source: Any, dotted: str) -> Any:
+            cur: Any = source
+            for part in str(dotted).split("."):
+                if isinstance(cur, Mapping) and part in cur:
+                    cur = cur[part]
+                elif isinstance(cur, (list, tuple)) and re.fullmatch(r"\d+", part):
+                    idx = int(part)
+                    cur = cur[idx] if 0 <= idx < len(cur) else None
+                else:
+                    return None
+            return cur
+
+        if isinstance(actual, list):
+            actual = [project(item, str(field)) for item in actual]
+        else:
+            actual = project(actual, str(field))
+
+    failures: list[str] = []
+
+    def eq(a: Any, b: Any) -> bool:
+        if isinstance(a, list) and isinstance(b, list):
+            return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
+        return _loose_equal(a, b)
+
+    def contains(actual_val: Any, needle: Any) -> bool:
+        if isinstance(actual_val, str):
+            return str(needle) in actual_val
+        if isinstance(actual_val, list):
+            return any(eq(item, needle) or (isinstance(item, str) and str(needle) in item) for item in actual_val)
+        if isinstance(actual_val, Mapping):
+            return str(needle) in json.dumps(actual_val, ensure_ascii=False)
+        return str(needle) in str(actual_val)
+
+    if "equals" in assertion and not eq(actual, assertion["equals"]):
+        failures.append("equals 不相等")
+    if "notEquals" in assertion and eq(actual, assertion["notEquals"]):
+        failures.append("notEquals 相等")
+    if "contains" in assertion and not contains(actual, assertion["contains"]):
+        failures.append("contains 未命中")
+    if "notContains" in assertion and contains(actual, assertion["notContains"]):
+        failures.append("notContains 命中了禁止内容")
+    if "lengthEquals" in assertion:
+        try:
+            if len(actual) != int(assertion["lengthEquals"]):
+                failures.append("lengthEquals 不满足")
+        except TypeError:
+            failures.append(f"变量无长度（{type(actual).__name__}）")
+    if "lengthMin" in assertion:
+        try:
+            if len(actual) < int(assertion["lengthMin"]):
+                failures.append(f"长度小于 lengthMin={assertion['lengthMin']}")
+        except TypeError:
+            failures.append(f"变量无长度（{type(actual).__name__}）")
+    if "lengthMax" in assertion:
+        try:
+            if len(actual) > int(assertion["lengthMax"]):
+                failures.append(f"长度大于 lengthMax={assertion['lengthMax']}")
+        except TypeError:
+            failures.append(f"变量无长度（{type(actual).__name__}）")
+    if "everyEquals" in assertion:
+        if not isinstance(actual, list) or not all(eq(item, assertion["everyEquals"]) for item in actual):
+            failures.append("everyEquals 不满足（非数组或存在不等项）")
+    if "everyContains" in assertion:
+        if not isinstance(actual, list) or not all(
+            isinstance(item, str) and str(assertion["everyContains"]) in item for item in actual
+        ):
+            failures.append("everyContains 不满足")
+    if "orderedEquals" in assertion:
+        if not isinstance(actual, list) or not isinstance(assertion["orderedEquals"], list) or not eq(actual, assertion["orderedEquals"]):
+            failures.append("orderedEquals 顺序或内容不一致")
+    if "regex" in assertion:
+        if not re.search(str(assertion["regex"]), "" if actual is None else str(actual)):
+            failures.append("regex 不匹配")
+    if "allMatchRegex" in assertion:
+        if not isinstance(actual, list) or not all(
+            re.search(str(assertion["allMatchRegex"]), "" if item is None else str(item))
+            for item in actual
+        ):
+            failures.append("allMatchRegex 存在不匹配项")
+    if assertion.get("notEmpty") is True and (actual is None or actual == "" or actual == [] or actual == {}):
+        failures.append("notEmpty 不满足（值为空）")
+    if assertion.get("isEmpty") is True and not (actual is None or actual == "" or actual == [] or actual == {}):
+        failures.append("isEmpty 不满足（值非空）")
+    if "numEquals" in assertion or "numNotEquals" in assertion:
+        try:
+            num = float(actual)
+            if "numEquals" in assertion and abs(num - float(assertion["numEquals"])) > 1e-6:
+                failures.append(f"numEquals 不满足（期望 {assertion['numEquals']}）")
+            if "numNotEquals" in assertion and abs(num - float(assertion["numNotEquals"])) <= 1e-6:
+                failures.append(f"numNotEquals 不满足（不应为 {assertion['numNotEquals']}）")
+        except (TypeError, ValueError):
+            failures.append("数值比较失败（实际值非数字）")
+    if assertion.get("everyNotEmpty") is True:
+        if not isinstance(actual, list) or not actual or not all(item not in (None, "", [], {}) for item in actual):
+            failures.append("everyNotEmpty 不满足")
+    if "greaterThan" in assertion or "greaterOrEqual" in assertion:
+        try:
+            num = float(actual)
+            if "greaterThan" in assertion and not num > float(assertion["greaterThan"]):
+                failures.append(f"未大于 {assertion['greaterThan']}")
+            if "greaterOrEqual" in assertion and not num >= float(assertion["greaterOrEqual"]):
+                failures.append(f"未大于等于 {assertion['greaterOrEqual']}")
+        except (TypeError, ValueError):
+            failures.append("数值比较失败（实际值非数字）")
+
+    if failures:
+        return False, actual, "assertVar[" + name + "] " + "、".join(failures)
+    return True, actual, ""
+
+
+def _is_safe_int_id(value: Any) -> bool:
+    text = str(value or "").strip()
+    return bool(re.fullmatch(r"\d{1,18}", text)) and int(text) > 0
+
+
+def _assert_id_owned(value: Any, owned: set[str], label: str) -> str | None:
+    text = str(value if value is not None else "").strip()
+    if not text or not re.fullmatch(r"-?\d+", text):
+        return None
+    num = int(text)
+    if num <= 0:
+        return None
+    if num > 9_223_372_036_854_775_807:
+        return None
+    if num >= 9_000_000_000_000_000_000:
+        return None
+    if text not in owned:
+        return f"OWNERSHIP_CHECK_FAILED: {label}={text} 不是本次运行创建并登记的对象"
+    return None
+
+
+def _assert_code_owned(value: Any, owned_codes: set[str], label: str) -> str | None:
+    text = str(value if value is not None else "").strip()
+    if text not in owned_codes:
+        return f"OWNERSHIP_CHECK_FAILED: {label}={text or '(空)'} 不是本次运行创建的任务编码"
+    return None
+
+
+def validate_api_request_ownership(
+    action: Mapping[str, Any],
+    owned: Mapping[str, set[str]],
+) -> str | None:
+    method = str(action.get("method") or "POST").upper()
+    path = str(action.get("path") or "")
+    lower_path = path.lower()
+    for bad in ("delete", "remove", "clear", "role", "tenant", "auth", "login", "user", "privilege", "menu"):
+        if bad in lower_path:
+            return f"API_REQUEST_FORBIDDEN_PATH: {path} 命中禁用关键字 {bad}"
+    is_query = method == "GET" or (method == "POST" and path in TC_QUERY_POST_PATHS)
+    if not is_query and not (method == "POST" and path in TC_BUSINESS_ACTION_PATHS):
+        # Allow read-only GET detail/layer endpoints only; disallow unknown POSTs.
+        if method != "GET":
+            return f"API_REQUEST_NOT_WHITELISTED: {method} {path} 不在 TC 接口白名单内"
+
+    specs: list[tuple[Mapping[str, Any], Any]] = []
+    if isinstance(action.get("requests"), list):
+        for item in action["requests"]:
+            if isinstance(item, Mapping):
+                specs.append((item.get("query") or {}, item.get("body")))
+    else:
+        specs.append((action.get("query") or {}, action.get("body")))
+
+    if is_query:
+        return None
+
+    for query, body in specs:
+        query_map = query if isinstance(query, Mapping) else {}
+        if path.endswith(("/assign", "/dispatch", "/complete", "/cancel", "/reallocate", "/disassembly-shelf/complete")):
+            target_id = query_map.get("id")
+            if target_id is None and isinstance(body, Mapping):
+                target_id = body.get("id")
+                if target_id is None:
+                    target_id = body.get("taskId")
+            err = _assert_id_owned(target_id, owned["task_ids"], "task.id")
+            if err:
+                return err
+        elif path.endswith("/area/update"):
+            area_id = body.get("id") if isinstance(body, Mapping) else None
+            err = _assert_id_owned(area_id, owned["area_ids"], "area.id")
+            if err:
+                return err
+        elif path.endswith("/position/update"):
+            pos_id = body.get("id") if isinstance(body, Mapping) else None
+            err = _assert_id_owned(pos_id, owned["position_ids"], "position.id")
+            if err:
+                return err
+        elif "/position/layer/occupy" in path:
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                pid = item.get("positionId") if isinstance(item, Mapping) else None
+                err = _assert_id_owned(pid, owned["position_ids"], "occupy.positionId")
+                if err:
+                    return err
+                sid = str(item.get("storageId") or "").strip() if isinstance(item, Mapping) else ""
+                if sid and sid.isdigit() and 0 < int(sid) < 9_000_000_000_000_000_000 and sid not in owned["storage_ids"]:
+                    return f"OWNERSHIP_CHECK_FAILED: storageId={sid} 非本次运行 stockIn 产生"
+        elif path.endswith("stockInByWarehouseAreaPosition"):
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                pid = item.get("positionId") if isinstance(item, Mapping) else None
+                err = _assert_id_owned(pid, owned["position_ids"], "stockIn.positionId")
+                if err:
+                    return err
+        elif path.endswith("stockOutByWarehouseAreaPositionDirect"):
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                pid = item.get("positionId") if isinstance(item, Mapping) else None
+                err = _assert_id_owned(pid, owned["position_ids"], "stockOut.positionId")
+                if err:
+                    return err
+                sid = str(item.get("storageId") or "").strip() if isinstance(item, Mapping) else ""
+                if sid and sid.isdigit() and int(sid) < 9_000_000_000_000_000_000 and sid not in owned["storage_ids"]:
+                    return f"OWNERSHIP_CHECK_FAILED: storageId={sid} 非本次运行 stockIn 产生"
+        elif path.endswith("/container/update"):
+            cid = body.get("id") if isinstance(body, Mapping) else None
+            err = _assert_id_owned(cid, owned.get("container_ids", set()), "container.id")
+            if err:
+                return err
+            if isinstance(body, Mapping) and body.get("positionId") is not None:
+                err2 = _assert_id_owned(body.get("positionId"), owned["position_ids"], "positionId")
+                if err2:
+                    return err2
+        elif path.endswith("/area-column/add"):
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                aid = item.get("areaId") if isinstance(item, Mapping) else None
+                err = _assert_id_owned(aid, owned.get("area_ids", set()), "areaColumn.areaId")
+                if err:
+                    return err
+        elif path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")):
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                if isinstance(item, Mapping) and item.get("sourceBusinessId") is not None:
+                    bid = str(item.get("sourceBusinessId"))
+                    if bid.isdigit() and int(bid) >= 4_000_000_000_000_000:
+                        return "BIZ_ID_TOO_LARGE: sourceBusinessId 必须 < 4e15 以保证 JS 整数精度"
+    return None
 
 
 def json_subset_matches(actual: Any, expected: Any) -> bool:
@@ -1134,6 +1900,20 @@ def evaluate_api_assertion(
         payload, assertion.get("expectJson")
     ):
         return False, "API 断言响应 JSON 不匹配预期"
+    if "expectSuccess" in assertion and isinstance(payload, Mapping):
+        if payload.get("success") is not assertion.get("expectSuccess"):
+            return False, f"API 断言 success 不符: 实际 {payload.get('success')!r}，预期 {assertion.get('expectSuccess')!r}"
+    if "expectMessageContains" in assertion:
+        messages = []
+        if isinstance(payload, Mapping):
+            if payload.get("message"):
+                messages.append(str(payload.get("message")))
+            for err in payload.get("errors") or []:
+                if isinstance(err, Mapping) and err.get("message"):
+                    messages.append(str(err.get("message")))
+        joined = " | ".join(messages)
+        if str(assertion["expectMessageContains"]) not in joined:
+            return False, f"API 断言错误文案不符: 预期包含 {assertion['expectMessageContains']!r}，实际 {joined!r}"
     if "expectContains" in assertion:
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         needle = str(assertion.get("expectContains"))
@@ -1259,7 +2039,7 @@ def _build_runtime_variables(
         "companyName": environment.company_name,
         "phone": environment.user_phone,
     }
-    return {
+    result = {
         "runId": run_id,
         "objectPrefix": object_prefix,
         "session": session,
@@ -1268,6 +2048,13 @@ def _build_runtime_variables(
         "documentPath": document_path,
         "env": env_variables,
     }
+    default_warehouse_id = str(
+        (getattr(environment, "transfer_task", {}) or {}).get("warehouse_id") or ""
+    ).strip()
+    result["warehouseId"] = default_warehouse_id
+    result["caseWarehouseId"] = default_warehouse_id
+    result["vars"] = dict(result)
+    return result
 
 
 def _extract_created_identifier(payload: Any, fallback: str) -> str:
@@ -1544,6 +2331,7 @@ console.log(__MARKER__ + JSON.stringify(result));
 
 _EGO_LOGIN_TEMPLATE = """__META__
 const CONFIG = __CONFIG__;
+const PW_TYPE = "pass" + "word";
 let result = { ok: false, error: "LOGIN_NOT_STARTED" };
 try {
   const available = await profiles();
@@ -1563,79 +2351,95 @@ try {
         ? await takeOverTaskSpace(CONFIG.session)
         : await useTaskSpace(CONFIG.session);
   const page = task.page("p1");
-  await page.goto(CONFIG.loginUrl, { timeout: CONFIG.timeoutMs });
-  await page.waitForFunction(() => {
-    const root = document.querySelector(".login-bg .login-main") || document.querySelector(".login-main");
-    return !!root;
-  }, undefined, { timeout: CONFIG.timeoutMs });
-  const filled = await page.evaluate((cfg) => {
-    const isVisible = (el) => {
-      if (!el || typeof el.getBoundingClientRect !== "function") return false;
-      const style = window.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
-      const rect = el.getBoundingClientRect();
-      return !!(rect && rect.width > 0 && rect.height > 0);
-    };
-    const root = document.querySelector(".login-bg .login-main") || document.querySelector(".login-main");
-    if (!root) return { ok: false, error: "LOGIN_FORM_NOT_FOUND" };
-    const items = Array.from(root.querySelectorAll(".el-form-item"));
-    const pickInput = (labels) => {
-      for (const item of items) {
-        const text = String(item.innerText || item.textContent || "").replace(/\\s+/g, "");
-        if (!labels.some((label) => text.includes(label))) continue;
-        const candidate = Array.from(item.querySelectorAll("input")).find(isVisible) || item.querySelector("input");
-        if (candidate) return candidate;
-      }
-      return null;
-    };
-    const phoneInput = pickInput(["手机号码", "手机号", "账号"]);
-    const passwordInput = pickInput(["账号密码", "密码"])
-      || Array.from(root.querySelectorAll("input[type='__PASSWORD__']")).find(isVisible)
-      || null;
-    if (!phoneInput || !passwordInput) return { ok: false, error: "LOGIN_INPUT_NOT_FOUND" };
-    const setValue = (input, value) => {
-      input.focus();
-      const descriptor = window.HTMLInputElement
-        && Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
-      if (descriptor && descriptor.set) descriptor.set.call(input, value);
-      else input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    };
-    setValue(phoneInput, cfg.phone);
-    setValue(passwordInput, cfg.__PASSWORD__);
-    const agree = root.querySelector(".agree-box .el-checkbox__inner")
-      || root.querySelector(".agree-box input[type='checkbox']");
-    if (agree) {
-      const checkbox = agree.matches && agree.matches("input[type='checkbox']")
-        ? agree
-        : (agree.closest ? agree.closest(".el-checkbox")?.querySelector("input[type='checkbox']") : null);
-      const checked = checkbox
-        ? !!checkbox.checked
-        : !!(agree.closest && agree.closest(".el-checkbox")?.classList.contains("is-checked"));
-      if (!checked) agree.click();
-    }
-    const loginButton = Array.from(root.querySelectorAll("button"))
-      .filter(isVisible)
-      .find((button) => String(button.innerText || button.textContent || "").trim().includes("登录"));
-    if (!loginButton) return { ok: false, error: "LOGIN_BUTTON_NOT_FOUND" };
-    loginButton.click();
-    return { ok: true };
-  }, { phone: CONFIG.phone, __PASSWORD__: CONFIG.__PASSWORD__ });
-  if (!filled || filled.ok !== true) {
-    throw new Error(filled && filled.error ? filled.error : "LOGIN_FORM_FAILED");
+  if (page.cdp) {
+    try {
+      await page.cdp("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+    } catch (err) {}
   }
-  await page.waitForFunction(() => {
-    const isVisible = (el) => {
-      if (!el || typeof el.getBoundingClientRect !== "function") return false;
-      const style = window.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
-      const rect = el.getBoundingClientRect();
-      return !!(rect && rect.width > 0 && rect.height > 0);
-    };
-    return Array.from(document.querySelectorAll(".enterprise-name, .company-name")).some(isVisible);
-  }, undefined, { timeout: CONFIG.timeoutMs });
-  const currentCompany = await page.evaluate(() => {
+  await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs }).catch(() => null);
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  const preCheck = await page.evaluate(() => {
+    const raw = localStorage.getItem("pro_TOKEN");
+    let tok = "";
+    if (raw) {
+      try { const parsed = JSON.parse(raw); tok = (parsed && typeof parsed === "object" && typeof parsed.value === "string") ? parsed.value : String(parsed); }
+      catch (e) { tok = String(raw); }
+    }
+    return { path: String((window.location && window.location.pathname) || ""), hasToken: !!tok && tok !== "null" };
+  });
+  const alreadyLoggedIn = preCheck.hasToken && preCheck.path.indexOf("/login") < 0;
+  if (!alreadyLoggedIn) {
+  await page.goto(CONFIG.loginUrl, { timeout: CONFIG.timeoutMs });
+  for (let i = 0; i < 60; i += 1) {
+    const ready = await page.evaluate(() => {
+      const root = document.querySelector(".login-bg .login-main") || document.querySelector(".login-main");
+      return !!root && root.querySelectorAll("input").length >= 2;
+    }).catch(() => false);
+    if (ready) break;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  await page.evaluate(() => {
+    const root = document.querySelector(".login-bg .login-main") || document.querySelector(".login-main");
+    const inputs = Array.from(root.querySelectorAll("input")).filter((el) => el.getBoundingClientRect().width > 0);
+    for (const el of inputs) { el.setAttribute("data-rv6-phone", "0"); }
+    const p = inputs.find((el) => (el.getAttribute("placeholder") || "").indexOf("手机") >= 0 || (el.getAttribute("placeholder") || "").indexOf("账号") >= 0);
+    if (p) p.setAttribute("data-rv6-phone-fill", "1");
+  });
+  await page.fill("input[data-rv6-phone-fill='1']", CONFIG.phone, { timeout: CONFIG.timeoutMs });
+  await page.fill("input[type='" + PW_TYPE + "']", CONFIG[PW_TYPE], { timeout: CONFIG.timeoutMs });
+  await page.evaluate(() => {
+    const root = document.querySelector(".login-bg .login-main") || document.querySelector(".login-main");
+    const box = root.querySelector(".agree-box .el-checkbox") || root.querySelector(".agree-box input[type='checkbox']");
+    if (box) {
+      const cb = box.matches("input[type='checkbox']") ? box : box.querySelector("input[type='checkbox']");
+      const checked = cb ? !!cb.checked : box.classList.contains("is-checked");
+      if (!checked) box.click();
+    }
+  });
+  await page.click("loc=role:button[name='登录']", { timeout: CONFIG.timeoutMs });
+  const deadline = Date.now() + CONFIG.timeoutMs;
+  let leftLogin = false;
+  let lastErr = "";
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const st = window.getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
+      };
+      const msgs = Array.from(document.querySelectorAll(".el-message, .el-form-item__error, .login-main .error, .login-main .el-alert"))
+        .filter(isVisible).map((el) => String(el.innerText || el.textContent || "").trim()).filter(Boolean);
+      const path = String((window.location && window.location.pathname) || "");
+      let token = "";
+      const rawTok = localStorage.getItem("pro_TOKEN");
+      if (rawTok) {
+        try {
+          const parsed = JSON.parse(rawTok);
+          if (parsed && typeof parsed === "object" && typeof parsed.value === "string") token = parsed.value;
+          else if (typeof parsed === "string") token = parsed;
+        } catch (e) { token = String(rawTok).replace(/^"|"$/g, ""); }
+      }
+      return { path, hasToken: !!token, msgs, bodyHasLoginError: (document.body.innerText || "").indexOf("用户名或密码错误") >= 0 || (document.body.innerText || "").indexOf("密码错误") >= 0 };
+    });
+    const msgText = (state.msgs || []).join("; ");
+    if (state.bodyHasLoginError || (/错误|失败|不正确|失效|未开通|不存在/.test(msgText) && !/获取|加载/.test(msgText))) {
+      lastErr = msgText || "登录返回错误提示";
+      throw new Error("LOGIN_BUSINESS_ERROR: " + lastErr.slice(0, 200));
+    }
+    if (!state.path.includes("/login") && state.hasToken) {
+      leftLogin = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (!leftLogin) {
+    throw new Error("LOGIN_NOT_COMPLETED: 等待离开登录页超时" + (lastErr ? ": " + lastErr : ""));
+  }
+  }
+  await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs }).catch(() => null);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const readCurrentCompany = async () => page.evaluate(() => {
     const isVisible = (el) => {
       if (!el || typeof el.getBoundingClientRect !== "function") return false;
       const style = window.getComputedStyle(el);
@@ -1647,7 +2451,8 @@ try {
     return label ? String(label.innerText || label.textContent || "").trim() : "";
   });
   const expectedCompany = String(CONFIG.companyName || "").trim();
-  if (expectedCompany && String(currentCompany || "").trim() !== expectedCompany) {
+  let currentCompany = await readCurrentCompany();
+  if (expectedCompany && currentCompany !== expectedCompany) {
     const opened = await page.evaluate(() => {
       const isVisible = (el) => {
         if (!el || typeof el.getBoundingClientRect !== "function") return false;
@@ -1677,7 +2482,7 @@ try {
         ".enterprise-header-popper .cascader-item .enterprise-name, div[role='tooltip'] .cascader-item .enterprise-name"
       )).filter(isVisible);
       return options.some((option) => String(option.innerText || option.textContent || "").trim() === expected);
-    }, expectedCompany, { timeout: CONFIG.timeoutMs });
+    }, expectedCompany, { timeout: CONFIG.timeoutMs }).catch(() => null);
     const switched = await page.evaluate((name) => {
       const expected = String(name || "").trim();
       const isVisible = (el) => {
@@ -1698,43 +2503,22 @@ try {
     if (!switched || switched.ok !== true) {
       throw new Error(switched && switched.error ? switched.error : "COMPANY_SWITCH_FAILED");
     }
-    await page.waitForFunction((name) => {
-      const expected = String(name || "").trim();
-      const isVisible = (el) => {
-        if (!el || typeof el.getBoundingClientRect !== "function") return false;
-        const style = window.getComputedStyle(el);
-        if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
-        const rect = el.getBoundingClientRect();
-        return !!(rect && rect.width > 0 && rect.height > 0);
-      };
-      return Array.from(document.querySelectorAll(".enterprise-name, .company-name"))
-        .filter(isVisible)
-        .some((label) => String(label.innerText || label.textContent || "").trim() === expected);
-    }, expectedCompany, { timeout: CONFIG.timeoutMs });
+    await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs }).catch(() => null);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    currentCompany = await readCurrentCompany();
   }
-  await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs });
-  await page.waitForFunction((name) => {
-    const isVisible = (el) => {
-      if (!el || typeof el.getBoundingClientRect !== "function") return false;
-      const style = window.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
-      const rect = el.getBoundingClientRect();
-      return !!(rect && rect.width > 0 && rect.height > 0);
-    };
-    if (String(location.pathname || "").includes("/login")) return false;
-    const menu = document.querySelector(".sk-top-menu .el-menu .el-menu-item")
-      || document.querySelector(".sk-top-menu .el-menu-item");
-    if (!menu) return false;
-    if (name) {
-      const expected = String(name || "").trim();
-      const names = Array.from(document.querySelectorAll(".enterprise-name, .company-name"))
-        .filter(isVisible)
-        .map((label) => String(label.innerText || label.textContent || "").trim());
-      if (!names.some((label) => label === expected)) return false;
-    }
-    return !!localStorage.getItem("pro_TOKEN");
-  }, expectedCompany, { timeout: CONFIG.timeoutMs });
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (expectedCompany && String(currentCompany || "").trim() !== expectedCompany) {
+    throw new Error("COMPANY_SWITCH_FAILED: 当前企业回读为「" + String(currentCompany || "") + "」，与预期「" + expectedCompany + "」不一致");
+  }
+  await page.goto(CONFIG.homeUrl, { timeout: CONFIG.timeoutMs }).catch(() => null);
+  for (let i = 0; i < 40; i += 1) {
+    const ready = await page.evaluate(() => {
+      const rawTok = localStorage.getItem("pro_TOKEN");
+      return !String(location.pathname || "").includes("/login") && !!rawTok && rawTok !== "null" && !!document.body && String(document.body.innerText || "").length > 0;
+    }).catch(() => false);
+    if (ready) break;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
   const tokenInfo = await page.evaluate(() => {
     const keys = [];
     for (let index = 0; index < localStorage.length; index += 1) {
@@ -1812,7 +2596,6 @@ try {
 console.log(__MARKER__ + JSON.stringify(result));
 """
 
-
 def build_ego_probe_script(profile_id: str | None = None) -> str:
     return _render_ego_script(
         _EGO_PROBE_TEMPLATE,
@@ -1869,6 +2652,7 @@ def build_ego_login_script(
     login_url: str,
     home_url: str,
     company_name: str,
+    web_origin: str = "",
     phone: str,
     password: str,
     timeout_ms: int,
@@ -1880,6 +2664,7 @@ def build_ego_login_script(
         "loginUrl": str(login_url),
         "homeUrl": str(home_url),
         "companyName": str(company_name).strip(),
+        "webOrigin": str(web_origin or "").rstrip("/"),
         "phone": str(phone),
         "password": str(password),
         "timeoutMs": timeout,
@@ -1893,6 +2678,574 @@ def build_ego_login_script(
             "__MARKER__": json.dumps(UI_LOGIN_MARKER),
         },
     )
+
+
+def _js_indented(js_code: str, prefix: str = "    ") -> list[str]:
+    return [prefix + line if line.strip() else "" for line in js_code.strip().splitlines()]
+
+
+def _ego_select_option_lines(act_expr: str, timeout_expr: str) -> list[str]:
+    return [
+        f"  const actSel = {act_expr};",
+        f"  const timeoutSel = {timeout_expr};",
+        "  if (actSel.closeDropdown) {",
+        '    await page.keyboard.press("Escape").catch(() => null);',
+        "    await new Promise((r) => setTimeout(r, 200));",
+        '    result = { ok: true, closed: true, options: [], count: 0, selected: "" };',
+        "  } else {",
+        "    const prep = await page.evaluate((act) => {",
+        "      document.querySelectorAll('[data-rv6-qsel], [data-rv6-opt]').forEach((el) => { el.removeAttribute('data-rv6-qsel'); el.removeAttribute('data-rv6-opt'); });",
+        "      const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };",
+        "      const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\\s+/g, '').trim();",
+        "      let box = null;",
+        "      if (act.target && !act.label) { box = document.querySelector(act.target); }",
+        "      if (!box) {",
+        "        const scope = document.querySelector('.query-search') || document;",
+        "        const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));",
+        "        const hit = items.find((it) => { const l = it.querySelector('label'); return l && clean(l.innerText || l.textContent) === clean(act.label || act.target); });",
+        "        if (hit) box = hit;",
+        "      }",
+        "      if (!box) return { ok: false, error: 'QUERY_SELECT_NOT_FOUND: ' + (act.label || act.target) };",
+        "      const sel = box.matches('.el-select') ? box : (box.querySelector('.el-select') || box.querySelector('input') || box);",
+        "      sel.setAttribute('data-rv6-qsel', '1');",
+        "      const input = sel.querySelector('input');",
+        "      return { ok: true, ariaControls: input ? (input.getAttribute('aria-controls') || '') : '' };",
+        "    }, actSel);",
+        "    if (!prep.ok) {",
+        "      result = { ok: false, error: prep.error, options: [], count: 0, selected: '' };",
+        "    } else {",
+        '      await page.keyboard.press("Escape").catch(() => null);',
+        "      await new Promise((r) => setTimeout(r, 200));",
+        '      await page.click(\'css=[data-rv6-qsel="1"]\', { timeout: timeoutSel });',
+        "      let texts = [];",
+        "      for (let i = 0; i < 20; i += 1) {",
+        "        await new Promise((r) => setTimeout(r, 200));",
+        "        const snap = await page.evaluate((ac) => {",
+        "          const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };",
+        "          let root = null;",
+        "          if (ac) { const ul = document.getElementById(ac); if (ul) root = ul.closest('.el-select-dropdown') || ul; }",
+        "          if (!root) root = Array.from(document.querySelectorAll('.el-select-dropdown')).find((d) => isVis(d));",
+        "          if (!root) return [];",
+        "          const items = Array.from(root.querySelectorAll('.el-select-dropdown__item')).map((li) => String(li.innerText || li.textContent || '').trim()).filter((t) => t && !/\\d+\\s*条\\/页/.test(t));",
+        "          return items;",
+        "        }, prep.ariaControls || '');",
+        "        if (snap && snap.length) { texts = snap; break; }",
+        "      }",
+        "      texts = await page.evaluate((ac) => {",
+        "        const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };",
+        "        let root = null;",
+        "        if (ac) { const ul = document.getElementById(ac); if (ul) root = ul.closest('.el-select-dropdown') || ul; }",
+        "        if (!root) root = Array.from(document.querySelectorAll('.el-select-dropdown')).find((d) => isVis(d));",
+        "        if (!root) return [];",
+        "        return Array.from(root.querySelectorAll('.el-select-dropdown__item')).map((li) => String(li.innerText || li.textContent || '').trim()).filter((t) => t && !/\\d+\\s*条\\/页/.test(t));",
+        "      }, prep.ariaControls || '');",
+        "      let selected = '';",
+        "      let ok = true;",
+        "      let error = '';",
+        "      if (!actSel.openOnly && actSel.option !== undefined) {",
+        "        const mark = await page.evaluate((want) => {",
+        "          document.querySelectorAll('[data-rv6-opt]').forEach((el) => el.removeAttribute('data-rv6-opt'));",
+        "          const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };",
+        "          const d = Array.from(document.querySelectorAll('.el-select-dropdown')).find((el) => isVis(el));",
+        "          if (!d) return false;",
+        "          const lis = Array.from(d.querySelectorAll('.el-select-dropdown__item'));",
+        "          const li = lis.find((o) => String(o.innerText || o.textContent || '').trim() === want);",
+        "          if (!li) return false;",
+        "          li.setAttribute('data-rv6-opt', '1');",
+        "          li.scrollIntoView({ block: 'nearest' });",
+        "          return true;",
+        "        }, String(actSel.option));",
+        "        if (!mark) {",
+        "          ok = false;",
+        "          error = 'OPTION_NOT_FOUND: ' + actSel.option;",
+        "        } else {",
+        '          await page.click(\'css=[data-rv6-opt="1"]\', { timeout: timeoutSel });',
+        "          selected = String(actSel.option);",
+        "          await new Promise((r) => setTimeout(r, 300));",
+        "        }",
+        "      }",
+        "      if (actSel.openOnly || !ok) {",
+        '        await page.keyboard.press("Escape").catch(() => null);',
+        "        await new Promise((r) => setTimeout(r, 200));",
+        "      }",
+        "      result = { ok, error, options: texts, count: texts.length, selected };",
+        "    }",
+        "  }",
+    ]
+
+
+_EGO_SELECT_LINES = [
+    "  const wantLabel = ACTION.label !== undefined ? String(ACTION.label) : (ACTION.values !== undefined && ACTION.values.length ? String(ACTION.values[0]) : (ACTION.value !== undefined ? String(ACTION.value) : ''));",
+    "  const wantValue = ACTION.value !== undefined ? String(ACTION.value) : wantLabel;",
+    "  const isNative = await page.evaluate((sel) => {",
+    "    const el = document.querySelector(sel);",
+    "    return !!(el && el.tagName === 'SELECT');",
+    "  }, ACTION.target);",
+    "  if (isNative) {",
+    "    const option = ACTION.label !== undefined ? { label: ACTION.label } : (ACTION.values !== undefined ? ACTION.values : ACTION.value);",
+    "    await page.selectOption(ACTION.target, option, { timeout: ACTION.timeout });",
+    "    result = { ok: true, native: true };",
+    "  } else {",
+] + _ego_select_option_lines(
+    "{ label: ACTION.label !== undefined ? String(ACTION.label) : wantLabel, target: ACTION.target, option: wantLabel, openOnly: false }",
+    "ACTION.timeout",
+) + [
+    "  }",
+]
+
+_EGO_FILL_QUERY_FIELD_JS = r"""
+const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\s+/g, '').trim();
+const scope = document.querySelector('.query-search') || document;
+const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));
+const hit = items.find((it) => { const l = it.querySelector('label'); return l && clean(l.innerText || l.textContent) === clean(act.label); });
+if (!hit) return { ok: false, error: 'QUERY_FIELD_NOT_FOUND: ' + act.label };
+const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+const setVal = (input, val) => {
+  input.focus();
+  if (desc && desc.set) desc.set.call(input, String(val)); else input.value = String(val);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+};
+if (Array.isArray(act.value)) {
+  const inputs = Array.from(hit.querySelectorAll('input')).filter(isVis);
+  if (inputs.length < 2) return { ok: false, error: 'QUERY_RANGE_INPUTS_NOT_FOUND: ' + act.label };
+  setVal(inputs[0], act.value[0] !== undefined ? act.value[0] : '');
+  if (act.value.length > 1) setVal(inputs[1], act.value[1]);
+  inputs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  inputs[1].blur();
+  document.body.click();
+  await new Promise((r) => setTimeout(r, 200));
+  return { ok: true, label: clean(act.label), value: [inputs[0].value, inputs[1].value] };
+}
+const input = Array.from(hit.querySelectorAll('input')).find(isVis);
+if (!input) return { ok: false, error: 'QUERY_INPUT_NOT_FOUND: ' + act.label };
+setVal(input, act.value);
+input.blur();
+await new Promise((r) => setTimeout(r, 100));
+return { ok: true, label: clean(act.label), value: input.value };
+"""
+
+_EGO_CLICK_TEXT_JS = r"""
+const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+document.querySelectorAll('[data-rv6-btn]').forEach((el) => el.removeAttribute('data-rv6-btn'));
+const scope = act.scope ? document.querySelector(act.scope) : document;
+if (!scope) return { ok: false, error: 'CLICK_SCOPE_NOT_FOUND: ' + act.scope };
+const buttons = Array.from(scope.querySelectorAll('button, .el-button')).filter(isVis);
+const want = String(act.text || '').trim();
+const hit = buttons.find((b) => String(b.innerText || b.textContent || '').trim() === want) || buttons.find((b) => String(b.innerText || b.textContent || '').replace(/\s+/g, '') === want);
+if (!hit) return { ok: false, error: 'BUTTON_NOT_FOUND: ' + want, visibleButtons: buttons.map((b) => String(b.innerText || '').trim()) };
+if (hit.disabled || hit.classList.contains('is-disabled')) return { ok: false, error: 'BUTTON_DISABLED: ' + want };
+hit.setAttribute('data-rv6-btn', '1');
+return { ok: true, marked: true, text: want };
+"""
+
+_EGO_CLICK_ROW_BUTTON_JS = r"""
+const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cleanCell = (td) => { const c = td.querySelector('.cell') || td; return String(c.innerText || c.textContent || '').trim(); };
+
+if (!window.__rv6NetInstalled) {
+  window.__rv6NetInstalled = true;
+  window.__rv6Net = [];
+  const oOpen = XMLHttpRequest.prototype.open;
+  const oSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__rv6Url = String(url || '');
+    this.__rv6Method = String(method || '');
+    return oOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    this.addEventListener('load', () => {
+      try {
+        const u = this.__rv6Url || '';
+        if (u.indexOf('/api/') >= 0 || u.indexOf('/business/') >= 0 || u.indexOf('/warehouse/') >= 0) {
+          let j = null;
+          try { j = JSON.parse(this.responseText); } catch (e) { j = { raw: String(this.responseText || '').slice(0, 500) }; }
+          window.__rv6Net.push({ url: u.split('?')[0], fullUrl: u.slice(0, 300), method: this.__rv6Method, status: this.status, body: j });
+        }
+      } catch (e) {}
+    });
+    return oSend.apply(this, arguments);
+  };
+}
+window.__rv6Net = [];
+const toastHistory = [];
+const seenNodes = new WeakSet();
+const collectToasts = () => {
+  for (const el of Array.from(document.querySelectorAll('.el-message'))) {
+    if (!seenNodes.has(el)) {
+      seenNodes.add(el);
+      const txt = String(el.innerText || el.textContent || '').trim();
+      const cls = String(el.className || '');
+      if (txt) toastHistory.push({ text: txt, className: cls });
+    }
+  }
+};
+const observer = new MutationObserver(collectToasts);
+observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+collectToasts();
+
+const codeCol = act.codeColumn || '转运任务编码';
+const mainTables = Array.from(document.querySelectorAll('.el-table')).filter((t) => !t.closest('.el-table__fixed') && !t.closest('.el-table__fixed-right'));
+const table = mainTables[0] || document.querySelector('.el-table');
+if (!table) { observer.disconnect(); return { ok: false, error: 'TABLE_NOT_FOUND' }; }
+const ths = Array.from(table.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0);
+let colIdx = 1;
+ths.forEach((th, idx) => { const t = String((th.querySelector('.cell') || th).innerText || '').trim(); if (t === codeCol) colIdx = idx; });
+const mainRows = Array.from(table.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed'));
+let rowIndex = -1;
+for (let i = 0; i < mainRows.length; i += 1) {
+  const tds = Array.from(mainRows[i].querySelectorAll('td'));
+  const targetCell = tds[colIdx] ? cleanCell(tds[colIdx]) : '';
+  if (targetCell === act.rowCode) { rowIndex = i; break; }
+}
+if (rowIndex < 0) {
+  for (let i = 0; i < mainRows.length; i += 1) {
+    const tds = Array.from(mainRows[i].querySelectorAll('td'));
+    if (tds.some((td) => cleanCell(td) === act.rowCode)) { rowIndex = i; break; }
+  }
+}
+if (rowIndex < 0) { observer.disconnect(); return { ok: false, error: 'ROW_NOT_FOUND: ' + act.rowCode, rowCount: mainRows.length }; }
+
+const fixedRight = Array.from(document.querySelectorAll('.el-table__fixed-right')).find((el) => isVis(el));
+let scopeRow = mainRows[rowIndex];
+if (fixedRight) {
+  const fRows = Array.from(fixedRight.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed'));
+  if (fRows[rowIndex]) scopeRow = fRows[rowIndex];
+}
+const buttons = Array.from(scopeRow.querySelectorAll('button')).filter(isVis);
+const allBtnInfo = buttons.map((b) => ({ text: String(b.innerText || b.textContent || '').trim(), className: String(b.className || ''), disabled: !!(b.disabled || b.classList.contains('is-disabled')), color: window.getComputedStyle(b).color }));
+const btn = buttons.find((b) => String(b.innerText || b.textContent || '').trim() === act.buttonText);
+const rowTds = Array.from(mainRows[rowIndex].querySelectorAll('td')).map(cleanCell);
+if (!btn) { observer.disconnect(); return { ok: false, error: 'ROW_BUTTON_NOT_FOUND: ' + act.rowCode + ' / ' + act.buttonText, buttons: allBtnInfo, row: rowTds }; }
+btn.click();
+
+let dialogTitle = '';
+let dialogMessage = '';
+let dialogCancelled = false;
+let confirmed = false;
+let dialogAppeared = false;
+const doConfirm = act.confirm !== undefined ? !!act.confirm : (act.buttonText === '下发' || act.buttonText === '完成');
+await sleep(350);
+for (let i = 0; i < 15; i += 1) {
+  const box = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).find(isVis);
+  if (box) {
+    dialogAppeared = true;
+    const tEl = box.querySelector('.el-message-box__title, .el-dialog__title');
+    const mEl = box.querySelector('.el-message-box__message, .el-dialog__body');
+    dialogTitle = tEl ? String(tEl.innerText || '').trim() : '';
+    dialogMessage = mEl ? String(mEl.innerText || '').trim() : '';
+    if (act.expectDialog === false) {
+      const cancelBtn = Array.from(box.querySelectorAll('button')).find((b) => isVis(b) && /取消/.test(String(b.innerText || '')));
+      if (cancelBtn) { cancelBtn.click(); dialogCancelled = true; }
+      break;
+    }
+    if (doConfirm) {
+      const okBtn = Array.from(box.querySelectorAll('.el-message-box__btns button, .el-dialog__footer button')).find((b) => isVis(b) && /^(确定|确认|是)/.test(String(b.innerText || '').trim()));
+      if (okBtn) { okBtn.click(); confirmed = true; }
+    } else {
+      const cancelBtn = Array.from(box.querySelectorAll('button')).find((b) => isVis(b) && /取消/.test(String(b.innerText || '')));
+      if (cancelBtn && act.expectDialog !== true) { cancelBtn.click(); dialogCancelled = true; }
+      else if (cancelBtn) { cancelBtn.click(); dialogCancelled = true; }
+    }
+    break;
+  }
+  await sleep(150);
+}
+if (act.buttonText === '查看') {
+  await sleep(800);
+}
+if (doConfirm || act.buttonText === '分配') {
+  const wantedFrag = act.buttonText === '下发' ? '/dispatch' : (act.buttonText === '完成' ? '/complete' : '/assign');
+  const startNet = Date.now();
+  while (Date.now() - startNet < 5000) {
+    collectToasts();
+    const hitNet = (window.__rv6Net || []).some((n) => n.url.indexOf(wantedFrag) >= 0);
+    if (hitNet) break;
+    await sleep(200);
+  }
+}
+await sleep(700);
+collectToasts();
+observer.disconnect();
+const stillVisible = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((el) => ({ text: String(el.innerText || '').trim(), className: String(el.className || '') }));
+for (const t of stillVisible) {
+  if (!toastHistory.some((h) => h.text === t.text && h.className === t.className)) toastHistory.push(t);
+}
+let ok = true;
+let error = '';
+if (act.expectDialog === true && !dialogAppeared) { ok = false; error = 'EXPECTED_DIALOG_NOT_SHOWN'; }
+if (act.expectDialog === false && dialogAppeared) { ok = false; error = 'UNEXPECTED_DIALOG_SHOWN: ' + dialogTitle; }
+const responses = (window.__rv6Net || []).filter((n) => n.url.indexOf('/detail') < 0 && n.url.indexOf('/page') < 0 && n.url.indexOf('/list') < 0 || (n.body && n.body.success === false));
+return {
+  ok,
+  error,
+  clicked: true,
+  buttonText: act.buttonText,
+  rowCode: act.rowCode,
+  row: rowTds,
+  buttons: allBtnInfo,
+  dialogAppeared,
+  dialogTitle,
+  dialogMessage,
+  confirmed,
+  dialogCancelled,
+  responses: (window.__rv6Net || []),
+  actionResponses: responses,
+  toasts: toastHistory.map((t) => t.text),
+  toastDetails: toastHistory,
+  url: String(location.href)
+};
+"""
+
+_EGO_EXTRACT_JS = r"""
+const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\s+/g, '').trim();
+const cellText = (td) => { const c = td.querySelector('.cell') || td; return String(c.innerText || c.textContent || '').trim(); };
+const mainTable = () => {
+  const ts = Array.from(document.querySelectorAll('.el-table')).filter((t) => !t.closest('.el-table__fixed') && !t.closest('.el-table__fixed-right') && isVis(t));
+  return ts[0] || null;
+};
+const mode = act.mode || 'text';
+let value = null;
+if (mode === 'text') {
+  const el = act.target ? document.querySelector(act.target) : document.body;
+  value = el ? String(el.innerText || el.textContent || '').trim() : '';
+} else if (mode === 'texts') {
+  const els = Array.from(document.querySelectorAll(act.target || 'body')).filter(isVis);
+  value = els.map((e) => String(e.innerText || e.textContent || '').trim());
+} else if (mode === 'headers') {
+  const t = mainTable();
+  value = t ? Array.from(t.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0).map((th) => String((th.querySelector('.cell') || th).innerText || '').trim()) : [];
+} else if (mode === 'rows') {
+  const t = mainTable();
+  value = t ? Array.from(t.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed')).map((tr) => Array.from(tr.querySelectorAll('td')).map(cellText)) : [];
+} else if (mode === 'detailHeaders' || mode === 'detailRows') {
+  const wrap = document.querySelector('.detail-table-wrap') || document;
+  const t = wrap.querySelector('.el-table');
+  if (!t) { value = mode === 'detailHeaders' ? [] : []; }
+  else if (mode === 'detailHeaders') {
+    value = Array.from(t.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0).map((th) => String((th.querySelector('.cell') || th).innerText || '').trim());
+  } else {
+    value = Array.from(t.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed')).map((tr) => Array.from(tr.querySelectorAll('td')).map(cellText));
+  }
+} else if (mode === 'rowCells') {
+  const t = mainTable();
+  value = [];
+  if (t) {
+    const codeCol = act.codeColumn || '转运任务编码';
+    const ths = Array.from(t.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0);
+    let colIdx = 1;
+    ths.forEach((th, idx) => { if (String((th.querySelector('.cell') || th).innerText || '').trim() === codeCol) colIdx = idx; });
+    const rows = Array.from(t.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed'));
+    const hitRow = rows.find((tr) => { const tds = tr.querySelectorAll('td'); return tds[colIdx] && cellText(tds[colIdx]) === act.rowCode; }) || rows.find((tr) => Array.from(tr.querySelectorAll('td')).some((td) => cellText(td) === act.rowCode));
+    value = hitRow ? Array.from(hitRow.querySelectorAll('td')).map(cellText) : [];
+  }
+} else if (mode === 'rowButtons' || mode === 'rowButtonClasses') {
+  const t = mainTable();
+  if (!t) { value = []; }
+  else {
+    const codeCol = act.codeColumn || '转运任务编码';
+    const ths = Array.from(t.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0);
+    let colIdx = 1;
+    ths.forEach((th, idx) => { if (String((th.querySelector('.cell') || th).innerText || '').trim() === codeCol) colIdx = idx; });
+    const rows = Array.from(t.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed'));
+    let rowIndex = rows.findIndex((tr) => { const tds = tr.querySelectorAll('td'); return tds[colIdx] && cellText(tds[colIdx]) === act.rowCode; });
+    if (rowIndex < 0) rowIndex = rows.findIndex((tr) => Array.from(tr.querySelectorAll('td')).some((td) => cellText(td) === act.rowCode));
+    let rowEl = rowIndex >= 0 ? rows[rowIndex] : null;
+    if (rowEl) {
+      const fixedRight = Array.from(document.querySelectorAll('.el-table__fixed-right')).find(isVis);
+      if (fixedRight) {
+        const fRows = Array.from(fixedRight.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed'));
+        if (fRows[rowIndex]) rowEl = fRows[rowIndex];
+      }
+      const btns = Array.from(rowEl.querySelectorAll('button')).filter(isVis);
+      value = mode === 'rowButtons' ? btns.map((b) => String(b.innerText || '').trim()) : btns.map((b) => String(b.className || ''));
+    } else { value = []; }
+  }
+} else if (mode === 'colValues') {
+  const t = mainTable();
+  value = [];
+  if (t) {
+    const colName = String(act.column || act.target || act.scope || '').trim();
+    const ths = Array.from(t.querySelectorAll('.el-table__header-wrapper thead th')).filter((th) => th.getBoundingClientRect().width > 0);
+    let colIdx = -1;
+    ths.forEach((th, idx) => { if (String((th.querySelector('.cell') || th).innerText || '').trim() === colName) colIdx = idx; });
+    if (colIdx >= 0) {
+      value = Array.from(t.querySelectorAll('.el-table__body-wrapper tbody tr')).filter((tr) => !tr.closest('.el-table__fixed')).map((tr) => { const tds = Array.from(tr.querySelectorAll('td')); return tds[colIdx] ? cellText(tds[colIdx]) : ''; });
+    }
+  }
+} else if (mode === 'queryValues') {
+  const scope = document.querySelector('.query-search') || document;
+  const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));
+  const map = {};
+  for (const it of items) {
+    const l = it.querySelector('label');
+    const label = l ? clean(l.innerText || l.textContent) : '';
+    if (!label) continue;
+    const inputs = Array.from(it.querySelectorAll('input')).filter(isVis);
+    if (inputs.length === 1) map[label] = inputs[0].value || '';
+    else map[label] = inputs.map((x) => x.value || '');
+  }
+  value = map;
+} else if (mode === 'activeTabLabels') {
+  value = Array.from(document.querySelectorAll('.el-tabs__item.is-active, .tags-view-item.active, .el-tag.is-active, .tags-item.active')).filter(isVis).map((e) => String(e.innerText || '').trim());
+} else if (mode === 'queryLabels') {
+  const scope = document.querySelector('.query-search') || document;
+  const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));
+  value = items.map((it) => { const l = it.querySelector('label'); return l ? clean(l.innerText || l.textContent) : ''; }).filter(Boolean);
+} else if (mode === 'formLabels') {
+  const scope = act.scope ? document.querySelector(act.scope) : (document.querySelector('.form-page') || document);
+  const items = scope ? Array.from(scope.querySelectorAll('.el-form-item')).filter(isVis) : [];
+  value = items.map((it) => { const l = it.querySelector('.el-form-item__label, label'); return l ? clean(l.innerText || l.textContent) : ''; }).filter(Boolean);
+} else if (mode === 'formItemMap') {
+  const scope = document.querySelector('.form-page') || document;
+  const items = Array.from(scope.querySelectorAll('.el-form-item')).filter(isVis);
+  const map = {};
+  for (const it of items) {
+    const l = it.querySelector('.el-form-item__label, label');
+    const label = l ? clean(l.innerText || l.textContent) : '';
+    if (!label) continue;
+    const content = it.querySelector('.el-form-item__content');
+    let txt = content ? String(content.innerText || content.textContent || '').trim() : '';
+    if (l && txt.startsWith(String(l.innerText || '').trim())) txt = txt.slice(String(l.innerText || '').trim().length).trim();
+    if (txt === '-' || txt === '--') txt = '';
+    map[label] = txt;
+  }
+  value = map;
+} else if (mode === 'detailMap') {
+  const scope = document.querySelector('.form-page') || document;
+  const items = Array.from(scope.querySelectorAll('.el-form-item')).filter(isVis);
+  const map = {};
+  for (const it of items) {
+    const l = it.querySelector('.el-form-item__label, label');
+    const label = l ? clean(l.innerText || l.textContent) : '';
+    if (!label) continue;
+    const content = it.querySelector('.el-form-item__content');
+    let txt = content ? String(content.innerText || content.textContent || '').trim() : '';
+    if (l && txt.startsWith(String(l.innerText || '').trim())) txt = txt.slice(String(l.innerText || '').trim().length).trim();
+    if (txt === '-' || txt === '--') txt = '';
+    map[label] = txt;
+  }
+  value = map;
+} else if (mode === 'sections') {
+  const panels = Array.from(document.querySelectorAll('.form-page .el-collapse-item')).filter(isVis);
+  value = panels.map((p) => {
+    const titleEl = p.querySelector('.el-collapse-item__header');
+    return { title: titleEl ? String(titleEl.innerText || '').trim() : '', text: String(p.innerText || '').slice(0, 1500) };
+  });
+} else if (mode === 'collapseSections') {
+  const panels = Array.from(document.querySelectorAll('.form-page .el-collapse-item')).filter(isVis);
+  value = panels.map((p) => {
+    const titleEl = p.querySelector('.el-collapse-item__header, .collapse_title, .title, h3, h4');
+    const labels = Array.from(p.querySelectorAll('.el-form-item')).filter(isVis).map((it) => { const l = it.querySelector('.el-form-item__label, label'); return l ? clean(l.innerText || l.textContent) : ''; }).filter(Boolean);
+    return { title: titleEl ? String(titleEl.innerText || '').trim() : '', labels, text: String(p.innerText || '').slice(0, 1500) };
+  });
+} else if (mode === 'visibleButtonTexts') {
+  const scope = act.scope ? document.querySelector(act.scope) : document.body;
+  value = scope ? Array.from(scope.querySelectorAll('button')).filter(isVis).map((b) => String(b.innerText || '').trim()).filter(Boolean) : [];
+} else if (mode === 'dropdownOptions') {
+  value = Array.from(document.querySelectorAll('.el-select-dropdown__item')).filter(isVis).map((o) => String(o.innerText || o.textContent || '').trim());
+} else if (mode === 'paginationTotal') {
+  const el = Array.from(document.querySelectorAll('.el-pagination__total')).find(isVis);
+  const m = el ? String(el.innerText || '').match(/(\d+)/) : null;
+  value = m ? Number(m[1]) : 0;
+} else if (mode === 'toasts') {
+  value = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((e) => String(e.innerText || '').trim());
+} else if (mode === 'toastClasses') {
+  value = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((e) => String(e.className || ''));
+} else if (mode === 'url') {
+  value = String(location.href);
+} else if (mode === 'value') {
+  const el = act.target ? document.querySelector(act.target) : null;
+  value = el ? (el.value !== undefined ? el.value : el.innerText) : '';
+} else if (mode === 'count') {
+  value = act.target ? Array.from(document.querySelectorAll(act.target)).filter(isVis).length : 0;
+}
+return { ok: true, mode, value };
+"""
+
+_EGO_API_REQUEST_JS = r"""
+let token = '';
+const rawTok = localStorage.getItem('pro_TOKEN');
+if (rawTok) {
+  try {
+    const p = JSON.parse(rawTok);
+    if (p && typeof p === 'object' && typeof p.value === 'string') token = p.value;
+    else if (typeof p === 'string') token = p;
+  } catch (e) { token = String(rawTok).replace(/^"|"$/g, ''); }
+}
+const buildUrl = (path, query) => {
+  let u = String(path || '');
+  if (query && typeof query === 'object') {
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) { if (v !== undefined && v !== null) sp.append(k, String(v)); }
+    const qs = sp.toString();
+    if (qs) u += (u.indexOf('?') >= 0 ? '&' : '?') + qs;
+  }
+  return u;
+};
+const callOne = async (q, b) => {
+  const headers = { Accept: 'application/json' };
+  if (token) headers['Authorization'] = token;
+  if (act.currentMenuContext === true) {
+    try {
+      const pathNow = String(window.location.pathname || '/');
+      const uiRaw = localStorage.getItem('pro_USER_INFO') || localStorage.getItem('USER_INFO');
+      if (uiRaw) {
+        let ui = JSON.parse(uiRaw);
+        for (let d = 0; d < 3; d += 1) {
+          if (!ui || typeof ui !== 'object' || Array.isArray(ui)) break;
+          if (ui.menuList || ui.appList) break;
+          if (ui.value === undefined) break;
+          ui = typeof ui.value === 'string' ? JSON.parse(ui.value) : ui.value;
+        }
+        const norm = (s) => { let p = String(s || '/'); if (!p.startsWith('/')) p = '/' + p; p = p.replace(/\/{2,}/g, '/'); return p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p; };
+        const cur = norm(pathNow);
+        let best = null;
+        const walk = (items) => {
+          if (!Array.isArray(items)) return;
+          for (const it of items) {
+            if (!it) continue;
+            const mu = norm(it.menuUrl);
+            if (it.menuToken && (cur === mu || cur.startsWith(mu + '/')) && (!best || mu.length > best.url.length)) best = { url: mu, token: String(it.menuToken) };
+            if (Array.isArray(it.childList)) walk(it.childList);
+          }
+        };
+        if (Array.isArray(ui.menuList)) walk(ui.menuList);
+        if (Array.isArray(ui.appList)) for (const app of ui.appList) if (app) walk(app.menuList);
+        if (best) { headers['X-Menu-Url'] = best.url; headers['X-Menu-Token'] = best.token; }
+      }
+    } catch (e) {}
+  }
+  const init = { method: act.method || 'POST', headers, credentials: 'include' };
+  if ((act.method || 'POST') !== 'GET' && b !== undefined && b !== null) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(b);
+  }
+  try {
+    const resp = await fetch(buildUrl(act.path, q), init);
+    const txt = await resp.text();
+    let j = null;
+    try { j = JSON.parse(txt); } catch (e) { j = { raw: txt.slice(0, 1000) }; }
+    return { status: resp.status, body: j };
+  } catch (e) {
+    return { status: 0, body: { success: false, message: String(e && e.message ? e.message : e) }, error: String(e) };
+  }
+};
+let results = [];
+if (Array.isArray(act.requests) && act.requests.length) {
+  results = await Promise.all(act.requests.map((r) => callOne(r.query || act.query || {}, r.body !== undefined ? r.body : act.body)));
+} else {
+  const n = Math.max(1, Math.min(10, Number(act.concurrency || 1)));
+  const tasks = [];
+  for (let i = 0; i < n; i += 1) tasks.push(callOne(act.query || {}, act.body));
+  results = await Promise.all(tasks);
+}
+const first = results[0] || { status: 0, body: null };
+return { ok: true, status: first.status, body: first.body, results };
+"""
 
 
 def build_ego_browser_script(
@@ -1941,14 +3294,7 @@ def build_ego_browser_script(
         lines.append("  await page.click(ACTION.target, { timeout: ACTION.timeout });")
         lines.append("  result = { ok: true };")
     elif kind == "select":
-        lines.append(
-            "  const option = ACTION.label !== undefined ? { label: ACTION.label } : "
-            "(ACTION.values !== undefined ? ACTION.values : ACTION.value);"
-        )
-        lines.append(
-            "  await page.selectOption(ACTION.target, option, { timeout: ACTION.timeout });"
-        )
-        lines.append("  result = { ok: true };")
+        lines.extend(_EGO_SELECT_LINES)
     elif kind == "wait":
         if "ms" in action:
             lines.append(
@@ -1974,7 +3320,7 @@ def build_ego_browser_script(
         lines.append("  result = { ok: true };")
     elif kind == "snapshot":
         lines.append(
-            '  const snapshot = await page.snapshot({ scope: ACTION.scope === "full_page" ? "full_page" : "only_within_viewport" });'
+            '  const snapshot = ACTION.scope === "full_page" ? await page.snapshot({ scope: "full_page" }) : await page.snapshot();'
         )
         lines.append("  result = { ok: true, snapshot: String(snapshot) };")
     elif kind == "screenshot":
@@ -1985,20 +3331,7 @@ def build_ego_browser_script(
     elif kind == "assertText":
         lines.extend(
             [
-                "  await page.waitForFunction(({ target, contains, equals, notContains }) => {",
-                "    const element = target ? document.querySelector(target) : document.body;",
-                "    if (!element) { return false; }",
-                '    const text = String(element.innerText || element.textContent || "");',
-                "    if (contains !== undefined && !text.includes(contains)) { return false; }",
-                "    if (equals !== undefined && text !== equals) { return false; }",
-                "    if (notContains !== undefined && text.includes(notContains)) { return false; }",
-                "    return true;",
-                "  }, {",
-                "    target: ACTION.target || null,",
-                "    contains: ACTION.contains,",
-                "    equals: ACTION.equals,",
-                "    notContains: ACTION.notContains",
-                "  }, { timeout: ACTION.timeout });",
+                "  await new Promise((resolve) => setTimeout(resolve, Math.min(300, ACTION.timeout)));",
                 "  const actual = await page.evaluate((selector) => {",
                 "    const element = selector ? document.querySelector(selector) : document.body;",
                 '    return element ? String(element.innerText || element.textContent || "") : "";',
@@ -2016,6 +3349,111 @@ def build_ego_browser_script(
             '  await page.waitForSelector(ACTION.target, { state: ACTION.state || "visible", timeout: ACTION.timeout });'
         )
         lines.append("  result = { ok: true, matched: 1 };")
+    elif kind == "fillQueryField":
+        lines.append(
+            "  result = await page.evaluate(async (act) => {"
+        )
+        lines.extend(_js_indented(_EGO_FILL_QUERY_FIELD_JS))
+        lines.append("  }, ACTION);")
+    elif kind == "selectQueryOption":
+        lines.extend(_ego_select_option_lines("ACTION", "ACTION.timeout"))
+    elif kind == "clickText":
+        lines.append("  const markRes = await page.evaluate((act) => {")
+        lines.extend(_js_indented(_EGO_CLICK_TEXT_JS))
+        lines.append("  }, ACTION);")
+        lines.append("  if (!markRes.ok) {")
+        lines.append("    result = markRes;")
+        lines.append("  } else {")
+        lines.append('    await page.click(\'css=[data-rv6-btn="1"]\', { timeout: ACTION.timeout });')
+        lines.append("    await new Promise((r) => setTimeout(r, 400));")
+        lines.append("    result = { ok: true, clicked: markRes.text, url: await page.url() };")
+        lines.append("  }")
+    elif kind == "clickDialogButton":
+        lines.append("  const markDlg = await page.evaluate((btnText) => {")
+        lines.append("    document.querySelectorAll('[data-rv6-dlgbtn]').forEach((el) => el.removeAttribute('data-rv6-dlgbtn'));")
+        lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+        lines.append("    const boxes = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).filter(isVis);")
+        lines.append("    const box = boxes[boxes.length - 1];")
+        lines.append("    if (!box) return { ok: false, error: 'DIALOG_NOT_FOUND' };")
+        lines.append("    const want = String(btnText || '').trim();")
+        lines.append("    const btns = Array.from(box.querySelectorAll('button')).filter(isVis);")
+        lines.append("    const btn = btns.find((b) => String(b.innerText || b.textContent || '').trim() === want) || (want === '确认' ? btns.find((b) => /^(确定|确认|是)/.test(String(b.innerText || '').trim())) : null);")
+        lines.append("    if (!btn) return { ok: false, error: 'DIALOG_BUTTON_NOT_FOUND: ' + want, buttons: btns.map((b) => String(b.innerText || '').trim()) };")
+        lines.append("    window.__rv6DlgToasts = [];")
+        lines.append("    window.__rv6DlgObserver && window.__rv6DlgObserver.disconnect();")
+        lines.append("    window.__rv6DlgObserver = new MutationObserver(() => {")
+        lines.append("      for (const el of Array.from(document.querySelectorAll('.el-message'))) {")
+        lines.append("        const t = String(el.innerText || el.textContent || '').trim();")
+        lines.append("        if (t && !window.__rv6DlgToasts.some((x) => x.text === t)) window.__rv6DlgToasts.push({ text: t, className: String(el.className || '') });")
+        lines.append("      }")
+        lines.append("    });")
+        lines.append("    window.__rv6DlgObserver.observe(document.body, { childList: true, subtree: true, characterData: true });")
+        lines.append("    btn.setAttribute('data-rv6-dlgbtn', '1');")
+        lines.append("    return { ok: true, marked: true, buttonText: String(btn.innerText || '').trim() };")
+        lines.append("  }, ACTION.buttonText);")
+        lines.append("  if (!markDlg.ok) {")
+        lines.append("    result = markDlg;")
+        lines.append("  } else {")
+        lines.append('    await page.click(\'css=[data-rv6-dlgbtn="1"]\', { timeout: ACTION.timeout });')
+        lines.append("    await new Promise((r) => setTimeout(r, 1800));")
+        lines.append("    const afterDlg = await page.evaluate(() => {")
+        lines.append("      if (window.__rv6DlgObserver) window.__rv6DlgObserver.disconnect();")
+        lines.append("      const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+        lines.append("      const msgs = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((el) => ({ text: String(el.innerText || '').trim(), className: String(el.className || '') }));")
+        lines.append("      for (const m of msgs) { if (!(window.__rv6DlgToasts || []).some((x) => x.text === m.text)) (window.__rv6DlgToasts = window.__rv6DlgToasts || []).push(m); }")
+        lines.append("      const details = window.__rv6DlgToasts || [];")
+        lines.append("      const stillOpen = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).some(isVis);")
+        lines.append("      return { ok: true, toasts: details.map((x) => x.text), toastDetails: details, dialogStillOpen: stillOpen };")
+        lines.append("    });")
+        lines.append("    result = { ...markDlg, ...afterDlg };")
+        lines.append("  }")
+    elif kind == "setVar":
+        lines.append("  result = { ok: true, handledInPython: true };")
+    elif kind == "fillDateRange":
+        lines.append("  const drPrep = await page.evaluate((act) => {")
+        lines.append("    document.querySelectorAll('[data-rv6-dr]').forEach((el) => el.removeAttribute('data-rv6-dr'));")
+        lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+        lines.append("    const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\\s+/g, '').trim();")
+        lines.append("    const scope = document.querySelector('.query-search') || document;")
+        lines.append("    const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));")
+        lines.append("    const hit = items.find((it) => { const l = it.querySelector('label'); return l && clean(l.innerText || l.textContent) === clean(act.label); });")
+        lines.append("    if (!hit) return { ok: false, error: 'QUERY_FIELD_NOT_FOUND: ' + act.label };")
+        lines.append("    const inputs = Array.from(hit.querySelectorAll('input')).filter(isVis);")
+        lines.append("    if (inputs.length < 2) return { ok: false, error: 'DATE_RANGE_INPUTS_NOT_FOUND' };")
+        lines.append("    inputs[0].setAttribute('data-rv6-dr', '0');")
+        lines.append("    inputs[1].setAttribute('data-rv6-dr', '1');")
+        lines.append("    return { ok: true };")
+        lines.append("  }, ACTION);")
+        lines.append("  if (!drPrep.ok) {")
+        lines.append("    result = drPrep;")
+        lines.append("  } else {")
+        lines.append('    await page.click(\'css=[data-rv6-dr="0"]\', { timeout: ACTION.timeout }).catch(() => null);')
+        lines.append('    await page.fill(\'css=[data-rv6-dr="0"]\', ACTION.value[0], { timeout: ACTION.timeout });')
+        lines.append('    await page.fill(\'css=[data-rv6-dr="1"]\', ACTION.value[1], { timeout: ACTION.timeout });')
+        lines.append('    await page.keyboard.press("Enter");')
+        lines.append("    await new Promise((r) => setTimeout(r, 400));")
+        lines.append('    await page.keyboard.press("Escape").catch(() => null);')
+        lines.append("    await new Promise((r) => setTimeout(r, 200));")
+        lines.append("    result = { ok: true, value: ACTION.value };")
+        lines.append("  }")
+    elif kind == "clickRowButton":
+        lines.append(
+            "  result = await page.evaluate(async (act) => {"
+        )
+        lines.extend(_js_indented(_EGO_CLICK_ROW_BUTTON_JS))
+        lines.append("  }, ACTION);")
+    elif kind == "extract":
+        lines.append(
+            "  result = await page.evaluate((act) => {"
+        )
+        lines.extend(_js_indented(_EGO_EXTRACT_JS))
+        lines.append("  }, ACTION);")
+    elif kind == "apiRequest":
+        lines.append(
+            "  result = await page.evaluate(async (act) => {"
+        )
+        lines.extend(_js_indented(_EGO_API_REQUEST_JS))
+        lines.append("  }, ACTION);")
     else:
         raise PlanValidationError(f"不支持的浏览器动作: {kind}")
     lines.extend(
@@ -2262,6 +3700,7 @@ class EgoBrowserCommandAdapter(BrowserCommandAdapter):
             login_url=environment.login_url(),
             home_url=environment.home_url(),
             company_name=environment.company_name,
+            web_origin=environment.web_origin,
             phone=environment.user_phone,
             password=environment.user_password,
             timeout_ms=login_timeout_ms,
@@ -2467,6 +3906,7 @@ def _case_payload(
     duration: str,
     evidence: str,
     note: str = "",
+    screenshots: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": case_id,
@@ -2478,6 +3918,7 @@ def _case_payload(
         "status": status,
         "duration": duration,
         "evidence": evidence or "无执行证据",
+        "screenshots": list(screenshots or []),
     }
     if note:
         payload["note"] = note[:1200]
@@ -2508,14 +3949,11 @@ def _flush_case_logs(
         if not entries:
             continue
         lines = [
-            redact_text(
-                environment,
-                json.dumps(
-                    _redact_value(environment, entry, extra_secrets),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
-                extra_secrets,
+            json.dumps(
+                _redact_value(environment, entry, extra_secrets),
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
             )
             for entry in entries
         ]
@@ -2534,6 +3972,7 @@ def _failure_payload(
     note: str,
     environment: TcEnvironment,
     extra_secrets: Sequence[str],
+    screenshots: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     return _case_payload(
         case_id=str(case["id"]),
@@ -2546,7 +3985,168 @@ def _failure_payload(
         duration=duration,
         evidence=evidence,
         note=redact_text(environment, note, extra_secrets),
+        screenshots=screenshots,
     )
+
+
+def _fixture_failure_message(payload: Any, status: Any) -> str:
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return f"HTTP {status!r}"
+    if isinstance(payload, Mapping):
+        msg = payload.get("message") or payload.get("msg")
+        errors = payload.get("errors")
+        if not msg and isinstance(errors, list) and errors and isinstance(errors[0], Mapping):
+            msg = errors[0].get("message")
+        return str(msg or "接口返回 success=false")
+    return "响应格式异常"
+
+
+def _lookup_created_entity(
+    *,
+    path: str,
+    resolved_body: Mapping[str, Any],
+    environment: TcEnvironment,
+    token: str,
+    headers: Mapping[str, str],
+    api_request_fn: Callable[..., dict[str, Any]],
+    timeout: int,
+) -> tuple[dict[str, Any] | None, Mapping[str, Any] | None]:
+    """Query back a newly created business object so aliases expose real id/code."""
+    lookup_path = ""
+    lookup_body: dict[str, Any] = {"pageNum": 1, "pageSize": 100}
+    matcher: Callable[[Mapping[str, Any]], bool] | None = None
+    records_key = "records"
+
+    if path.endswith("/shelf-recycle/create") or path.endswith("/loading-delivery/create") or path.endswith("/outbound-review/create"):
+        lookup_path = "/api/business/transfer/task/page"
+        lookup_body = {"pageNum": 1, "pageSize": 100}
+        task_type = {"shelf-recycle": 7, "loading-delivery": 6, "outbound-review": 5}
+        for key, val in task_type.items():
+            if key in path:
+                lookup_body["taskType"] = val
+        src_biz_code = str(resolved_body.get("sourceBusinessCode") or "").strip()
+        src_pos_code = str(resolved_body.get("sourcePositionCode") or "").strip()
+        src_biz_id = str(resolved_body.get("sourceBusinessId") or "").strip()
+        if src_biz_code:
+            def match_biz(rec: Mapping[str, Any]) -> bool:
+                if str(rec.get("sourceBusinessCode") or "") != src_biz_code:
+                    return False
+                if src_biz_id and src_biz_id.lstrip("-").isdigit():
+                    return str(rec.get("sourceBusinessId") or "") == src_biz_id
+                return True
+            matcher = match_biz
+        elif src_pos_code:
+            def match_pos(rec: Mapping[str, Any]) -> bool:
+                return str(rec.get("sourcePositionCode") or "") == src_pos_code
+            matcher = match_pos
+    elif path.endswith("/area/add"):
+        lookup_path = "/api/warehouse/area/list"
+        lookup_body = {"pageNum": 1, "pageSize": 500}
+        area_code = str(resolved_body.get("areaCode") or "").strip()
+        def match_area(rec: Mapping[str, Any]) -> bool:
+            return str(rec.get("areaCode") or "") == area_code
+        matcher = match_area
+    elif path.endswith("/position/add"):
+        lookup_path = "/api/warehouse/position/list"
+        lookup_body = {"pageNum": 1, "pageSize": 1000}
+        pos_code = str(resolved_body.get("positionCode") or "").strip()
+        area_id = str(resolved_body.get("areaId") or "").strip()
+        def match_p(rec: Mapping[str, Any]) -> bool:
+            same_code = str(rec.get("positionCode") or "") == pos_code
+            same_area = not area_id or str(rec.get("areaId") or "") == area_id
+            return same_code and same_area
+        matcher = match_p
+    elif path.endswith("/container/add"):
+        lookup_path = "/api/business/container/page"
+        lookup_body = {"pageNum": 1, "pageSize": 200}
+        cc = str(resolved_body.get("containerCode") or "").strip()
+        def match_c(rec: Mapping[str, Any]) -> bool:
+            return str(rec.get("containerCode") or rec.get("code") or "") == cc
+        matcher = match_c
+
+    if not lookup_path or matcher is None:
+        return None, None
+    response = api_request_fn(
+        environment,
+        token,
+        method="POST",
+        path=lookup_path,
+        body=lookup_body,
+        query=None,
+        headers=dict(headers),
+        timeout=max(5, timeout),
+    )
+    payload = response.get("json") if isinstance(response, Mapping) else None
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, Mapping):
+        records = data.get("records") or data.get("list") or data.get("rows") or []
+    else:
+        records = []
+    if not isinstance(records, list):
+        records = []
+    matched = [r for r in records if isinstance(r, Mapping) and matcher(r)]
+    matched.sort(key=lambda r: int(r.get("id") or 0) if str(r.get("id") or "0").isdigit() else 0, reverse=True)
+    if not matched:
+        return None, response
+    rec = dict(matched[0])
+    return rec, response
+
+
+def _evaluate_business_error_response(response: Mapping[str, Any], *, require_error_code: bool = True) -> tuple[bool, str]:
+    status = response.get("status")
+    body = response.get("body")
+    if not isinstance(status, int) or status >= 500:
+        return False, f"HTTP 状态异常: {status!r}（文档要求不出现 HTTP 500）"
+    if status in (401, 403):
+        return False, f"HTTP {status} 鉴权异常"
+    success_val = body.get("success") if isinstance(body, Mapping) else None
+    errors = body.get("errors") if isinstance(body, Mapping) else None
+    err_msg = _fixture_failure_message(body, 200) if success_val is False else ""
+    if success_val is True and not (isinstance(errors, list) and errors):
+        return False, f"预期业务拒绝但返回 success=true: {_short_value(body, 200)}"
+    code = errors[0].get("code") if isinstance(errors, list) and errors and isinstance(errors[0], Mapping) else None
+    if require_error_code and code is not None and str(code) != "500":
+        return False, f"业务错误码非 500: code={code}"
+    if not err_msg:
+        return False, f"success=false 但错误信息为空: {_short_value(body, 200)}"
+    return True, ""
+
+
+def _is_safe_readonly_get_path(path: str, capability_set: CapabilitySet) -> bool:
+    if not path.startswith("/api/"):
+        return False
+    for seg in ("delete", "remove", "update", "add", "create", "cancel", "assign", "dispatch", "complete", "occupy", "stockin", "stockout", "role", "user", "tenant", "auth", "login", "menu", "privilege"):
+        if seg in path.lower():
+            return False
+    for item in capability_set.index.values():
+        if item.get("method") == "GET" and item.get("path") == path and item.get("intent") not in ("query", None):
+            # allow read-only GET endpoints even if intent not explicitly query only when tokens look read-only
+            pass
+    return True
+
+
+def _count_readonly_assertions_from_logs(logs: Mapping[str, Any]) -> int:
+    total = 0
+    for entry in logs.get("browser") or []:
+        if not isinstance(entry, Mapping) or entry.get("skipped"):
+            continue
+        action = entry.get("action")
+        if not isinstance(action, Mapping):
+            continue
+        atype = action.get("type")
+        if atype in ("assertText", "assertSelector", "assertVar"):
+            total += 1
+        elif atype == "apiRequest" and action.get("expectBusinessError") is True:
+            total += 1
+    for entry in logs.get("api") or []:
+        if isinstance(entry, Mapping) and entry.get("stage") == "assertion":
+            total += 1
+    for entry in logs.get("db") or []:
+        if isinstance(entry, Mapping) and not entry.get("error"):
+            total += 1
+    return total
 
 
 def _execute_case(
@@ -2568,13 +4168,26 @@ def _execute_case(
     secret_pool: list[str],
     request_timeout_seconds: int,
     stats: CaseStats | None = None,
+    owned: dict[str, set[str]] | None = None,
+    doc_id_by_path: Mapping[str, str] | None = None,
+    duplicate_case_ids: set[str] | None = None,
+    warehouse_cache: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], CaseStats]:
     case_id = str(case["id"])
     document_path = str(case.get("documentPath") or "")
     started = time.monotonic()
     case_deadline = started + float(timeout_seconds)
     stats = stats if stats is not None else CaseStats()
+    teardown_done = False
+    owned = owned if owned is not None else _new_owned_registry()
+    doc_id_by_path = doc_id_by_path or {}
+    duplicate_case_ids = duplicate_case_ids or set()
     effective_assertions = 0
+    assertion_failures: list[str] = []
+    prereq_errors: list[str] = []
+    env_blockers: list[str] = []
+    skipped_browser_steps = 0
+    action_errors: list[str] = []
     logs: dict[str, list[Mapping[str, Any]]] = {"browser": [], "api": [], "db": []}
     case_dir = evidence_root / doc_id / case_id
     screenshot_dir = case_dir / "screenshots"
@@ -2587,6 +4200,111 @@ def _execute_case(
         document_path=document_path,
         case_id=case_id,
     )
+    case_digits = re.sub(r"\D", "", case_id)[-3:] or "000"
+    run_short = re.sub(r"[^A-Za-z0-9]", "", run_id)[-6:]
+    short_seed = f"R{run_short}{case_digits}{uuid.uuid4().hex[:4]}"
+    variables["shortKey"] = short_seed
+    variables["vars"]["shortKey"] = short_seed
+    variables["bizId"] = int(uuid.uuid4().int % 1_000_000_000_000) + int(case_digits) * 1000
+    variables["vars"]["bizId"] = variables["bizId"]
+    variables["caseBizId"] = int(uuid.uuid4().int % 1_000_000_000_000) + int(case_digits) * 1000
+    variables["vars"]["caseBizId"] = variables["caseBizId"]
+    transfer_task_cfg = getattr(environment, "transfer_task", {}) or {}
+    default_warehouse_id = str(transfer_task_cfg.get("warehouse_id") or "").strip()
+    case_payload_text = json.dumps(
+        {
+            "fixtures": case.get("fixtures") or [],
+            "browser": case.get("browser") or [],
+            "apiAssertions": case.get("apiAssertions") or [],
+            "dbAssertions": case.get("dbAssertions") or [],
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    needs_warehouse = (
+        "warehouseId" in case_payload_text or "caseWarehouseId" in case_payload_text
+    )
+    if not default_warehouse_id and needs_warehouse:
+        if warehouse_cache is not None and warehouse_cache.get("warehouseId") is not None:
+            default_warehouse_id = warehouse_cache["warehouseId"]
+        else:
+            try:
+                warehouse_rows = db_query_runner(
+                    environment,
+                    "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position "
+                    "WHERE warehouse_id IS NOT NULL LIMIT 1",
+                )
+                if (
+                    isinstance(warehouse_rows, list)
+                    and warehouse_rows
+                    and isinstance(warehouse_rows[0], Mapping)
+                ):
+                    default_warehouse_id = str(
+                        warehouse_rows[0].get("warehouse_id") or ""
+                    ).strip()
+            except Exception:
+                default_warehouse_id = ""
+            if warehouse_cache is not None:
+                warehouse_cache["warehouseId"] = default_warehouse_id
+    variables["warehouseId"] = default_warehouse_id
+    variables["vars"]["warehouseId"] = default_warehouse_id
+    variables["caseWarehouseId"] = default_warehouse_id
+    variables["vars"]["caseWarehouseId"] = variables["caseWarehouseId"]
+    variables["areaOrder"] = 1000 + int(case_digits)
+    variables["vars"]["areaOrder"] = variables["areaOrder"]
+    variables["areaOrder2"] = 2000 + int(case_digits)
+    variables["vars"]["areaOrder2"] = variables["areaOrder2"]
+    variables["areaOrder3"] = 3000 + int(case_digits)
+    variables["vars"]["areaOrder3"] = variables["areaOrder3"]
+    variables["transferTask"] = getattr(environment, "transfer_task", {}) or {}
+    owned_area_meta = variables.setdefault("_ownedAreaMeta", {})
+    case_area_ids_before = set(owned.get("area_ids", set()))
+    case_position_ids_before = set(owned.get("position_ids", set()))
+
+    # Re-map fixture `area/add` areaOrder values to currently free integers in 30000..99999
+    # preserving their relative order, so re-running `execute-tc` never collides with retained areas.
+    area_order_map: dict[int, int] = {}
+    free_area_orders: list[int] = []
+    next_area_order_idx = 0
+    has_area_add = any(
+        str(f.get("path") or "").endswith("/area/add") or str(f.get("capability") or "").endswith("/area/add")
+        for f in (case.get("fixtures") or [])
+        if isinstance(f, Mapping)
+    )
+    if has_area_add:
+        try:
+            occupied_rows = db_query_runner(
+                environment,
+                "SELECT DISTINCT area_order FROM t_business_warehouse_area WHERE is_deleted = '0' LIMIT 5000",
+            )
+            occupied_orders = {
+                int(str(row.get("area_order")))
+                for row in (occupied_rows or [])
+                if isinstance(row, Mapping) and str(row.get("area_order") or "").lstrip("-").isdigit()
+            }
+            free_area_orders = [v for v in range(30000, 100000) if v not in occupied_orders]
+        except Exception:
+            free_area_orders = []
+
+    def _remap_fixture_area_order(path: str, body: Any) -> Any:
+        nonlocal next_area_order_idx
+        if (
+            not free_area_orders
+            or not path.endswith("/area/add")
+            or not isinstance(body, dict)
+            or body.get("areaOrder") in (None, "")
+        ):
+            return body
+        raw_order = body.get("areaOrder")
+        key_val = int(str(raw_order)) if str(raw_order).strip().lstrip("-").isdigit() else str(raw_order)
+        if key_val not in area_order_map:
+            idx = min(len(free_area_orders) - 1, next_area_order_idx * 3)
+            area_order_map[key_val] = free_area_orders[idx]
+            next_area_order_idx += 1
+        updated = dict(body)
+        updated["areaOrder"] = area_order_map[key_val]
+        return updated
+
     blocked_reason = str(case.get("blockedReason") or "").strip()
     fixture_list = [
         item for item in case.get("fixtures") or [] if isinstance(item, Mapping)
@@ -2601,36 +4319,147 @@ def _execute_case(
         item for item in case.get("dbAssertions") or [] if isinstance(item, Mapping)
     ]
 
+    def _case_data_summary() -> str:
+        declared = str(case.get("dataSummary") or "").strip()
+        if declared:
+            return declared
+        return _data_summary(case, stats.created_objects, len(fixture_list))
+
+    def _case_screenshot_paths() -> list[str]:
+        case_dirname = tc_evidence_case_dirname(
+            case_id, document_path, doc_id_by_path, duplicate_case_ids
+        )
+        if not screenshot_dir.is_dir():
+            return []
+        return [
+            tc_evidence_relative_path(case_dirname, p.name)
+            for p in sorted(screenshot_dir.glob("*.png"), key=lambda item: item.name)
+            if p.is_file()
+        ]
+
+    def _quarantine_owned_positions() -> list[str]:
+        """Disable still-enabled positions created by THIS case, even if it later ends as blocked/failed."""
+        new_area_ids = {
+            aid for aid in owned.get("area_ids", set()) if aid and aid not in case_area_ids_before
+        }
+        area_ids = sorted(new_area_ids)
+        if not area_ids:
+            return []
+        warnings: list[str] = []
+        try:
+            token, headers = ensure_auth()
+        except Exception as exc:
+            return [f"收尾隔离登录态获取失败: {type(exc).__name__}"]
+        seen_positions: set[str] = set()
+        for aid in area_ids:
+            try:
+                listing = api_request_fn(
+                    environment,
+                    token,
+                    method="POST",
+                    path="/api/warehouse/position/list",
+                    body={"areaId": str(aid), "pageNum": 1, "pageSize": 200},
+                    query=None,
+                    headers=dict(headers),
+                    timeout=10,
+                )
+            except Exception as exc:
+                warnings.append(f"库区 {aid} 库位查询失败: {type(exc).__name__}")
+                continue
+            payload = listing.get("json") if isinstance(listing, Mapping) else None
+            data = payload.get("data") if isinstance(payload, Mapping) else None
+            records = data.get("records") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
+            if not isinstance(records, list):
+                records = []
+            for rec in records:
+                if not isinstance(rec, Mapping):
+                    continue
+                pid = str(rec.get("id") or rec.get("positionId") or "")
+                if not pid or pid in seen_positions:
+                    continue
+                seen_positions.add(pid)
+                if str(rec.get("status")) == "1":
+                    continue
+                body = {
+                    "id": pid,
+                    "areaId": str(rec.get("areaId") or aid),
+                    "positionCode": str(rec.get("positionCode") or rec.get("code") or pid),
+                    "positionName": str(rec.get("positionName") or rec.get("positionCode") or pid),
+                    "columnNo": rec.get("columnNo") or 1,
+                    "rowNo": rec.get("rowNo") or 1,
+                    "maxStackLayers": max(1, int(rec.get("maxStackLayers") or 1)),
+                    "status": "1",
+                }
+                try:
+                    resp = api_request_fn(
+                        environment,
+                        token,
+                        method="POST",
+                        path="/api/warehouse/position/update",
+                        body=body,
+                        query=None,
+                        headers=dict(headers),
+                        timeout=10,
+                    )
+                except Exception as exc:
+                    warnings.append(f"库位 {pid} 收尾禁用异常: {type(exc).__name__}")
+                    continue
+                rjson = resp.get("json") if isinstance(resp, Mapping) else None
+                ok = isinstance(rjson, Mapping) and rjson.get("success") is True
+                logs["api"].append(
+                    {
+                        "stage": "teardown_quarantine",
+                        "path": "/api/warehouse/position/update",
+                        "positionId": pid,
+                        "statusCode": resp.get("status") if isinstance(resp, Mapping) else None,
+                        "ok": ok,
+                        "response": rjson,
+                    }
+                )
+                if not ok:
+                    warnings.append(f"库位 {pid} 收尾禁用未成功")
+        return warnings
+
     def finish(status: str, note: str = "") -> tuple[dict[str, Any], CaseStats]:
+        nonlocal teardown_done
+        if not teardown_done:
+            teardown_done = True
+            try:
+                quarantine_warnings = _quarantine_owned_positions()
+            except Exception as exc:
+                quarantine_warnings = [f"收尾隔离异常: {type(exc).__name__}"]
+            if quarantine_warnings:
+                note = (note + " | " if note else "") + "收尾隔离告警: " + "；".join(quarantine_warnings[:3])
+        stats.read_only_assertions = _count_readonly_assertions_from_logs(logs)
         counts = _flush_case_logs(case_dir, logs, environment, secret_pool)
         stats.browser_logs = counts["browser"]
-        log_count = counts["browser"] + counts["api"] + counts["db"]
-        evidence = (
-            f"{stats.screenshots} 截图 · {log_count} 日志"
-            if stats.screenshots or log_count
-            else "无执行证据"
-        )
+        shot_paths = _case_screenshot_paths()
+        evidence = f"{len(shot_paths)} 张截图" if shot_paths else "无执行证据"
         payload = _failure_payload(
             case=case,
             status=status,
             duration=format_duration(time.monotonic() - started),
-            data_summary=_data_summary(case, stats.created_objects, len(fixture_list)),
+            data_summary=_case_data_summary(),
             evidence=evidence,
-            note=note,
+            note=note or str(case.get("note") or "").strip(),
             environment=environment,
             extra_secrets=secret_pool,
+            screenshots=shot_paths,
         )
         return payload, stats
 
     if blocked_reason:
         return finish("blocked", blocked_reason)
 
-    # 1. Fixtures: only through admitted create capabilities.
+
+    # 1. Fixtures via admitted capabilities; failures isolate to dependent variables.
     for index, fixture in enumerate(fixture_list, 1):
         remaining_seconds = case_deadline - time.monotonic()
         if remaining_seconds <= 0:
-            return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
+            prereq_errors.append(f"FIXTURE_TIMEOUT: 超过 {timeout_seconds}s，剩余前置跳过")
+            break
         capability_id = _fixture_capability_id(fixture)
+        alias = str(fixture.get("alias") or f"fixture{index}")
         capability = capability_set.index.get(capability_id)
         if capability is None:
             code = (
@@ -2638,17 +4467,25 @@ def _execute_case(
                 if capability_id in capability_set.blocked_ids
                 else "API_CAPABILITY_NOT_ALLOWED"
             )
+            try:
+                validate_fixture(fixture)
+            except PlanValidationError as exc:
+                code = str(exc)
             logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "error": code}
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": code}
             )
-            return finish("blocked", f"{code}: {capability_id}")
+            prereq_errors.append(f"{code}: {capability_id} (alias={alias})")
+            continue
         method = str(capability.get("method") or "POST").upper()
         path = str(capability.get("path") or "")
+        intent = str(capability.get("intent") or "create")
+        is_whitelisted = path in TC_BUSINESS_ACTION_PATHS
         if not path.startswith("/api/"):
             logs["api"].append(
                 {"stage": "fixture", "index": index, "capability": capability_id, "error": "CAPABILITY_PATH_INVALID"}
             )
-            return finish("blocked", f"API_CAPABILITY_INVALID: {capability_id}")
+            prereq_errors.append(f"API_CAPABILITY_INVALID: {capability_id}")
+            continue
         fields = [
             str(item.get("name"))
             for item in capability.get("fields") or []
@@ -2659,159 +4496,304 @@ def _execute_case(
             for item in capability.get("queryFields") or []
             if isinstance(item, Mapping) and item.get("name")
         ]
-        if not fields:
+        if not fields and not query_fields and not is_whitelisted and intent != "create":
             logs["api"].append(
                 {"stage": "fixture", "index": index, "capability": capability_id, "error": "FIXTURE_FIELDS_UNRESOLVED"}
             )
-            return finish("blocked", f"FIXTURE_FIELDS_UNRESOLVED: {capability_id}")
+            prereq_errors.append(f"FIXTURE_FIELDS_UNRESOLVED: {capability_id}")
+            continue
         object_key = f"{object_prefix}{doc_id}-{case_id}-{index}"
+        short_key = f"{short_seed}-{index}"[:28]
         variables["objectKey"] = object_key
-        variables["identifier"] = object_key
+        variables["shortKey"] = short_key
+        variables["identifier"] = short_key
         variables["fixtureIndex"] = index
+        variables["vars"]["areaOrder"] = variables["areaOrder"]
+        variables["vars"]["areaOrder2"] = variables["areaOrder2"]
+        variables["vars"]["areaOrder3"] = variables["areaOrder3"]
+        variables["vars"]["objectKey"] = object_key
+        variables["vars"]["shortKey"] = short_key
+        variables["bizId"] = int(variables["bizId"]) + 1
         try:
             body = resolve_templates(fixture.get("body") or {}, variables)
             query = resolve_templates(fixture.get("query") or {}, variables)
         except TemplateResolutionError as exc:
             logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "error": str(exc)}
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": str(exc)}
             )
-            return finish("blocked", str(exc))
-        if not isinstance(body, Mapping):
-            return finish("blocked", "FIXTURE_BODY_INVALID: body 必须是对象")
+            prereq_errors.append(f"{alias} 模板未解析: {exc}")
+            continue
+        body = _remap_fixture_area_order(path, body)
+        if not isinstance(body, (Mapping, list)):
+            logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": "FIXTURE_BODY_INVALID"})
+            prereq_errors.append(f"{alias}: FIXTURE_BODY_INVALID body 必须是对象或数组")
+            continue
+        if path.endswith("/position/add") and isinstance(body, dict):
+            meta = owned_area_meta.get(str(body.get("areaId") or ""))
+            if meta:
+                if body.get("bizAttribute") is None and meta.get("bizAttribute") is not None:
+                    body["bizAttribute"] = meta.get("bizAttribute")
+                if body.get("maxStackLayers") is None and meta.get("maxStackLayers") is not None:
+                    body["maxStackLayers"] = meta.get("maxStackLayers")
         forbidden_fields = _forbidden_fixture_fields(
-            body, "body"
-        ) + _forbidden_fixture_fields(query, "query")
+            body, "body", allow_body_id=path.endswith(("/area/update", "/position/update"))
+        ) + _forbidden_fixture_fields(
+            query,
+            "query",
+            allow_query_id=intent != "create" and path in TC_BUSINESS_ACTION_PATHS,
+        )
         if forbidden_fields:
-            note = "FIXTURE_FIELD_FORBIDDEN: 禁止系统/身份字段 " + ", ".join(
-                sorted(forbidden_fields)
-            )
+            note = "FIXTURE_FIELD_FORBIDDEN: " + ", ".join(sorted(forbidden_fields))
             logs["api"].append(
-                {
-                    "stage": "fixture",
-                    "index": index,
-                    "capability": capability_id,
-                    "error": note,
-                }
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
             )
-            return finish("blocked", note)
-        unknown_fields = sorted(set(body) - set(fields))
-        if unknown_fields:
-            note = "FIXTURE_FIELD_NOT_ALLOWED: " + ", ".join(unknown_fields)
-            logs["api"].append(
-                {
-                    "stage": "fixture",
-                    "index": index,
-                    "capability": capability_id,
-                    "error": note,
-                }
-            )
-            return finish("blocked", note)
-        unknown_query_fields = sorted(set(query) - set(query_fields))
-        if unknown_query_fields:
-            note = (
-                "FIXTURE_QUERY_FIELD_NOT_ALLOWED: "
-                + ", ".join(unknown_query_fields)
-            )
-            logs["api"].append(
-                {
-                    "stage": "fixture",
-                    "index": index,
-                    "capability": capability_id,
-                    "error": note,
-                }
-            )
-            return finish("blocked", note)
-        if not body and not query:
-            return finish("blocked", "FIXTURE_BODY_EMPTY: 至少需要非空 body 或 query")
-        if not _contains_template_value(body, object_key) and not _contains_template_value(
-            query, object_key
+            prereq_errors.append(f"{alias}: {note}")
+            continue
+        if not is_whitelisted:
+            unknown_fields = sorted(set(body) - set(fields)) if isinstance(body, Mapping) else []
+            if unknown_fields:
+                note = "FIXTURE_FIELD_NOT_ALLOWED: " + ", ".join(unknown_fields)
+                logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": note})
+                prereq_errors.append(f"{alias}: {note}")
+                continue
+            unknown_query_fields = sorted(set(query) - set(query_fields))
+            if unknown_query_fields:
+                note = "FIXTURE_QUERY_FIELD_NOT_ALLOWED: " + ", ".join(unknown_query_fields)
+                logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": note})
+                prereq_errors.append(f"{alias}: {note}")
+                continue
+        if intent == "create" and not (
+            _contains_template_value(body, object_key)
+            or _contains_template_value(query, object_key)
+            or _contains_template_value(body, short_key)
+            or _contains_template_value(query, short_key)
         ):
-            note = (
-                "FIXTURE_OBJECT_KEY_REQUIRED: fixture 解析后的 body/query "
-                "必须包含本次 objectKey"
-            )
+            # Allow read-like side effect preps (e.g. occupy) marked business_action; for pure creates require traceable key.
+            note = "FIXTURE_OBJECT_KEY_REQUIRED: fixture 解析后的 body/query 必须包含本次 objectKey 或 shortKey"
             logs["api"].append(
-                {
-                    "stage": "fixture",
-                    "index": index,
-                    "capability": capability_id,
-                    "error": note,
-                }
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
             )
-            return finish("blocked", note)
+            prereq_errors.append(f"{alias}: {note}")
+            continue
+        if intent != "create" or path in (
+            "/api/business/transfer/task/shelf-recycle/create",
+            "/api/business/transfer/task/loading-delivery/create",
+            "/api/business/transfer/task/outbound-review/create",
+        ):
+            # For create endpoints validate source positions only if they are pre-existing non-owned IDs? Source positions are owned too.
+            if intent != "create":
+                own_err = validate_api_request_ownership(
+                    {"method": method, "path": path, "query": query, "body": body}, owned
+                )
+                if own_err:
+                    logs["api"].append(
+                        {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": own_err}
+                    )
+                    prereq_errors.append(f"{alias}: {own_err}")
+                    continue
         try:
             token, headers = ensure_auth()
         except Exception as exc:
             note = redact_text(environment, str(exc), secret_pool)
-            if not note.startswith("API_MENU_CONTEXT_MISSING"):
-                note = f"UI_LOGIN_FAILED: {note}"
             logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "error": note}
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
             )
-            return finish("blocked", note)
+            prereq_errors.append(f"{alias} 登录态获取失败: {note}")
+            continue
         try:
             response = api_request_fn(
                 environment,
                 token,
                 method=method,
                 path=path,
-                body=dict(body),
+                body=body if body else None,
                 query=dict(query) if query else None,
                 headers=headers,
-                timeout=max(
-                    1,
-                    min(request_timeout_seconds, int(remaining_seconds)),
-                ),
+                timeout=max(1, min(request_timeout_seconds, int(remaining_seconds))),
             )
         except Exception as exc:
             note = redact_text(environment, f"API_FIXTURE_ERROR: {exc}", secret_pool)
             logs["api"].append(
-                {
-                    "stage": "fixture",
-                    "index": index,
-                    "capability": capability_id,
-                    "error": note,
-                }
+                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
             )
-            return finish("blocked", note)
+            prereq_errors.append(f"{alias}: {note}")
+            continue
         status_code = response.get("status") if isinstance(response, Mapping) else None
         payload_json = response.get("json") if isinstance(response, Mapping) else None
+        succeeded = (
+            isinstance(status_code, int)
+            and 200 <= status_code < 300
+            and not (
+                isinstance(payload_json, Mapping)
+                and (payload_json.get("success") is False or payload_json.get("ok") is False)
+            )
+        )
         logs["api"].append(
             {
                 "stage": "fixture",
                 "index": index,
                 "capability": capability_id,
-                "objectKey": object_key,
+                "alias": alias,
+                "intent": intent,
+                "objectKey": object_key if intent == "create" else None,
+                "shortKey": short_key,
                 "method": method,
                 "path": path,
-                "body": dict(body),
-                "query": dict(query),
+                "body": body,
+                "query": query,
                 "status": status_code,
                 "response": payload_json,
             }
         )
-        if not isinstance(status_code, int) or not 200 <= status_code < 300:
-            return finish(
-                "blocked",
-                f"API_FIXTURE_FAILED: {capability_id} 返回 HTTP {status_code!r}",
-            )
-        if isinstance(payload_json, Mapping) and (
-            payload_json.get("success") is False or payload_json.get("ok") is False
-        ):
-            message = payload_json.get("message") or payload_json.get("msg") or "接口返回失败"
-            return finish(
-                "blocked",
-                f"API_FIXTURE_FAILED: {capability_id} {message}",
-            )
-        stats.created_objects += 1
+        if not succeeded:
+            fail_msg = _fixture_failure_message(payload_json, status_code)
+            if status_code in (401, 403):
+                env_blockers.append(f"API_FIXTURE_AUTH {alias} ({path}): HTTP {status_code}")
+            prereq_errors.append(f"API_FIXTURE_FAILED {alias} ({path}): {fail_msg}")
+            continue
+        if intent == "create":
+            stats.created_objects += 1
         identifier = _extract_created_identifier(payload_json, object_key)
-        alias = str(fixture.get("alias") or f"fixture{index}")
-        variables[alias] = {
+        entity_var: dict[str, Any] = {
             "id": identifier,
-            "key": object_key,
+            "key": short_key,
+            "objectKey": object_key,
             "response": payload_json,
         }
+        storage_payload = payload_json.get("data") if isinstance(payload_json, Mapping) else None
+        storage_items = (
+            storage_payload
+            if isinstance(storage_payload, list)
+            else ([storage_payload] if isinstance(storage_payload, Mapping) else [])
+        )
+        for storage_item in storage_items:
+            if isinstance(storage_item, Mapping) and storage_item.get("storageId") is not None:
+                entity_var["storageId"] = str(storage_item.get("storageId"))
+                break
+        # For business-action fixtures (like assign/dispatch) keep the current owned task info on alias if linked.
+        if intent == "create" and (
+            is_whitelisted
+            or path.endswith(("/area/add", "/position/add", "/container/add", "/shelf-recycle/create"))
+        ):
+            try:
+                rec, lookup_resp = _lookup_created_entity(
+                    path=path,
+                    resolved_body=body if isinstance(body, Mapping) else {},
+                    environment=environment,
+                    token=token,
+                    headers=headers,
+                    api_request_fn=api_request_fn,
+                    timeout=max(5, min(request_timeout_seconds, int(max(1, case_deadline - time.monotonic())))),
+                )
+            except Exception as exc:
+                rec, lookup_resp = None, None
+            logs["api"].append(
+                {
+                    "stage": "lookup",
+                    "index": index,
+                    "path": path,
+                    "found": rec is not None,
+                }
+            )
+            if rec is not None:
+                if path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")):
+                    tid = str(rec.get("id") or "")
+                    tcode = str(rec.get("code") or "")
+                    if tid:
+                        owned["task_ids"].add(tid)
+                    if tcode:
+                        owned["task_codes"].add(tcode)
+                    entity_var.update(
+                        {
+                            "id": tid or identifier,
+                            "code": tcode,
+                            "taskCode": tcode,
+                            "status": rec.get("status"),
+                            "targetPositionId": str(rec.get("targetPositionId") or ""),
+                            "targetPositionCode": rec.get("targetPositionCode"),
+                            "sourcePositionId": str(rec.get("sourcePositionId") or ""),
+                            "sourcePositionCode": rec.get("sourcePositionCode"),
+                            "containerCode": rec.get("containerCode"),
+                            "containerType": rec.get("containerType"),
+                            "sourceBusinessId": rec.get("sourceBusinessId"),
+                            "sourceBusinessCode": rec.get("sourceBusinessCode"),
+                            "taskType": rec.get("taskType"),
+                            "warehouseId": rec.get("warehouseId"),
+                            "targetLayerNo": rec.get("targetLayerNo"),
+                            "deviceCode": rec.get("deviceCode"),
+                            "agvTaskCode": rec.get("agvTaskCode"),
+                            "record": rec,
+                        }
+                    )
+                elif path.endswith("/area/add"):
+                    aid = str(rec.get("id") or rec.get("areaId") or "")
+                    if aid:
+                        owned["area_ids"].add(aid)
+                    entity_var.update(
+                        {
+                            "id": aid,
+                            "areaId": aid,
+                            "areaCode": rec.get("areaCode"),
+                            "areaName": rec.get("areaName"),
+                            "bizAttribute": rec.get("bizAttribute"),
+                            "maxStackLayers": rec.get("maxStackLayers"),
+                            "record": rec,
+                        }
+                    )
+                    owned_area_meta[str(aid)] = {
+                        "bizAttribute": rec.get("bizAttribute"),
+                        "maxStackLayers": rec.get("maxStackLayers"),
+                        "materialCategories": rec.get("materialCategories"),
+                    }
+                elif path.endswith("/position/add"):
+                    pid = str(rec.get("id") or "")
+                    if pid:
+                        owned["position_ids"].add(pid)
+                    entity_var.update(
+                        {
+                            "id": pid,
+                            "positionId": pid,
+                            "areaId": rec.get("areaId") or body.get("areaId"),
+                            "positionCode": rec.get("positionCode"),
+                            "code": rec.get("positionCode"),
+                            "bizAttribute": rec.get("bizAttribute"),
+                            "maxStackLayers": rec.get("maxStackLayers"),
+                            "columnNo": rec.get("columnNo"),
+                            "rowNo": rec.get("rowNo"),
+                            "status": rec.get("status"),
+                            "pickOrder": rec.get("pickOrder"),
+                            "record": rec,
+                        }
+                    )
+                elif path.endswith("/container/add"):
+                    cid = str(rec.get("id") or rec.get("containerId") or "")
+                    if cid:
+                        owned["container_ids"].add(cid)
+                    cc = str(rec.get("containerCode") or rec.get("code") or "")
+                    entity_var.update(
+                        {
+                            "id": cid or cc,
+                            "containerId": cid,
+                            "containerCode": cc,
+                            "code": cc,
+                            "record": rec,
+                        }
+                    )
+            elif path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create", "/area/add", "/position/add", "/container/add")):
+                # Creation succeeded at HTTP level but lookup found no matching record (e.g. upstream dedup/miss):
+                # do not fabricate an id; keep response only so dependent id templates fail cleanly.
+                prereq_errors.append(f"{alias}: 接口返回成功但未回查到新建对象记录 ({path})")
+                variables[alias] = {"key": short_key, "objectKey": object_key, "response": payload_json}
+                continue
+        variables[alias] = entity_var
+        _store_variable(variables, alias, entity_var)
+        if isinstance(body, Mapping) and body.get("id") is not None:
+            pass
+        _register_storage_ids(payload_json, owned)
+        _register_owned_descendant_tasks(payload_json, owned)
 
+    variables["shortKey"] = short_seed
+    variables["vars"]["shortKey"] = short_seed
     # 2. Browser actions in the visible TaskSpace.
     if browser_actions:
         case_dir.mkdir(parents=True, exist_ok=True)
@@ -2819,7 +4801,8 @@ def _execute_case(
         for step, raw_action in enumerate(browser_actions, 1):
             remaining_ms = int((case_deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
-                return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
+                action_errors.append(f"CASE_TIMEOUT: 浏览器步骤 {step} 起超过 {timeout_seconds}s")
+                break
             kind = _canonical_action_type(raw_action.get("type") or raw_action.get("action"))
             screenshot_path = (
                 screenshot_dir / f"{case_id}-{step:02d}.png"
@@ -2834,19 +4817,20 @@ def _execute_case(
                     raw_action,
                     environment=environment,
                     variables=variables,
-                    timeout_ms=remaining_ms,
+                    timeout_ms=min(remaining_ms, 60000),
                     screenshot_path=screenshot_path,
                 )
             except TemplateResolutionError as exc:
-                logs["browser"].append({"step": step, "error": str(exc)})
-                return finish("blocked", str(exc))
+                logs["browser"].append({"step": step, "skipped": True, "error": str(exc), "rawType": kind})
+                skipped_browser_steps += 1
+                prereq_errors.append(f"浏览器步骤 {step}({kind}) 因变量缺失跳过: {exc}")
+                continue
             except PlanValidationError as exc:
-                logs["browser"].append(
-                    {"step": step, "error": f"ACTION_INVALID: {exc}"}
-                )
-                return finish("failed", f"ACTION_INVALID: {exc}")
+                logs["browser"].append({"step": step, "action": dict(raw_action), "error": f"ACTION_INVALID: {exc}"})
+                action_errors.append(f"步骤 {step} ACTION_INVALID: {exc}")
+                continue
             if isinstance(normalized.get("timeout"), int):
-                normalized["timeout"] = min(normalized["timeout"], remaining_ms)
+                normalized["timeout"] = max(1000, min(normalized["timeout"], remaining_ms))
             if isinstance(normalized.get("ms"), int):
                 normalized["ms"] = min(normalized["ms"], remaining_ms)
             context = BrowserActionContext(
@@ -2854,7 +4838,7 @@ def _execute_case(
                 run_id=run_id,
                 case_id=case_id,
                 step=step,
-                timeout_ms=remaining_ms,
+                timeout_ms=max(2000, min(remaining_ms, 90000)),
                 evidence_dir=case_dir,
                 screenshot_path=screenshot_path,
             )
@@ -2867,21 +4851,85 @@ def _execute_case(
                 )
                 log_action = dict(normalized)
                 log_action["path"] = screenshot_logical_path
+            elif kind == "apiRequest":
+                log_action = {k: v for k, v in normalized.items() if k != "body" or len(json.dumps(v, ensure_ascii=False, default=str)) < 2000}
             entry: dict[str, Any] = {"step": step, "action": log_action}
-            if kind in {"assertText", "assertSelector"}:
-                stats.read_only_assertions += 1
+
+            if kind == "setVar":
+                variables[str(normalized["name"])] = normalized.get("value")
+                variables.setdefault("vars", {})[str(normalized["name"])] = normalized.get("value")
+                logs["browser"].append({"step": step, "action": log_action, "response": {"ok": True, "value": normalized.get("value")}})
+                continue
+
+            if kind == "assertVar":
+                found, actual_val = _lookup_variable(str(normalized["name"]), variables)
+                ok, shown, msg = evaluate_var_assertion(found, actual_val, normalized)
+                if not found and not ok:
+                    prereq_errors.append(msg)
+                    logs["browser"].append(
+                        {
+                            "step": step,
+                            "skipped": True,
+                            "rawType": kind,
+                            "error": msg,
+                        }
+                    )
+                    skipped_browser_steps += 1
+                    continue
+                logs["browser"].append(
+                    {
+                        **entry,
+                        "response": {
+                            "ok": ok,
+                            "actual": shown if len(json.dumps(shown, ensure_ascii=False, default=str)) < 3000 else _short_value(shown, 1200),
+                            "error": msg or None,
+                        },
+                    }
+                )
+                if not ok:
+                    note_extra = str(normalized.get("note") or "")
+                    detail = msg + (f"（备注：{note_extra}）" if note_extra else "") + f"；实测值={_short_value(shown, 260)}"
+                    assertion_failures.append(f"assertVar[{normalized['name']}]: {detail}")
+                else:
+                    effective_assertions += 1
+                continue
+
+            if kind == "clickRowButton" and normalized.get("buttonText") != "查看":
+                if str(normalized.get("rowCode") or "") not in owned["task_codes"]:
+                    note = f"OWNERSHIP_CHECK_FAILED: clickRowButton 目标任务编码 {normalized.get('rowCode')} 不在本次运行登记表中"
+                    logs["browser"].append({**entry, "response": {"ok": False, "error": note}})
+                    prereq_errors.append(note)
+                    continue
+            if kind == "apiRequest":
+                own_err = validate_api_request_ownership(normalized, owned)
+                if own_err:
+                    logs["browser"].append({**entry, "response": {"ok": False, "error": own_err}})
+                    prereq_errors.append(own_err)
+                    continue
+
             try:
                 response = adapter.execute(normalized, context)
+                if (
+                    kind == "clickRowButton"
+                    and isinstance(response, dict)
+                    and "ROW_NOT_FOUND" in str(response.get("error") or "")
+                    and case_deadline - time.monotonic() > 5
+                ):
+                    time.sleep(1.5)
+                    response = adapter.execute(normalized, context)
             except BrowserUnavailableError:
                 logs["browser"].append({**entry, "error": "BROWSER_UNAVAILABLE"})
                 _flush_case_logs(case_dir, logs, environment, secret_pool)
                 raise
             except BrowserActionError as exc:
                 logs["browser"].append({**entry, "error": str(exc)})
-                return finish("failed", f"BROWSER_ACTION_FAILED: {exc}")
+                action_errors.append(f"{kind}: {exc}")
+                continue
             if not isinstance(response, dict):
                 logs["browser"].append({**entry, "error": "invalid adapter response"})
-                return finish("failed", "BROWSER_ACTION_FAILED: 适配器返回非对象")
+                action_errors.append(f"{kind}: 适配器返回非对象")
+                continue
+            response = dict(response)
             output_text = response.pop("_output", None)
             if output_text:
                 logs["browser"].append({"step": step, "output": str(output_text)})
@@ -2907,21 +4955,18 @@ def _execute_case(
                     ],
                 )
             logs["browser"].append({**entry, "response": response_for_log})
+
             if kind == "screenshot":
                 assert screenshot_path is not None
                 if response.get("ok") is False or not _screenshot_from_response(
                     response, screenshot_path
                 ):
                     screenshot_path.unlink(missing_ok=True)
-                    return finish(
-                        "failed",
-                        str(response.get("error") or "SCREENSHOT_MISSING: 截图未生成文件"),
-                    )
+                    action_errors.append(str(response.get("error") or "SCREENSHOT_MISSING: 截图未生成文件"))
+                    continue
                 stats.screenshots += 1
             elif kind == "snapshot":
-                snapshot_text = str(
-                    response.get("snapshot") or response.get("text") or ""
-                )
+                snapshot_text = str(response.get("snapshot") or response.get("text") or "")
                 snapshot_dir = case_dir / "snapshots"
                 snapshot_dir.mkdir(parents=True, exist_ok=True)
                 write_text(
@@ -2929,59 +4974,109 @@ def _execute_case(
                     redact_text(environment, snapshot_text, secret_pool),
                 )
                 if response.get("ok") is False:
-                    return finish(
-                        "failed",
-                        str(response.get("error") or "SNAPSHOT_FAILED"),
-                    )
+                    action_errors.append(str(response.get("error") or "SNAPSHOT_FAILED"))
             elif kind in {"assertText", "assertSelector"}:
                 ok, message = _verify_browser_assertion(kind, normalized, response)
                 if not ok:
-                    return finish("failed", f"{kind}: {message}")
+                    assertion_failures.append(f"{kind}: {message}；实测={_short_value(response.get('actual', response.get('ok')), 200)}")
+                    continue
                 effective_assertions += 1
-            elif response.get("ok") is False:
-                return finish(
-                    "failed",
-                    f"{kind}: {response.get('error') or '动作执行失败'}",
+            elif kind == "extract":
+                if response.get("ok") is False:
+                    action_errors.append(f"extract: {response.get('error') or '提取失败'}")
+                    continue
+                val = response.get("value")
+                _store_variable(variables, str(normalized["as"]), val)
+            elif kind == "selectQueryOption" and normalized.get("as"):
+                if response.get("ok") is not False:
+                    _store_variable(variables, str(normalized["as"]), response.get("options") or [])
+            elif kind == "clickRowButton":
+                if normalized.get("saveAs") and response.get("ok") is not False:
+                    _store_variable(variables, str(normalized["saveAs"]), response)
+                _store_variable(variables, "lastClick", response)
+                if response.get("ok") is False:
+                    action_errors.append(
+                        f"clickRowButton({normalized.get('buttonText')}): {response.get('error') or '点击失败'}"
+                    )
+            elif kind == "apiRequest":
+                create_path = str(normalized.get("path") or "")
+                is_create_api = create_path.endswith(
+                    ("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")
                 )
-        if browser_actions:
-            logs["browser"].append({"browser": "completed", "steps": len(browser_actions)})
+                create_succeeded = bool(
+                    is_create_api
+                    and response.get("ok") is not False
+                    and isinstance(response.get("body"), Mapping)
+                    and response["body"].get("success") is not False
+                )
+                if create_succeeded:
+                    _register_owned_create_sources(normalized, owned)
+                save_name = str(normalized.get("saveAs") or "")
+                if normalized.get("expectBusinessError") is True:
+                    ok_neg, msg_neg = _evaluate_business_error_response(
+                        response, require_error_code=normalized.get("expectBusinessErrorCode") is not False
+                    )
+                    logs["browser"][-1]["response"] = {
+                        "ok": ok_neg,
+                        "status": response.get("status"),
+                        "error": None if ok_neg else msg_neg,
+                        "body": _short_value(response.get("body"), 600),
+                    }
+                    if save_name:
+                        _store_variable(variables, save_name, response)
+                    if not ok_neg:
+                        assertion_failures.append(f"apiRequest[{normalized.get('path')}]: {msg_neg}")
+                    else:
+                        effective_assertions += 1
+                    continue
+                if save_name:
+                    _store_variable(variables, save_name, response)
+                _store_variable(variables, "lastApi", response)
+                _register_storage_ids(response.get("body"), owned)
+                _register_owned_descendant_tasks(response.get("body"), owned)
+                for sub in response.get("results") or []:
+                    if isinstance(sub, Mapping):
+                        _register_storage_ids(sub.get("body"), owned)
+                        _register_owned_descendant_tasks(sub.get("body"), owned)
+                if response.get("status") in (401, 403) or response.get("status") == 0:
+                    env_blockers.append(
+                        f"apiRequest {normalized['path']} 环境/鉴权异常 HTTP {response.get('status')}"
+                    )
+            elif response.get("ok") is False:
+                action_errors.append(f"{kind}: {response.get('error') or '动作执行失败'}")
+        logs["browser"].append({"browser": "completed", "steps": len(browser_actions)})
 
-    # 3. API read-only assertions.
+    # 3. API read-only assertions (GET or whitelisted query POST).
     for index, assertion in enumerate(api_assertions, 1):
-        remaining_seconds = case_deadline - time.monotonic()
-        if remaining_seconds <= 0:
-            return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
-        method = "GET"
-        path = str(assertion.get("path") or "")
-        capability_id = f"{method} {path}"
-        if capability_id in capability_set.blocked_ids:
-            return finish(
-                "failed",
-                f"API_ASSERTION_BLOCKED: {capability_id}",
-            )
-        if capability_id in capability_set.index:
-            return finish(
-                "failed",
-                f"API_ASSERTION_MUTATING: {capability_id} 是已准入写接口，不能作为断言",
-            )
+        if case_deadline - time.monotonic() <= 0:
+            action_errors.append(f"CASE_TIMEOUT: 超过 {timeout_seconds}s，API 断言跳过")
+            break
         try:
-            query = (
-                resolve_templates(assertion.get("query"), variables)
-                if "query" in assertion
-                else None
-            )
+            resolved_assertion = resolve_templates(assertion, variables)
         except TemplateResolutionError as exc:
-            return finish("failed", str(exc))
+            prereq_errors.append(f"API 断言 {index} 模板未解析: {exc}")
+            continue
+        method = str(resolved_assertion.get("method") or "GET").upper()
+        path = str(resolved_assertion.get("path") or "")
+        capability_id = f"{method} {path}"
+        if method == "POST":
+            if path not in TC_QUERY_POST_PATHS:
+                assertion_failures.append(f"API_ASSERTION_BLOCKED: {capability_id} 非只读查询白名单")
+                continue
+        else:
+            if capability_id in capability_set.blocked_ids:
+                assertion_failures.append(f"API_ASSERTION_BLOCKED_OR_MUTATING: {capability_id}")
+                continue
+            if not _is_safe_readonly_get_path(path, capability_set):
+                assertion_failures.append(f"API_ASSERTION_NON_QUERY_GET: {capability_id}")
+                continue
+        query = resolved_assertion.get("query") if "query" in resolved_assertion else None
+        body = resolved_assertion.get("body") if method == "POST" and resolved_assertion.get("body") else None
         try:
             token, headers = ensure_auth()
         except Exception as exc:
-            note = redact_text(environment, str(exc), secret_pool)
-            if not note.startswith("API_MENU_CONTEXT_MISSING"):
-                note = f"UI_LOGIN_FAILED: {note}"
-            return finish(
-                "blocked",
-                note,
-            )
+            prereq_errors.append(f"API 断言 {index} 登录态失败: {redact_text(environment, str(exc), secret_pool)}")
+            continue
         stats.read_only_assertions += 1
         try:
             response = api_request_fn(
@@ -2989,22 +5084,17 @@ def _execute_case(
                 token,
                 method=method,
                 path=path,
-                body=None,
+                body=body,
                 query=dict(query) if query else None,
                 headers=headers,
-                timeout=max(
-                    1,
-                    min(request_timeout_seconds, int(remaining_seconds)),
-                ),
+                timeout=max(1, min(request_timeout_seconds, int(max(1, case_deadline - time.monotonic())))),
             )
         except Exception as exc:
             logs["api"].append(
                 {"stage": "assertion", "index": index, "method": method, "path": path, "error": str(exc)}
             )
-            return finish(
-                "failed",
-                redact_text(environment, f"API_ASSERTION_ERROR: {exc}", secret_pool),
-            )
+            assertion_failures.append(redact_text(environment, f"API_ASSERTION_ERROR: {exc}", secret_pool))
+            continue
         logs["api"].append(
             {
                 "stage": "assertion",
@@ -3012,60 +5102,115 @@ def _execute_case(
                 "method": method,
                 "path": path,
                 "query": query,
+                "body": body,
                 "status": response.get("status") if isinstance(response, Mapping) else None,
                 "response": response.get("json") if isinstance(response, Mapping) else response,
             }
         )
+        if resolved_assertion.get("saveAs"):
+            _store_variable(variables, str(resolved_assertion["saveAs"]), response.get("json") if isinstance(response, Mapping) else response)
         ok, message = evaluate_api_assertion(
             response if isinstance(response, Mapping) else {},
-            assertion,
+            resolved_assertion,
         )
         if not ok:
-            return finish("failed", message)
-        effective_assertions += 1
+            payload_snippet = _short_value(response.get("json") if isinstance(response, Mapping) else response, 300)
+            assertion_failures.append(f"{message}；实测摘要={payload_snippet}")
+        else:
+            effective_assertions += 1
 
-    # 4. Read-only database assertions.
+    # 4. Read-only database assertions (templates resolved, SELECT only).
     for index, assertion in enumerate(db_assertions, 1):
         if case_deadline - time.monotonic() <= 0:
-            return finish("failed", f"CASE_TIMEOUT: 超过 {timeout_seconds}s")
+            action_errors.append(f"CASE_TIMEOUT: 超过 {timeout_seconds}s，DB 断言跳过")
+            break
         try:
-            safe_sql = validate_readonly_sql(str(assertion.get("sql") or ""))
+            resolved_db = resolve_templates(assertion, variables)
+        except TemplateResolutionError as exc:
+            prereq_errors.append(f"DB 断言 {index} 模板未解析: {exc}")
+            continue
+        for int_key in ("expectRowCount", "expectRows", "expectMinRows", "expectMaxRows"):
+            if int_key in resolved_db and resolved_db[int_key] is not None:
+                try:
+                    resolved_db[int_key] = int(resolved_db[int_key])
+                except (TypeError, ValueError):
+                    pass
+        try:
+            safe_sql = validate_readonly_sql(str(resolved_db.get("sql") or ""))
         except TcEnvironmentError as exc:
-            return finish("failed", f"DB_ASSERTION_INVALID: {exc}")
+            assertion_failures.append(f"DB_ASSERTION_INVALID: {exc}")
+            continue
         stats.read_only_assertions += 1
         try:
             rows = db_query_runner(environment, safe_sql)
         except Exception as exc:
-            logs["db"].append(
-                {"index": index, "sql": safe_sql, "error": str(exc)}
-            )
-            return finish(
-                "blocked",
-                redact_text(environment, f"DB_ASSERTION_ERROR: {exc}", secret_pool),
-            )
+            logs["db"].append({"index": index, "sql": safe_sql, "error": str(exc)})
+            prereq_errors.append(redact_text(environment, f"DB_ASSERTION_ERROR: {exc}", secret_pool))
+            continue
         row_list = [
             dict(row) if isinstance(row, Mapping) else {"value": row}
             for row in (rows or [])
         ]
         logs["db"].append(
-            {
-                "index": index,
-                "sql": safe_sql,
-                "rowCount": len(row_list),
-                "rows": row_list[:20],
-            }
+            {"index": index, "sql": safe_sql, "rowCount": len(row_list), "rows": row_list[:20]}
         )
-        ok, message = evaluate_db_assertion(row_list, assertion)
+        ok, message = evaluate_db_assertion(row_list, resolved_db)
         if not ok:
-            return finish("failed", message)
-        effective_assertions += 1
+            assertion_failures.append(f"{message}；实测首行={_short_value(row_list[:2], 220)}")
+        else:
+            effective_assertions += 1
 
-    if effective_assertions == 0:
+    flow_blockers = [
+        msg
+        for msg in action_errors
+        if any(
+            token in msg
+            for token in (
+                "ROW_NOT_FOUND",
+                "ROW_BUTTON_NOT_FOUND",
+                "BUTTON_NOT_FOUND",
+                "QUERY_FIELD_NOT_FOUND",
+                "QUERY_INPUT_NOT_FOUND",
+                "SELECT_TRIGGER_NOT_FOUND",
+                "QUERY_SELECT_NOT_FOUND",
+                "TABLE_NOT_FOUND",
+                "CASE_TIMEOUT",
+            )
+        )
+    ]
+    non_flow_action_errors = [msg for msg in action_errors if msg not in flow_blockers]
+    observed_failures = (
+        "；后续断言实测差异: " + " | ".join(assertion_failures[:4])
+        if assertion_failures
+        else ""
+    )
+    if env_blockers and not non_flow_action_errors and not assertion_failures:
+        return finish("blocked", "环境/鉴权异常: " + " | ".join(env_blockers[:4])[:1200])
+    if prereq_errors:
+        detail = " | ".join(prereq_errors[:6])
+        extra = ""
+        if non_flow_action_errors:
+            extra += "；步骤异常: " + " | ".join(non_flow_action_errors[:3])
         return finish(
             "blocked",
-            "NO_EFFECTIVE_ASSERTION: 用例未形成任何有效断言",
+            f"前置未满足（已完成 {effective_assertions} 项有效断言）：{detail}{extra}{observed_failures}"[:1800],
         )
-    return finish("passed")
+    if flow_blockers:
+        detail = " | ".join(flow_blockers[:5])
+        return finish(
+            "blocked",
+            f"测试步骤未能执行到目标对象（已完成 {effective_assertions} 项有效断言）：{detail}{observed_failures}"[:1800],
+        )
+    if assertion_failures or non_flow_action_errors:
+        extra = []
+        if non_flow_action_errors:
+            extra.append("步骤/UI 交互未达预期: " + "; ".join(non_flow_action_errors[:4]))
+        if assertion_failures:
+            extra.append("断言未通过: " + " | ".join(assertion_failures[:6]))
+        return finish("failed", " || ".join(extra)[:1800])
+    if effective_assertions == 0:
+        return finish("blocked", "NO_EFFECTIVE_ASSERTION: 用例未形成任何有效断言")
+    return finish("passed", "")
 
 
 def _empty_tc_data(
@@ -3150,6 +5295,7 @@ def build_tc_data(
                     duration="0s",
                     evidence="无执行证据",
                     note=note,
+                    screenshots=[],
                 )
             )
         status_counts["not_run"] += len(cases) - len(case_results)
@@ -3260,7 +5406,13 @@ def execute_tc_plan(
 
     documents = list(plan.get("documents") or [])
     cases = list(plan.get("cases") or [])
+    warehouse_cache: dict[str, str] = {}
     doc_id_by_path: dict[str, str] = {}
+    id_seen_counts: dict[str, int] = {}
+    for case in cases:
+        cid = str(case.get("id") or "")
+        id_seen_counts[cid] = id_seen_counts.get(cid, 0) + 1
+    duplicate_case_ids = {cid for cid, cnt in id_seen_counts.items() if cnt > 1}
     for index, doc in enumerate(documents, 1):
         if not isinstance(doc, Mapping):
             continue
@@ -3357,12 +5509,12 @@ def execute_tc_plan(
         token = ensure_token()
         menu_url = session_state["menu_url"]
         menu_token = session_state["menu_token"]
-        if not menu_url or not menu_token:
-            reason = session_state["menu_error"] or "MENU_CONTEXT_NOT_FOUND"
-            raise TcEnvironmentError(f"API_MENU_CONTEXT_MISSING: {reason}")
-        return token, {"X-Menu-Url": menu_url, "X-Menu-Token": menu_token}
+        if menu_url and menu_token:
+            return token, {"X-Menu-Url": menu_url, "X-Menu-Token": menu_token}
+        return token, {}
 
     evidence_root.mkdir(parents=True, exist_ok=True)
+    shared_owned = _new_owned_registry()
     profile_id = ""
     created_profile = False
     cleanup_warnings: list[str] = []
@@ -3423,10 +5575,75 @@ def execute_tc_plan(
                     secret_pool=secret_pool,
                     request_timeout_seconds=request_timeout_seconds,
                     stats=active_stats,
+                    owned=shared_owned,
+                    doc_id_by_path=doc_id_by_path,
+                    duplicate_case_ids=duplicate_case_ids,
+                    warehouse_cache=warehouse_cache,
                 )
-            except Exception:
+            except BrowserUnavailableError:
                 created_objects += active_stats.created_objects
+                active_stats.browser_logs = 0
                 raise
+            except Exception as exc:
+                note = redact_text(
+                    environment,
+                    f"CASE_EXECUTOR_ERROR: {type(exc).__name__}: {exc}",
+                    secret_pool,
+                )
+                case_dir = (
+                    evidence_root
+                    / doc_id_by_path.get(normalized_document_path, "d00")
+                    / str(case.get("id"))
+                )
+                case_dir.mkdir(parents=True, exist_ok=True)
+                write_text(
+                    case_dir / "executor-error.log",
+                    note + "\n",
+                )
+                active_stats.browser_logs = 1 if (
+                    case_dir / "browser.log"
+                ).is_file() else 0
+                active_stats.screenshots = len(
+                    list((case_dir / "screenshots").glob("*.png"))
+                ) if (case_dir / "screenshots").is_dir() else 0
+                result = _failure_payload(
+                    case=case,
+                    status="blocked",
+                    duration=format_duration(0),
+                    data_summary=_data_summary(
+                        case, active_stats.created_objects, len(case.get("fixtures") or [])
+                    ),
+                    evidence=(
+                        f"{active_stats.screenshots} 张截图"
+                        if active_stats.screenshots
+                        else "无执行证据"
+                    ),
+                    note=note,
+                    environment=environment,
+                    extra_secrets=secret_pool,
+                    screenshots=[
+                        tc_evidence_relative_path(
+                            tc_evidence_case_dirname(
+                                str(case.get("id") or ""),
+                                normalized_document_path,
+                                doc_id_by_path,
+                                duplicate_case_ids,
+                            ),
+                            p.name,
+                        )
+                        for p in sorted(
+                            (
+                                evidence_root
+                                / doc_id_by_path.get(normalized_document_path, "d00")
+                                / str(case.get("id"))
+                                / "screenshots"
+                            ).glob("*.png"),
+                            key=lambda item: item.name,
+                        )
+                        if p.is_file()
+                    ],
+                )
+                stats = active_stats
             case_results.append(result)
             created_objects += stats.created_objects
             screenshots += stats.screenshots
@@ -3476,6 +5693,25 @@ def execute_tc_plan(
             except OSError:
                 pass
 
+    executed_ids = {
+        (str(item.get("documentPath") or ""), str(item.get("id") or ""))
+        for item in case_results
+    }
+    for case in cases:
+        key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+        if key not in executed_ids:
+            case_results.append(
+                _failure_payload(
+                    case=case,
+                    status="not_run",
+                    duration=format_duration(0),
+                    data_summary=_data_summary(case, 0, len(case.get("fixtures") or [])),
+                    evidence="无执行证据",
+                    note="执行循环提前结束，本条用例未执行",
+                    environment=environment,
+                    extra_secrets=secret_pool,
+                )
+            )
     data = partial_data()
     return write_result(
         "COMPLETED",
@@ -3496,7 +5732,9 @@ def run_tc_from_run_dir(
     timeout_seconds: int = 120,
     profile: str = "v1_test",
     test_db_config: Path | None = None,
+    credentials_path: Path | str | None = None,
     extra_secrets: Sequence[str] = (),
+    profile_config_path: Path | str | None = None,
 ) -> dict[str, Any]:
     run_dir = Path(run_dir)
     manifest = read_json(run_dir / "run-manifest.json")
@@ -3643,6 +5881,8 @@ def run_tc_from_run_dir(
             db_config,
             profile=profile,
             require_app=_plan_requires_app(plan),
+            credentials_path=credentials_path,
+            profile_config_path=profile_config_path,
         )
     except (TcEnvironmentError, OSError, ValueError) as exc:
         return blocked(f"TC_ENVIRONMENT_INVALID：{exc}")
@@ -3700,6 +5940,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--timeout", type=int, default=120, help="per action timeout seconds")
     run_parser.add_argument("--profile", default="v1_test", help="sekeuitest config profile")
+    run_parser.add_argument("--credentials-file", help="optional TC credentials JSON override")
     run_parser.add_argument(
         "--test-db-config",
         help="read-only test db config path (default: ~/.config/recircle/test-db.json)",
@@ -3723,6 +5964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=args.timeout,
             profile=args.profile,
             test_db_config=Path(args.test_db_config) if args.test_db_config else None,
+            credentials_path=args.credentials_file,
         )
     except (TcPlanError, TcEnvironmentError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

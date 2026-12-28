@@ -37,7 +37,7 @@ FORBIDDEN_SQL_FRAGMENTS = (
 )
 SAFE_TEST_HOST_SUFFIXES = (".test", ".localhost")
 NAMED_TEST_HOST_SUFFIXES = (".irecircle.com", ".example", ".example.com")
-DEFAULT_API_PATH_PREFIX = "/prod-api"
+DEFAULT_API_PATH_PREFIX = ""
 CONFIG_SECRET_KEY_RE = re.compile(
     r"(?i)(?:^|[_-])(?:password|passwd|pwd|secret|token|"
     r"api[_-]?key|cookie|authorization|phone|mobile|telephone)(?:$|[_-])"
@@ -63,6 +63,7 @@ class TcEnvironment:
     api_path_prefix: str = DEFAULT_API_PATH_PREFIX
     additional_secrets: tuple[str, ...] = field(default=(), repr=False)
     environment_warnings: tuple[str, ...] = field(default=(), repr=False)
+    transfer_task: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def secret_values(
         self,
@@ -123,6 +124,8 @@ class TcEnvironment:
         if self.api_base.strip():
             return _normalize_api_base(self.api_base, label="api_base")
         prefix = _normalize_api_path_prefix(self.api_path_prefix)
+        if not prefix:
+            return self.web_origin.rstrip("/") + "/api"
         return _normalize_api_base(
             self.web_origin.rstrip("/") + prefix,
             label="v1web.base_url + api.base_path",
@@ -335,7 +338,9 @@ def join_test_base_url(base_url: str, path: str) -> str:
     candidate = str(path or "").strip()
     if not candidate:
         return base
-    if candidate.startswith("//") or "?" in candidate or "\\" in candidate:
+    if candidate.startswith("//") or "\\" in candidate:
+        raise TcEnvironmentError(f"不安全的相对跳转地址: {candidate}")
+    if "?" in candidate and "#" in base:
         raise TcEnvironmentError(f"不安全的相对跳转地址: {candidate}")
     _reject_path_traversal_only(candidate.lstrip("/"), "goto 相对地址")
     if "#" in candidate:
@@ -407,9 +412,9 @@ def _normalize_api_base(value: str, *, label: str) -> str:
 
 
 def _normalize_api_path_prefix(value: str) -> str:
-    raw = str(value or DEFAULT_API_PATH_PREFIX).strip()
+    raw = str(DEFAULT_API_PATH_PREFIX if value is None else value).strip()
     if not raw:
-        raw = DEFAULT_API_PATH_PREFIX
+        return ""
     if not raw.startswith("/"):
         raw = "/" + raw
     if any(char.isspace() or ord(char) < 32 for char in raw) or any(
@@ -462,10 +467,17 @@ def load_tc_environment(
     *,
     profile: str = "v1_test",
     require_app: bool = False,
+    credentials_path: Path | str | None = None,
+    profile_config_path: Path | str | None = None,
 ) -> TcEnvironment:
     profile = str(profile or "")
     try:
-        config_path = resolve_profile_config_path(sekeuitest_snapshot, profile)
+        if profile_config_path is not None and str(profile_config_path).strip():
+            config_path = Path(profile_config_path).expanduser().resolve()
+            if not config_path.is_file():
+                raise TcEnvironmentError(f"缺少测试环境配置: {config_path}")
+        else:
+            config_path = resolve_profile_config_path(sekeuitest_snapshot, profile)
     except ValueError as exc:
         raise TcEnvironmentError(f"测试环境 profile 无效: {exc}") from exc
     payload = _load_yaml(config_path)
@@ -513,6 +525,58 @@ def load_tc_environment(
     user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
     phone = str(user.get("user_phone") or user.get("phone") or "").strip()
     password = _credential_from_mapping(user)
+    transfer_task = (
+        dict(payload.get("transfer_task"))
+        if isinstance(payload.get("transfer_task"), dict)
+        else {}
+    )
+    company_name = str(web.get("company_name") or "").strip()
+    additional_secrets = list(_collect_config_secrets(payload))
+    if credentials_path:
+        cred_file = Path(credentials_path).expanduser()
+        if not cred_file.is_file():
+            raise TcEnvironmentError(f"TC 私有凭据文件不存在: {cred_file}")
+        if cred_file.is_file():
+            try:
+                cred_payload = json.loads(cred_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise TcEnvironmentError(
+                    f"无法解析 TC 私有凭据文件: {cred_file.name}"
+                ) from exc
+            if not isinstance(cred_payload, dict):
+                raise TcEnvironmentError("TC 私有凭据文件顶层必须是对象。")
+            cred_profile = str(cred_payload.get("profile") or "").strip()
+            if cred_profile and cred_profile != profile:
+                raise TcEnvironmentError(
+                    f"TC 私有凭据文件 profile={cred_profile} 与当前 profile={profile} 不一致。"
+                )
+            cred_user = (
+                cred_payload.get("user")
+                if isinstance(cred_payload.get("user"), dict)
+                else {}
+            )
+            phone = str(
+                cred_user.get("user_phone")
+                or cred_user.get("phone")
+                or phone
+                or ""
+            ).strip()
+            password = _credential_from_mapping(cred_user) or password
+            cred_web = (
+                cred_payload.get("v1web")
+                if isinstance(cred_payload.get("v1web"), dict)
+                else {}
+            )
+            company_name = str(
+                cred_payload.get("company_name")
+                or cred_payload.get("companyName")
+                or cred_web.get("company_name")
+                or company_name
+                or ""
+            ).strip()
+            if isinstance(cred_payload.get("transfer_task"), dict):
+                transfer_task.update(cred_payload["transfer_task"])
+            additional_secrets.extend(_collect_config_secrets(cred_payload))
     if not phone or not password:
         raise TcEnvironmentError("测试环境配置缺少 user 账号或凭据。")
     test_db = _load_test_db_config(test_db_path)
@@ -520,7 +584,7 @@ def load_tc_environment(
         profile=profile,
         web_origin=web_origin,
         app_origin=app_origin,
-        company_name=str(web.get("company_name") or "").strip(),
+        company_name=company_name,
         home_page=str(web.get("home_page") or "").strip(),
         api_base=api_base,
         api_path_prefix=api_path_prefix,
@@ -528,8 +592,9 @@ def load_tc_environment(
         user_password=password,
         test_db=test_db,
         account_alias="user",
-        additional_secrets=_collect_config_secrets(payload),
+        additional_secrets=tuple(dict.fromkeys(additional_secrets)),
         environment_warnings=tuple(env_warnings),
+        transfer_task=transfer_task,
     )
 
 

@@ -176,8 +176,23 @@ V6_TC_CASE_KEYS = {
     "status",
     "duration",
     "evidence",
+    "screenshots",
     "note",
 }
+
+TC_SCREENSHOT_REL_PATTERN = re.compile(r"^TC-evidence/[^/\\]+/[^/\\]+\.png$")
+
+
+def _tc_screenshot_count_and_duration_text(case: dict[str, Any]) -> str:
+    shots = case.get("screenshots")
+    if isinstance(shots, list):
+        count = len(shots)
+    else:
+        match = re.search(r"(\d+)\s*张截图", str(case.get("evidence") or ""))
+        count = int(match.group(1)) if match else 0
+    label = f"{count} 张截图" if count > 0 else "无截图"
+    duration = str(case.get("duration") or "").strip()
+    return f"{label} · {duration}" if duration else label
 
 
 def _is_int(value: Any) -> bool:
@@ -1777,7 +1792,7 @@ def _validate_tc_data(
         if not isinstance(case, dict):
             errors.append(f"{prefix}: must be an object")
             continue
-        required = V6_TC_CASE_KEYS - {"note"}
+        required = V6_TC_CASE_KEYS - {"note", "screenshots"}
         missing = sorted(required - set(case))
         extra = sorted(set(case) - V6_TC_CASE_KEYS)
         if missing:
@@ -1815,6 +1830,15 @@ def _validate_tc_data(
                 errors.append(f"{prefix}.{field}: must be a non-empty string")
         if "note" in case and not isinstance(case.get("note"), str):
             errors.append(f"{prefix}.note: must be a string when present")
+        if "screenshots" in case:
+            shots = case.get("screenshots")
+            if not isinstance(shots, list) or any(
+                not isinstance(item, str) or not TC_SCREENSHOT_REL_PATTERN.fullmatch(item)
+                for item in shots
+            ):
+                errors.append(
+                    f"{prefix}.screenshots: must be an array of TC-evidence/<dir>/<file>.png paths"
+                )
         requirements = case.get("requirements")
         if not isinstance(requirements, list) or not requirements:
             errors.append(f"{prefix}.requirements: must be a non-empty array")
@@ -3177,6 +3201,10 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
 
     meta = data["meta"]
     rate = tc["passed"] / tc["totalCases"] * 100
+    executed_total = int(tc["passed"]) + int(tc["failed"])
+    executed_rate_text = (
+        _rate_text(tc["passed"] / executed_total * 100) if executed_total > 0 else "-"
+    )
     created = tc["createdObjects"]
     retained = tc["retainedObjects"]
     removed = max(0, created - retained)
@@ -3208,12 +3236,13 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             f"| 阶段四文档 | {tc['stage4Docs']} 份 · {tc['plannedCases']} 条用例 |",
             f"| 用例总数 | {tc['totalCases']} 条（无优先级筛选） |",
             f"| TC 通过率 | **{_rate_text(rate)}** · {tc['passed']} 通过 / {tc['failed']} 失败"
-            + (f" / {' / '.join(extra)}" if extra else "")
+            f" / {tc['blocked']} 阻塞 / {tc['notRun']} 未执行"
             + " |",
+            f"| 已执行通过率 | {executed_rate_text} · {tc['passed']} 通过 / "
+            f"{executed_total} 已执行（不含阻塞与未执行） |",
             f"| API 造数 | {tc['apiCapabilities']} 个 API · 创建 {created} 个对象 · "
             f"保留 {retained} · 移除 {removed} · 直接写库 {tc['directWrites']} 次 |",
-            f"| 执行证据 | {tc['screenshots']} 张截图 · {tc['browserLogs']} 份浏览器日志 · "
-            f"{tc['readOnlyAssertions']} 次只读断言 |",
+            f"| 执行证据 | {tc['screenshots']} 张截图 · {tc['readOnlyAssertions']} 次只读断言 |",
             f"| TaskSpace 会话 | `{_table_cell(tc['session'])}` |",
             f"| 测试数据前缀 | `{_table_cell(tc['objectPrefix'])}` |",
             f"| 证据目录 | `{_table_cell(tc['evidencePath'])}` |",
@@ -3252,7 +3281,7 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             _table_cell(_tc_case_owner_label(case, meta)),
             _table_cell(case["data"]),
             status_label[status],
-            _table_cell(f"{case['evidence']} · {case['duration']}"),
+            _table_cell(_tc_screenshot_count_and_duration_text(case)),
         ]
         lines.append("| " + " | ".join(row_cells) + " |")
     lines.append("")
@@ -3689,7 +3718,7 @@ def _markdown_issue_detail(issue: dict[str, Any], meta: dict[str, Any]) -> list[
     return lines
 
 
-def render_html(data: dict[str, Any]) -> str:
+def render_html(data: dict[str, Any], *, data_dir_name: str = "") -> str:
     template_path = TEMPLATE_DIR / "report.template.html"
     css_path = TEMPLATE_DIR / "report.v6.css"
     js_path = TEMPLATE_DIR / "report.v6.js"
@@ -3714,7 +3743,8 @@ def render_html(data: dict[str, Any]) -> str:
     )
     html = html.replace(
         "/* __V6_JS__ */",
-        js_path.read_text(encoding="utf-8").strip(),
+        f"const TC_DATA_DIR_NAME = {json.dumps(str(data_dir_name), ensure_ascii=False)};\n"
+        + js_path.read_text(encoding="utf-8").strip(),
         1,
     )
     html = html.replace(marker, payload, 1)

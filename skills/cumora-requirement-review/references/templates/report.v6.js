@@ -156,6 +156,8 @@ function tcSummaryV6(tc){
     priority[meta.key] += 1;
   });
   summary.rate = summary.total > 0 ? summary.passed / summary.total * 100 : null;
+  summary.executed = summary.passed + summary.failed;
+  summary.executedRate = summary.executed > 0 ? summary.passed / summary.executed * 100 : null;
   return summary;
 }
 function utAggregateViewV6(){
@@ -229,7 +231,7 @@ function enhanceSummaryV6(scenario){
         ].filter(Boolean);
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
           <div class="summary-value">${pctTextV6(summary.rate)}<small> · 通过率</small></div>
-          <span class="summary-note">${summary.total} 条用例 · ${summary.passed} 通过 · ${summary.failed} 失败${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`;
+          <span class="summary-note">${summary.passed} 通过 · ${summary.failed} 失败 · ${summary.blocked} 阻塞 · ${summary.notRun} 未执行 · 已执行通过率 ${summary.executedRate === null ? '-' : pctTextV6(summary.executedRate)}</span>`;
       } else {
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
           <div class="summary-value v6-skipped-value">—<small>无可执行用例</small></div>
@@ -413,7 +415,10 @@ function renderTCChartV6(){
     }).join('');
   }
   const note = document.getElementById('tcChartNote');
-  if (note) note.textContent = `${summary.total} 条全部用例 · ${summary.passed} 通过 · ${summary.failed} 失败`;
+  if (note) {
+    const execText = summary.executedRate === null ? '-' : pctTextV6(summary.executedRate);
+    note.textContent = `TC通过率 ${pctTextV6(summary.rate)}（${summary.passed}/${summary.total}）· 已执行通过率 ${execText}（${summary.passed}/${summary.executed}）· 通过 ${summary.passed} · 失败 ${summary.failed} · 阻塞 ${summary.blocked} · 未执行 ${summary.notRun}`;
+  }
 }
 function renderExtensionStatePanelV6(kind, extension){
   const isUt = kind === 'ut';
@@ -741,6 +746,7 @@ function renderCaseRowsV6(){
   const duplicateIds = tcDuplicateIdSetV6(allCases);
   const hasDocColumn = duplicateIds.size > 0;
   return cases.map(item => {
+    const realIdx = allCases.indexOf(item);
     const owner = tcCaseOwnersV6(item);
     const status = caseMetaV6(item.status);
     const defaultNote = status.key === 'passed'
@@ -768,9 +774,21 @@ function renderCaseRowsV6(){
       <td><div class="owner-cell tc-owner-cell" title="${esc(owner.detail)}">${esc(owner.label)}</div></td>
       <td title="${esc(item.data)}">${esc(item.data)}</td>
       <td><span class="tc-status ${status.tone}"><i></i>${esc(status.label)}</span></td>
-      <td>${esc(item.evidence || '—')}${item.duration ? `<span class="tc-evidence-meta">${esc(item.duration)}</span>` : ''}</td>
+      <td>${tcEvidenceCellHtmlV6(item, realIdx)}</td>
     </tr>`;
   }).join('');
+}
+function tcEvidenceCellHtmlV6(item, realIdx){
+  const shots = Array.isArray(item.screenshots) ? item.screenshots : [];
+  let count = shots.length;
+  if (!Array.isArray(item.screenshots)){
+    const m = String(item.evidence || '').match(/(\d+)\s*张截图/);
+    count = m ? Number(m[1]) : 0;
+  }
+  const linkHtml = (count > 0 && shots.length > 0)
+    ? `<a href="javascript:void(0)" class="tc-shot-link" data-tc-shot-idx="${realIdx}">${count} 张截图</a>`
+    : `<span>无截图</span>`;
+  return `${linkHtml}${item.duration ? `<span class="tc-evidence-meta">${esc(item.duration)}</span>` : ''}`;
 }
 function applyTcTableHeightV6(){
   const wrap = document.querySelector('.tc-table-scroll');
@@ -926,6 +944,7 @@ function renderTCV6(scenario){
     summary.notRun ? `${summary.notRun}<small> 未执行</small>` : '',
     summary.other ? `${summary.other}<small> 待确认</small>` : ''
   ].filter(Boolean);
+  const executedRateText = summary.executedRate === null ? '-' : pctTextV6(summary.executedRate);
   const statusTabs = [
     {key: 'all', label: '全部', count: summary.total},
     {key: 'passed', label: '通过', count: summary.passed},
@@ -937,9 +956,9 @@ function renderTCV6(scenario){
     ${renderPipelineV6()}
     <div class="v6-metric-grid">
       <div class="v6-metric-card"><div class="label">用例总数</div><div class="metric">${summary.total}<small>条</small></div><div class="sub">阶段四文档全部用例 · 无优先级筛选</div></div>
-      <div class="v6-metric-card"><div class="label">逐项执行状态</div><div class="metric">${summary.passed}<small>通过</small> · ${summary.failed}<small>失败</small>${extraStatuses.length ? ` · ${extraStatuses.join(' · ')}` : ''}</div><div class="sub">按用例逐条保留真实执行结果</div></div>
+      <div class="v6-metric-card"><div class="label">逐项执行状态 / 已执行通过率</div><div class="metric">${summary.passed}<small>通过</small> · ${summary.failed}<small>失败</small>${extraStatuses.length ? ` · ${extraStatuses.join(' · ')}` : ''}</div><div class="sub">已执行通过率 <b>${executedRateText}</b>（${summary.passed} 通过 / ${summary.executed} 已执行，不含阻塞与未执行）· 通过率 ${pctTextV6(summary.rate)}（${summary.passed}/${summary.total}）</div></div>
       <div class="v6-metric-card"><div class="label">API 创建数据</div><div class="metric">${created}<small>个对象</small></div><div class="sub">${d.apiCapabilities} 个 API · 保留 ${retained} · 移除 ${removed} · 直接写库 ${d.directWrites} 次</div></div>
-      <div class="v6-metric-card"><div class="label">执行证据</div><div class="metric">${d.screenshots}<small>张截图</small></div><div class="sub">${d.browserLogs} 份浏览器日志 · ${d.readOnlyAssertions} 次只读断言</div></div>
+      <div class="v6-metric-card"><div class="label">执行证据</div><div class="metric">${d.screenshots}<small>张截图</small></div><div class="sub">${d.readOnlyAssertions} 次只读断言 · 点击明细截图查看</div></div>
     </div>
     <div class="v6-tc-archive" aria-label="TC 执行档案">
       <span class="v6-tc-archive-item"><b>TaskSpace 会话</b><code>${esc(d.session || '未记录')}</code></span>
@@ -993,4 +1012,88 @@ function renderAllV6(){
   renderTCV6(scenario);
   document.title = `${REPORT_V6.requirementKey} AI审查报告`;
 }
+const tcShotStateV6 = { shots: [], index: 0, caseId: '' };
+function tcShotUrlV6(relPath){
+  const dirPrefix = typeof TC_DATA_DIR_NAME === 'string' && TC_DATA_DIR_NAME ? `./${TC_DATA_DIR_NAME}/` : './';
+  return encodeURI(dirPrefix + String(relPath || ''));
+}
+function ensureTcShotDialogV6(){
+  let dialog = document.getElementById('tcShotDialog');
+  if (dialog) return dialog;
+  dialog = document.createElement('dialog');
+  dialog.id = 'tcShotDialog';
+  dialog.className = 'tc-shot-dialog';
+  dialog.setAttribute('aria-label', '用例截图预览');
+  dialog.innerHTML = `<div class="tc-shot-card">
+    <div class="tc-shot-bar">
+      <span class="tc-shot-title" id="tcShotTitle"></span>
+      <div class="tc-shot-actions">
+        <a id="tcShotOpenRaw" href="#" target="_blank" rel="noopener">新窗口查看</a>
+        <button type="button" class="text-btn" data-tc-shot-close>关闭</button>
+      </div>
+    </div>
+    <div class="tc-shot-stage"><img id="tcShotImg" alt="用例截图"></div>
+    <div class="tc-shot-foot">
+      <button type="button" class="text-btn" data-tc-shot-nav="-1">上一张</button>
+      <span id="tcShotCounter"></span>
+      <button type="button" class="text-btn" data-tc-shot-nav="1">下一张</button>
+    </div>
+  </div>`;
+  document.body.appendChild(dialog);
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog || event.target.closest('[data-tc-shot-close]')) {
+      dialog.close();
+      return;
+    }
+    const nav = event.target.closest('[data-tc-shot-nav]');
+    if (nav) {
+      stepTcShotDialogV6(Number(nav.getAttribute('data-tc-shot-nav')) || 0);
+    }
+  });
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft') { event.preventDefault(); stepTcShotDialogV6(-1); }
+    if (event.key === 'ArrowRight') { event.preventDefault(); stepTcShotDialogV6(1); }
+  });
+  return dialog;
+}
+function stepTcShotDialogV6(delta){
+  if (!tcShotStateV6.shots.length || !delta) return;
+  const total = tcShotStateV6.shots.length;
+  tcShotStateV6.index = (tcShotStateV6.index + delta + total) % total;
+  updateTcShotDialogV6();
+}
+function updateTcShotDialogV6(){
+  const dialog = ensureTcShotDialogV6();
+  const total = tcShotStateV6.shots.length;
+  if (!total) return;
+  const rel = tcShotStateV6.shots[tcShotStateV6.index];
+  const url = tcShotUrlV6(rel);
+  dialog.querySelector('#tcShotTitle').textContent = `${tcShotStateV6.caseId} · 截图 ${tcShotStateV6.index + 1}/${total}`;
+  const img = dialog.querySelector('#tcShotImg');
+  img.src = url;
+  img.alt = `${tcShotStateV6.caseId} 截图 ${tcShotStateV6.index + 1}`;
+  dialog.querySelector('#tcShotOpenRaw').href = url;
+  dialog.querySelector('#tcShotCounter').textContent = `第 ${tcShotStateV6.index + 1} / ${total} 张`;
+  dialog.querySelectorAll('[data-tc-shot-nav]').forEach(btn => {
+    btn.disabled = total <= 1;
+  });
+}
+document.addEventListener('click', (event) => {
+  const link = event.target.closest && event.target.closest('a.tc-shot-link');
+  if (!link) return;
+  event.preventDefault();
+  const cases = (REPORT_V6.tcData && REPORT_V6.tcData.cases) || [];
+  const item = cases[Number(link.getAttribute('data-tc-shot-idx'))];
+  const shots = item && Array.isArray(item.screenshots) ? item.screenshots.filter(Boolean) : [];
+  if (!shots.length) return;
+  tcShotStateV6.shots = shots;
+  tcShotStateV6.index = 0;
+  tcShotStateV6.caseId = item.id || 'TC';
+  const dialog = ensureTcShotDialogV6();
+  updateTcShotDialogV6();
+  if (!dialog.open) {
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  }
+});
 renderAllV6();

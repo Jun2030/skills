@@ -2863,7 +2863,7 @@ class TcApiClientTests(unittest.TestCase):
         self.assertEqual(request.method, "POST")
         self.assertEqual(
             request.full_url,
-            "https://test.recircle.example/prod-api/api/orders"
+            "https://test.recircle.example/api/orders"
             "?page=1&keyword=a+b",
         )
         self.assertEqual(request.get_header("Accept"), "application/json")
@@ -2884,7 +2884,7 @@ class TcApiClientTests(unittest.TestCase):
             {
                 "status": 201,
                 "json": {"code": 0, "data": {"id": 1}},
-                "url": "https://test.recircle.example/prod-api/api/orders"
+                "url": "https://test.recircle.example/api/orders"
                 "?page=1&keyword=a+b",
             },
         )
@@ -2905,7 +2905,7 @@ class TcApiClientTests(unittest.TestCase):
             {
                 "status": 204,
                 "json": {},
-                "url": "https://test.recircle.example/prod-api/api/health",
+                "url": "https://test.recircle.example/api/health",
             },
         )
 
@@ -3083,13 +3083,13 @@ class TcApiClientTests(unittest.TestCase):
                 "[REDACTED]",
             )
 
-    def test_home_url_and_api_base_default_to_prod_api_root(self) -> None:
+    def test_home_url_and_api_base_default_to_api_root(self) -> None:
         env = _make_tc_env()
         self.assertEqual(env.home_url(), "https://test.recircle.example/")
         self.assertEqual(env.login_url(), "https://test.recircle.example/login")
         self.assertEqual(
             env.api_base_url(),
-            "https://test.recircle.example/prod-api/api",
+            "https://test.recircle.example/api",
         )
         env.home_page = "dashboard"
         self.assertEqual(env.home_url(), "https://test.recircle.example/dashboard")
@@ -3145,7 +3145,7 @@ class TcApiClientTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], 200)
 
-    def test_default_config_uses_prod_api_prefix_for_actual_requests(self) -> None:
+    def test_default_config_uses_api_root_for_actual_requests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             snapshot, db_path = _write_tc_snapshot(Path(tmp))
             env = tc_env.load_tc_environment(snapshot, db_path)
@@ -3155,7 +3155,7 @@ class TcApiClientTests(unittest.TestCase):
         request, _ = fake.requests[0]
         self.assertEqual(
             request.full_url,
-            "https://test.recircle.example/prod-api/api/orders",
+            "https://test.recircle.example/api/orders",
         )
 
     def test_documented_api_section_full_root_is_not_duplicated(self) -> None:

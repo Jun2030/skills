@@ -23,6 +23,7 @@ from review_common import (
     SCOPE_NOTE,
     SPEC_VERSION,
     STAGES,
+    TC_EVIDENCE_DIR_NAME,
     TEMPLATE_DIR,
     ReviewError,
     changed_files_for_commit,
@@ -52,6 +53,8 @@ from review_common import (
     save_run,
     sha256_file,
     strict_requirement_list,
+    tc_evidence_case_dirname,
+    tc_evidence_relative_path,
     timestamp_for_zone,
     tool_info,
     verify_remote_test_ref,
@@ -66,6 +69,7 @@ from review_evidence import (
     redact_sensitive_value,
 )
 from review_report import (
+    TC_SCREENSHOT_REL_PATTERN,
     _derive_scope_groups,
     _scope_bucket,
     _sort_requirements,
@@ -411,6 +415,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                 sekeuitest_path,
                 _tc_test_db_path(config),
                 profile=_tc_profile(config),
+                credentials_path=_tc_credentials_path(config),
             )
             app_valid = True
             app_warning = ""
@@ -420,6 +425,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                     _tc_test_db_path(config),
                     profile=_tc_profile(config),
                     require_app=True,
+                    credentials_path=_tc_credentials_path(config),
                 )
             except TcEnvironmentError as app_exc:
                 app_valid = False
@@ -580,6 +586,60 @@ def _tc_profile(config: dict[str, Any]) -> str:
     return str(_execution_config(config, "tc").get("profile") or "v1_test")
 
 
+def _resolve_tc_profile_config_file(
+    snapshot: Path,
+    manifest: dict[str, Any] | None,
+    config: dict[str, Any],
+) -> Path:
+    from review_common import resolve_profile_config_path
+
+    profile = _tc_profile(config)
+    candidates: list[Path] = []
+    configured = str(
+        _execution_config(config, "tc").get("profileConfigFile") or ""
+    ).strip()
+    if configured:
+        candidates.append(_resolve_config_path(config, configured))
+    try:
+        candidates.append(resolve_profile_config_path(Path(snapshot), profile))
+    except ValueError:
+        pass
+    try:
+        repo = _repo_by_name(manifest or {}, "sekeuitest")
+    except ReviewError:
+        repo = {}
+    for base in (
+        str(repo.get("path") or "").strip(),
+        str((config.get("sekeuitest") or {}).get("path") or "").strip(),
+    ):
+        if base:
+            candidates.append(Path(base) / "config" / f"{profile}.yml")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    try:
+        return resolve_profile_config_path(Path(snapshot), profile)
+    except ValueError as exc:
+        raise ReviewError(str(exc)) from exc
+
+
+def _tc_credentials_path(config: dict[str, Any]) -> Path | None:
+    skill_config_dir = Path(__file__).resolve().parents[1] / "config"
+    raw = str(_execution_config(config, "tc").get("credentialsFile") or "").strip()
+    if raw:
+        primary = _resolve_config_path(config, raw)
+        candidates = [primary]
+        rel = Path(raw)
+        if not rel.is_absolute():
+            candidates.append((skill_config_dir / rel).resolve())
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return primary
+    default_path = (skill_config_dir / "tc-credentials.json").resolve()
+    return default_path if default_path.is_file() else None
+
+
 def _extra_evidence_doc_paths(
     manifest: dict[str, Any] | None,
     config: dict[str, Any] | None = None,
@@ -672,6 +732,7 @@ def _collect_run_redaction_secrets(
         sekeuitest_snapshot=snapshot,
         test_db_path=_tc_test_db_path(config),
         profile=_tc_profile(config),
+        tc_credentials_path=_tc_credentials_path(config),
     )
 
 
@@ -2123,6 +2184,8 @@ def cmd_discover_api(args: argparse.Namespace) -> dict[str, Any]:
             _tc_test_db_path(config),
             profile=_tc_profile(config),
             require_app=run_requires_app(run_dir),
+            credentials_path=_tc_credentials_path(config),
+            profile_config_path=_resolve_tc_profile_config_file(snapshot, manifest, config),
         )
     except TcEnvironmentError as exc:
         detail = redact_sensitive_text(str(exc), extra_secrets=secrets)
@@ -2487,6 +2550,8 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             _tc_test_db_path(config),
             profile=_tc_profile(config),
             require_app=run_requires_app(run_dir),
+            credentials_path=_tc_credentials_path(config),
+            profile_config_path=_resolve_tc_profile_config_file(snapshot, manifest, config),
         )
     except TcEnvironmentError as exc:
         return _block_tc_gate(
@@ -3004,10 +3069,118 @@ def _prepare_extension_inputs(
                     f".data/evidence/tc/"
                     f"{manifest.get('run_id') or run_dir.name}/"
                 )
+            if _normalize_tc_case_screenshots(run_dir, data):
+                _persist_tc_data_screenshots(run_dir, data)
         prepared_data[kind] = data
         final_execution[kind] = extension
 
     return final_execution, prepared_data["ut"], prepared_data["tc"]
+
+
+def _tc_doc_id_map(data: dict[str, Any]) -> dict[str, str]:
+    doc_ids: dict[str, str] = {}
+    for index, doc in enumerate(data.get("stage4Documents") or [], 1):
+        if isinstance(doc, dict):
+            doc_path = str(doc.get("path") or "").replace("\\", "/")
+            if doc_path:
+                doc_ids[doc_path] = f"d{index:02d}"
+    return doc_ids
+
+
+def _tc_case_screenshot_entries(
+    case: dict[str, Any],
+    dirname: str,
+    *,
+    evidence_root: Path | None,
+    doc_id: str,
+    case_id: str,
+) -> list[str]:
+    raw_shots = case.get("screenshots")
+    shots: list[str] = []
+    if isinstance(raw_shots, list):
+        for item in raw_shots:
+            if not isinstance(item, str):
+                continue
+            norm = item.replace("\\", "/")
+            if TC_SCREENSHOT_REL_PATTERN.fullmatch(norm):
+                shots.append(norm)
+                continue
+            if norm and "/" not in norm and "\\" not in norm and ".." not in norm:
+                shots.append(tc_evidence_relative_path(dirname, norm))
+        return sorted(set(shots))
+    if evidence_root is None:
+        return []
+    shot_dir = evidence_root / doc_id / case_id / "screenshots"
+    if not shot_dir.is_dir():
+        return []
+    return [
+        tc_evidence_relative_path(dirname, path.name)
+        for path in sorted(shot_dir.glob("*.png"), key=lambda item: item.name)
+        if path.is_file() and path.stat().st_size > 0
+    ]
+
+
+def _normalize_tc_case_screenshots(run_dir: Path, data: dict[str, Any]) -> bool:
+    evidence_root = _provenance_evidence_dir(run_dir, "tc", data.get("evidencePath"))
+    doc_ids = _tc_doc_id_map(data)
+    cases = data.get("cases") if isinstance(data.get("cases"), list) else []
+    duplicate_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    for case in cases:
+        if isinstance(case, dict):
+            cid = str(case.get("id") or "")
+            if cid in seen_ids:
+                duplicate_ids.add(cid)
+            seen_ids.add(cid)
+    changed = False
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        doc_path = str(case.get("documentPath") or "").replace("\\", "/")
+        case_id = str(case.get("id") or "")
+        doc_id = doc_ids.get(doc_path, "d00")
+        dirname = tc_evidence_case_dirname(case_id, doc_path, doc_ids, duplicate_ids)
+        shots = _tc_case_screenshot_entries(
+            case,
+            dirname,
+            evidence_root=evidence_root,
+            doc_id=doc_id,
+            case_id=case_id,
+        )
+        if evidence_root is not None:
+            valid_shots = []
+            for rel in shots:
+                filename = rel.split("/")[-1]
+                source = (
+                    evidence_root / doc_id / case_id / "screenshots" / filename
+                ).resolve()
+                case_root = (
+                    evidence_root / doc_id / case_id / "screenshots"
+                ).resolve()
+                if (
+                    source.is_file()
+                    and source.stat().st_size > 0
+                    and (source == case_root or case_root in source.parents)
+                ):
+                    valid_shots.append(rel)
+            shots = valid_shots
+        evidence_text = f"{len(shots)} 张截图" if shots else "无执行证据"
+        if case.get("screenshots") != shots or case.get("evidence") != evidence_text:
+            case["screenshots"] = shots
+            case["evidence"] = evidence_text
+            changed = True
+    return changed
+
+
+def _persist_tc_data_screenshots(run_dir: Path, data: dict[str, Any]) -> None:
+    result_path = run_dir / "tc-result.json"
+    if not result_path.is_file():
+        return
+    wrapper = read_json(result_path)
+    if not isinstance(wrapper, dict) or not isinstance(wrapper.get("data"), dict):
+        return
+    wrapper["data"]["cases"] = data.get("cases") or []
+    write_json(result_path, wrapper)
 
 
 def _tc_plan_path_for_run(run_dir: Path, manifest: dict[str, Any]) -> Path:
@@ -3242,16 +3415,65 @@ def _validate_tc_provenance(
             doc_path = str(doc.get("path") or "").replace("\\", "/")
             if doc_path:
                 doc_ids[doc_path] = f"d{index:02d}"
+    duplicate_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    for item in tc_data.get("cases") or []:
+        if isinstance(item, dict):
+            cid = str(item.get("id") or "")
+            if cid in seen_ids:
+                duplicate_ids.add(cid)
+            seen_ids.add(cid)
     cases = tc_data.get("cases") if isinstance(tc_data.get("cases"), list) else []
     for index, case in enumerate(cases):
         if not isinstance(case, dict):
             continue
         evidence_text = str(case.get("evidence") or "")
+        doc_path = str(case.get("documentPath") or "").replace("\\", "/")
+        doc_id = doc_ids.get(doc_path, "")
+        case_id = str(case.get("id") or "")
+        raw_shots = case.get("screenshots")
+        if isinstance(raw_shots, list):
+            if not raw_shots and evidence_text == "无执行证据":
+                continue
+            if not doc_id or not case_id or not (evidence_root / doc_id / case_id).is_dir():
+                errors.append(
+                    f"tcData.cases[{index}].evidence: evidence directory not found "
+                    f"for {case_id}"
+                )
+                continue
+            case_dirname = tc_evidence_case_dirname(case_id, doc_path, doc_ids, duplicate_ids)
+            for shot_rel in raw_shots:
+                if (
+                    not isinstance(shot_rel, str)
+                    or not TC_SCREENSHOT_REL_PATTERN.fullmatch(shot_rel)
+                ):
+                    errors.append(
+                        f"tcData.cases[{index}].screenshots: invalid path {shot_rel!r}"
+                    )
+                    continue
+                filename = shot_rel.split("/")[-1]
+                if shot_rel != tc_evidence_relative_path(case_dirname, filename):
+                    errors.append(
+                        f"tcData.cases[{index}].screenshots: path {shot_rel} does not match case directory {case_dirname}"
+                    )
+                    continue
+                shot_source = (
+                    evidence_root / doc_id / case_id / "screenshots" / filename
+                ).resolve()
+                shot_root = (
+                    evidence_root / doc_id / case_id / "screenshots"
+                ).resolve()
+                if (
+                    not shot_source.is_file()
+                    or shot_source.stat().st_size <= 0
+                    or (shot_source != shot_root and shot_root not in shot_source.parents)
+                ):
+                    errors.append(
+                        f"tcData.cases[{index}].screenshots: source screenshot missing: {filename}"
+                    )
+            continue
         if not evidence_text or evidence_text == "无执行证据":
             continue
-        doc_path = str(case.get("documentPath") or "").replace("\\", "/")
-        doc_id = doc_ids.get(doc_path)
-        case_id = str(case.get("id") or "")
         if not doc_id or not case_id or not (evidence_root / doc_id / case_id).is_dir():
             errors.append(
                 f"tcData.cases[{index}].evidence: evidence directory not found "
@@ -3296,10 +3518,16 @@ def _validate_tc_provenance(
             if stage == "fixture":
                 status = entry.get("status")
                 payload = entry.get("response")
+                intent = entry.get("intent")
                 failed_flag = isinstance(payload, dict) and (
                     payload.get("success") is False or payload.get("ok") is False
                 )
-                if isinstance(status, int) and 200 <= status < 300 and not failed_flag:
+                if (
+                    intent in (None, "create")
+                    and isinstance(status, int)
+                    and 200 <= status < 300
+                    and not failed_flag
+                ):
                     created_objects += 1
             elif stage == "assertion":
                 assertion_entries += 1
@@ -3307,14 +3535,17 @@ def _validate_tc_provenance(
         label = log_path.relative_to(run_dir).as_posix()
         for entry in _read_evidence_log_lines(log_path, label, errors):
             action = entry.get("action")
-            if isinstance(action, dict) and action.get("type") in {
-                "assertText",
-                "assertSelector",
-            }:
-                assertion_entries += 1
+            if not entry.get("skipped") and isinstance(action, dict):
+                atype = action.get("type")
+                if atype in ("assertText", "assertSelector", "assertVar"):
+                    assertion_entries += 1
+                elif atype == "apiRequest" and action.get("expectBusinessError") is True:
+                    assertion_entries += 1
     for log_path in sorted(evidence_root.rglob("db.log")):
         label = log_path.relative_to(run_dir).as_posix()
-        assertion_entries += len(_read_evidence_log_lines(log_path, label, errors))
+        for entry in _read_evidence_log_lines(log_path, label, errors):
+            if not entry.get("error"):
+                assertion_entries += 1
     expected_created = (
         tc_data.get("createdObjects")
         if isinstance(tc_data.get("createdObjects"), int)
@@ -3758,6 +3989,8 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
     if not data_path.is_file():
         raise ReviewError("report-data.json not found; run build-report first")
     data = read_json(data_path)
+    if _normalize_tc_case_screenshots(run_dir, data):
+        write_json(data_path, data)
     errors = _validate_report_with_run_context(
         run_dir,
         manifest,
@@ -3781,8 +4014,9 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
     data_dir = rendered_dir / data_dir_name
     data_file = data_dir / "report-data.json"
     md_path = rendered_dir / md_name
-    html_text = render_html(data)
+    html_text = render_html(data, data_dir_name=data_dir_name)
     md_text = render_markdown(data)
+    _copy_rendered_tc_screenshots(run_dir, data, data_dir)
     write_text(html_path, html_text)
     write_json(data_file, data)
     write_text(md_path, md_text)
@@ -3868,37 +4102,69 @@ def _verify_remote_files(
 
 
 def _publish_evidence_enabled(config: dict[str, Any]) -> bool:
-    publish = config.get("publish")
-    publish = publish if isinstance(publish, dict) else {}
-    evidence = publish.get("evidence")
-    evidence = evidence if isinstance(evidence, dict) else {}
-    return bool(evidence.get("enabled", True))
+    return False
 
 
-def _evidence_source_stats(run_dir: Path) -> tuple[int, int]:
-    root = run_dir / "evidence"
-    files = [path for path in root.rglob("*") if path.is_file()] if root.is_dir() else []
-    return len(files), sum(path.stat().st_size for path in files)
+def _iter_tc_screenshot_refs(data: dict[str, Any]) -> list[tuple[str, str, str]]:
+    tc_data = data.get("tcData")
+    if not isinstance(tc_data, dict):
+        return []
+    doc_ids = _tc_doc_id_map(tc_data)
+    refs: set[tuple[str, str, str]] = set()
+    for case in tc_data.get("cases") or []:
+        if not isinstance(case, dict):
+            continue
+        doc_path = str(case.get("documentPath") or "").replace("\\", "/")
+        case_id = str(case.get("id") or "")
+        doc_id = doc_ids.get(doc_path, "d00")
+        _safe_path_component(doc_id, "TC doc_id")
+        _safe_path_component(case_id, "TC case_id")
+        for rel in case.get("screenshots") or []:
+            if not isinstance(rel, str) or not TC_SCREENSHOT_REL_PATTERN.fullmatch(rel):
+                raise ReviewError(f"invalid TC screenshot path in report-data: {rel!r}")
+            for part in rel.split("/"):
+                _safe_path_component(part, "TC screenshot path component")
+            refs.add((doc_id, case_id, rel))
+    return sorted(refs)
 
 
-def _evidence_manifest_record(
-    summary: dict[str, Any],
-    *,
-    rel_dir: str,
-    data_dir_name: str,
-    published_bytes: int,
-) -> dict[str, Any]:
-    ut_info = summary.get("ut") if isinstance(summary.get("ut"), dict) else {}
-    tc_info = summary.get("tc") if isinstance(summary.get("tc"), dict) else None
-    record: dict[str, Any] = {
-        "mode": "lightweight_summary",
-        "path": f"{rel_dir}/{data_dir_name}/evidence-summary.json",
-        "publishedBytes": published_bytes,
-        "utModuleCount": int(ut_info.get("moduleCount") or 0),
-    }
-    if tc_info is not None:
-        record["tcCaseCount"] = int(tc_info.get("caseCount") or 0)
-    return record
+def _copy_rendered_tc_screenshots(
+    run_dir: Path,
+    data: dict[str, Any],
+    data_dir: Path,
+) -> None:
+    refs = _iter_tc_screenshot_refs(data)
+    evidence_dir = _path_within(
+        data_dir / TC_EVIDENCE_DIR_NAME,
+        data_dir,
+        label="rendered TC-evidence directory",
+    )
+    if evidence_dir.exists():
+        shutil.rmtree(evidence_dir)
+    if not refs:
+        return
+    evidence_root = _provenance_evidence_dir(
+        run_dir, "tc", (data.get("tcData") or {}).get("evidencePath")
+    )
+    if evidence_root is None or not evidence_root.is_dir():
+        raise ReviewError("TC evidence directory not found; cannot copy screenshots")
+    for doc_id, case_id, rel in refs:
+        filename = rel.split("/")[-1]
+        shot_root = evidence_root / doc_id / case_id / "screenshots"
+        source = _path_within(
+            shot_root / filename,
+            shot_root,
+            label="TC screenshot source",
+        )
+        if not source.is_file() or source.stat().st_size <= 0:
+            raise ReviewError(f"TC screenshot missing or empty: {source}")
+        dest = _path_within(
+            data_dir / rel,
+            data_dir,
+            label="TC screenshot destination",
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
 
 
 def _safe_path_component(value: Any, label: str) -> str:
@@ -3984,6 +4250,8 @@ def _verify_rendered_content(
     html_path: Path,
     md_path: Path,
     data: dict[str, Any],
+    *,
+    data_dir_name: str = "",
 ) -> None:
     try:
         actual_html = html_path.read_text(encoding="utf-8")
@@ -3992,7 +4260,7 @@ def _verify_rendered_content(
         raise ReviewError(
             f"rendered report artifacts cannot be read: {type(exc).__name__}"
         ) from exc
-    expected_html = render_html(data)
+    expected_html = render_html(data, data_dir_name=data_dir_name)
     if _normalize_rendered_newlines(actual_html) != _normalize_rendered_newlines(
         expected_html
     ):
@@ -4104,7 +4372,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     ) = _validate_render_artifacts(run_dir, manifest, render_info)
     if read_json(data_file) != data:
         raise ReviewError("rendered data copy differs from report-data.json; run render again")
-    _verify_rendered_content(html_path, md_path, data)
+    _verify_rendered_content(html_path, md_path, data, data_dir_name=data_dir_name)
 
     scope_groups = data["meta"].get("scopeGroups") or []
     end_bucket, module_bucket = _scope_bucket(scope_groups)
@@ -4159,9 +4427,22 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     )
     if publish_root == run_worktree_root:
         raise ReviewError("publish worktree must be inside the run worktree root")
-    evidence_enabled = _publish_evidence_enabled(config)
-    evidence_file_count, evidence_source_bytes = _evidence_source_stats(run_dir)
-    rel_evidence_summary = f"{rel_dir}/{data_dir_name}/evidence-summary.json"
+    screenshot_refs = _iter_tc_screenshot_refs(data)
+    screenshot_rel_paths = [
+        f"{rel_dir}/{data_dir_name}/{rel}" for _, _, rel in screenshot_refs
+    ]
+    rendered_data_dir = (run_dir / "rendered" / data_dir_name).resolve()
+    for rel_shot, rel_repo_path in zip(
+        (item[2] for item in screenshot_refs), screenshot_rel_paths
+    ):
+        src_shot = _path_within(
+            rendered_data_dir / rel_shot,
+            rendered_data_dir,
+            label="rendered TC screenshot",
+        )
+        if not src_shot.is_file() or src_shot.stat().st_size <= 0:
+            raise ReviewError(f"rendered TC screenshot is missing; run render again: {src_shot}")
+    add_paths = [rel_html, rel_data, *screenshot_rel_paths]
     plan = {
         "run_id": manifest.get("run_id"),
         "requirement_key": req_key,
@@ -4169,11 +4450,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "branch": branch,
         "html_path": rel_html,
         "data_path": rel_data,
-        "evidence_summary_path": (
-            rel_evidence_summary
-            if evidence_enabled and evidence_file_count
-            else None
-        ),
+        "screenshot_paths": screenshot_rel_paths,
+        "screenshot_count": len(screenshot_rel_paths),
+        "evidence_summary_path": None,
         "commit_message": message,
         "forcedAdd": False,
         "longPaths": False,
@@ -4181,11 +4460,9 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "retry_limit": 2,
         "worktree": str(publish_root),
         "evidence": {
-            "enabled": evidence_enabled,
-            "mode": "lightweight_summary",
-            "path": rel_evidence_summary,
-            "sourceFiles": evidence_file_count,
-            "sourceBytes": evidence_source_bytes,
+            "mode": "tc_screenshots",
+            "path": f"{rel_dir}/{data_dir_name}/{TC_EVIDENCE_DIR_NAME}/",
+            "screenshotCount": len(screenshot_rel_paths),
         },
         "cumora_document": {
             "name": markdown_name,
@@ -4197,11 +4474,6 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         return {"ok": True, "dry_run": True, **plan}
 
     sekeuitest = Path(config["sekeuitest"]["path"]).expanduser().resolve()
-    extra_secrets = collect_configured_secrets(
-        sekeuitest_snapshot=sekeuitest,
-        test_db_path=_tc_test_db_path(config),
-        profile=_tc_profile(config),
-    )
     last_error = ""
     attempts_used = 0
     commit_sha = ""
@@ -4219,31 +4491,37 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
             dest_data.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(html_path, dest_html)
             shutil.copyfile(data_file, dest_data)
-            evidence_summary: dict[str, Any] | None = None
-            evidence_staged: list[str] = []
-            evidence_summary_bytes = 0
-            if evidence_enabled and evidence_file_count:
-                evidence_summary, evidence_summary_bytes = (
-                    _stage_publish_evidence_summary(
-                        run_dir=run_dir,
-                        run_id=run_id,
-                        publish_root=publish_root,
-                        summary_rel_path=rel_evidence_summary,
-                        extra_secrets=extra_secrets,
-                    )
+            for rel_shot, rel_repo_path in zip(
+                (item[2] for item in screenshot_refs), screenshot_rel_paths
+            ):
+                src_shot = _path_within(
+                    rendered_data_dir / rel_shot,
+                    rendered_data_dir,
+                    label="rendered TC screenshot",
                 )
-                evidence_staged = [rel_evidence_summary]
-            add_paths = [rel_html, rel_data, *evidence_staged]
+                dest_shot = _path_within(
+                    publish_root / rel_repo_path,
+                    publish_root,
+                    label="publish TC screenshot destination",
+                )
+                dest_shot.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_shot, dest_shot)
             _git_add_paths(publish_root, add_paths)
             staged_paths = git_paths(
                 publish_root, "diff", "--cached", "--name-only", "-z"
             )
             allowed_prefix = report_root + "/"
-            expected_staged = sorted([rel_html, rel_data, *evidence_staged])
+            expected_staged = sorted(add_paths)
             forbidden_staged = [
                 path
                 for path in staged_paths
-                if ".data/" in f"/{path}" or "/.staging/" in f"/{path}" or path.endswith(".xml")
+                if ".data/" in f"/{path}"
+                or "/.staging/" in f"/{path}"
+                or path.endswith((".xml", ".log", ".jsonl", ".zip"))
+                or (
+                    path.endswith(".json")
+                    and path != rel_data
+                )
             ]
             if (
                 staged_paths != expected_staged
@@ -4275,16 +4553,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     "data_path": rel_data,
                     "forcedAdd": False,
                     "longPaths": False,
-                    "evidence": (
-                        _evidence_manifest_record(
-                            evidence_summary,
-                            rel_dir=rel_dir,
-                            data_dir_name=data_dir_name,
-                            published_bytes=evidence_summary_bytes,
-                        )
-                        if evidence_summary
-                        else None
-                    ),
+                    "evidence": dict(plan["evidence"]),
                     "pushed": False,
                     "verified": False,
                     "attempts": attempts_used,
@@ -4333,16 +4602,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 "data_path": rel_data,
                 "forcedAdd": False,
                 "longPaths": False,
-                "evidence": (
-                    _evidence_manifest_record(
-                        evidence_summary,
-                        rel_dir=rel_dir,
-                        data_dir_name=data_dir_name,
-                        published_bytes=evidence_summary_bytes,
-                    )
-                    if evidence_summary
-                    else None
-                ),
+                "evidence": dict(plan["evidence"]),
                 "pushed": True,
                 "verified": True,
                 "attempts": attempts_used,
