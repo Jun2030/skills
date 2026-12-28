@@ -30,15 +30,18 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from review_api_caps import (
-    TC_BUSINESS_ACTION_PATHS,
-    TC_QUERY_POST_PATHS,
+    HTTP_METHODS,
+    classify_api_intent,
     discover_api_capabilities,
+    hardline_block_reason,
+    is_terminal_api,
     verify_capability_manifest,
 )
 from review_common import (
@@ -239,9 +242,13 @@ class BrowserActionContext:
 @dataclass
 class CaseStats:
     created_objects: int = 0
+    reused_objects: int = 0
     screenshots: int = 0
     browser_logs: int = 0
     read_only_assertions: int = 0
+    db_fallback_used: bool = False
+    db_fallback_reasons: list[str] = field(default_factory=list)
+    blocker_chain: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -429,11 +436,14 @@ def validate_browser_action(action: Any) -> None:
                     raise PlanValidationError(f"assertVar.{key} 正则无效: {exc}") from exc
     elif kind == "apiRequest":
         method = str(action.get("method") or "POST").upper()
-        if method not in {"GET", "POST"}:
-            raise PlanValidationError(f"apiRequest.method 只允许 GET/POST: {method}")
+        if method not in HTTP_METHODS:
+            raise PlanValidationError(f"apiRequest.method 只允许 GET/POST/PUT/DELETE/PATCH: {method}")
         path = action.get("path")
         if not isinstance(path, str) or not path.startswith("/api/") or ".." in path:
             raise PlanValidationError("apiRequest.path 必须是以 /api/ 开头的相对路径")
+        reason = hardline_block_reason(method, path, body=action.get("body"), query=action.get("query"))
+        if reason:
+            raise PlanValidationError(f"API_HARDCORE_BLOCKED: {method} {path} ({reason})")
         for key in ("query", "body"):
             if key in action and action[key] is not None and not isinstance(
                 action[key], (Mapping, list)
@@ -506,9 +516,9 @@ def _forbidden_fixture_fields(
         for key, item in value.items():
             child_path = f"{path}.{key}" if path else str(key)
             norm_key = _normalize_field_name(key)
-            if allow_body_id and norm_key == "id" and path == "body":
+            if allow_body_id and norm_key == "id" and path.startswith("body"):
                 continue
-            if allow_query_id and norm_key == "id" and path == "query":
+            if allow_query_id and norm_key == "id" and path.startswith("query"):
                 continue
             if _is_forbidden_fixture_field(key) or (
                 allow_body_id and path != "body" and norm_key == "id" and path != "query"
@@ -546,44 +556,107 @@ def _fixture_path_hint(fixture: Mapping[str, Any]) -> str:
     return ""
 
 
-def validate_fixture(fixture: Any) -> None:
-    if not isinstance(fixture, Mapping):
-        raise PlanValidationError("fixtures 项必须是对象")
-    if not _fixture_capability_id(fixture):
-        raise PlanValidationError("fixture 需要 capability 或 method+path")
-    body = fixture.get("body")
-    query = fixture.get("query")
+def _call_spec_method_path(spec: Mapping[str, Any], default_method: str = "POST") -> tuple[str, str]:
+    method = str(spec.get("method") or default_method).strip().upper()
+    if method not in HTTP_METHODS:
+        raise PlanValidationError(f"HTTP 方法不支持: {method}（仅支持 GET/POST/PUT/DELETE/PATCH）")
+    path = str(spec.get("path") or "").strip()
+    if not path and spec.get("capability"):
+        cap_text = str(spec.get("capability") or spec.get("capabilityId") or "").strip()
+        if " " in cap_text:
+            cap_method, cap_path = cap_text.split(" ", 1)
+            if not spec.get("method"):
+                method = cap_method.upper()
+            path = cap_path.strip()
+    if not path and spec.get("id") and " " in str(spec.get("id")):
+        cap_method, cap_path = str(spec.get("id")).split(" ", 1)
+        if not spec.get("method"):
+            method = cap_method.upper()
+        path = cap_path.strip()
+    if not path and spec.get("capabilityId") and " " in str(spec.get("capabilityId")):
+        cap_method, cap_path = str(spec.get("capabilityId")).split(" ", 1)
+        if not spec.get("method"):
+            method = cap_method.upper()
+        path = cap_path.strip()
+    if not path or not path.startswith("/api/") or ".." in path or any(ch.isspace() for ch in path):
+        raise PlanValidationError(f"API path 必须是以 /api/ 开头的相对路径: {path!r}")
+    return method, path
+
+
+def _validate_call_spec(
+    spec: Mapping[str, Any],
+    *,
+    label: str,
+    default_method: str = "POST",
+    allow_business_id_fields: bool = False,
+) -> tuple[str, str]:
+    method, path = _call_spec_method_path(spec, default_method)
+    body = spec.get("body")
+    query = spec.get("query")
     if body is not None and not isinstance(body, (Mapping, list)):
-        raise PlanValidationError("fixture.body 必须是对象或数组")
+        raise PlanValidationError(f"{label}.body 必须是对象或数组")
     if query is not None and not isinstance(query, Mapping):
-        raise PlanValidationError("fixture.query 必须是对象")
-    path_hint = _fixture_path_hint(fixture)
-    is_update = path_hint.endswith(("/area/update", "/position/update"))
-    is_action = path_hint in {
-        p for p, intent in TC_BUSINESS_ACTION_PATHS.items() if intent != "create"
-    } or path_hint in TC_QUERY_POST_PATHS
+        raise PlanValidationError(f"{label}.query 必须是对象")
+    allow_id = (
+        allow_business_id_fields
+        or is_terminal_api(method, path)
+        or not classify_api_intent(method, path) == "create"
+    )
     forbidden = _forbidden_fixture_fields(
-        body, "body", allow_body_id=is_update
+        body, "body", allow_body_id=allow_id
     ) + _forbidden_fixture_fields(
-        query,
-        "query",
-        allow_query_id=path_hint in {
-            p for p, intent in TC_BUSINESS_ACTION_PATHS.items() if intent != "create"
-        },
+        query, "query", allow_query_id=allow_id
     )
     if forbidden:
         raise PlanValidationError(
             "FIXTURE_FIELD_FORBIDDEN: 禁止系统/身份字段 " + ", ".join(sorted(forbidden))
         )
-    if not body and not query:
-        raise PlanValidationError("fixture 至少需要非空 body 或 query")
+    reason = hardline_block_reason(method, path, body=body, query=query)
+    if reason:
+        raise PlanValidationError(f"API_HARDCORE_BLOCKED: {method} {path} 命中非业务硬红线 ({reason})")
+    return method, path
+
+
+def _validate_lookup_spec(spec: Any, label: str) -> None:
+    if not isinstance(spec, Mapping):
+        raise PlanValidationError(f"{label} 必须是对象")
+    _validate_call_spec(spec, label=label, default_method="POST")
+
+
+def validate_fixture(fixture: Any) -> None:
+    if not isinstance(fixture, Mapping):
+        raise PlanValidationError("fixtures 项必须是对象")
+    if fixture.get("allowFailure") is not None and not isinstance(fixture.get("allowFailure"), bool):
+        raise PlanValidationError("fixture.allowFailure 必须是布尔值")
     if "prelude" in fixture and not isinstance(fixture.get("prelude"), bool):
         raise PlanValidationError("fixture.prelude 必须是布尔值")
     alias = fixture.get("alias")
     if alias is not None and (not isinstance(alias, str) or not alias.strip()):
         raise PlanValidationError("fixture.alias 必须是非空字符串")
-    if is_action and path_hint in TC_QUERY_POST_PATHS:
-        raise PlanValidationError("只读查询接口不能作为 fixture，请使用 apiAssertions 或 apiRequest")
+
+    reuse = fixture.get("reuseOrCreate")
+    if reuse is not None:
+        if not isinstance(reuse, Mapping):
+            raise PlanValidationError("fixture.reuseOrCreate 必须是对象")
+        lookup = reuse.get("lookup")
+        create = reuse.get("create")
+        if lookup is None and create is None:
+            raise PlanValidationError("fixture.reuseOrCreate 至少需要 lookup 或 create 之一")
+        if lookup is not None:
+            _validate_lookup_spec(lookup, "fixture.reuseOrCreate.lookup")
+        if create is not None:
+            _validate_call_spec(create, label="fixture.reuseOrCreate.create")
+        for key in ("where", "createWhere"):
+            if key in reuse and reuse[key] is not None and not isinstance(reuse[key], Mapping):
+                raise PlanValidationError(f"fixture.reuseOrCreate.{key} 必须是对象")
+        return
+
+    method, path = _validate_call_spec(fixture, label="fixture")
+    intent = classify_api_intent(method, path)
+    if intent in {"query"} or method == "GET":
+        return
+    if not fixture.get("body") and not fixture.get("query") and intent in {"delete"}:
+        raise PlanValidationError("删除类 fixture 必须在 body 或 query 中显式指定目标 ID")
 
 
 def validate_api_assertion(assertion: Any) -> None:
@@ -597,17 +670,20 @@ def validate_api_assertion(assertion: Any) -> None:
         raise PlanValidationError("API 断言 path 必须以 /api/ 开头")
     if ".." in path or any(char.isspace() for char in path):
         raise PlanValidationError("API 断言 path 无效")
+    reason = hardline_block_reason(method, path, body=assertion.get("body"), query=assertion.get("query"))
+    if reason:
+        raise PlanValidationError(f"API_HARDCORE_BLOCKED: {method} {path} ({reason})")
     if "query" in assertion and not isinstance(assertion.get("query"), Mapping):
         raise PlanValidationError("API 断言 query 必须是对象")
     if "body" in assertion and body_is_present(assertion):
-        if method != "POST" or path not in TC_QUERY_POST_PATHS:
-            raise PlanValidationError("API 只读断言仅白名单查询 POST 可携带 body")
+        if method != "POST":
+            raise PlanValidationError("API 断言仅 POST 可携带 body")
         if not isinstance(assertion.get("body"), (Mapping, list)):
             raise PlanValidationError("API 断言 body 必须是对象或数组")
     elif "body" in assertion and assertion.get("body") is not None and method != "POST":
-        raise PlanValidationError("API 只读断言不能携带 body")
-    if method == "POST" and path not in TC_QUERY_POST_PATHS:
-        raise PlanValidationError(f"API 只读断言 POST 路径不在只读白名单内: {path}")
+        raise PlanValidationError("API 断言不能携带 body")
+    if method == "POST" and is_terminal_api(method, path):
+        raise PlanValidationError("API 断言不能调用删除/取消/作废类终结接口，请改用 fixtures 或浏览器 apiRequest")
     status = assertion.get("expectStatus")
     if status is not None:
         values = status if isinstance(status, list) else [status]
@@ -643,6 +719,12 @@ def validate_db_assertion(assertion: Any) -> None:
         validate_readonly_sql(sql)
     except TcEnvironmentError as exc:
         raise PlanValidationError(f"DB_ASSERTION_INVALID: {exc}") from exc
+    fallback_reason = assertion.get("dbFallbackReason")
+    if not isinstance(fallback_reason, str) or len(fallback_reason.strip()) < 4:
+        raise PlanValidationError(
+            "DB_FALLBACK_REASON_REQUIRED: dbAssertions 仅在无 API 查询可用（或 API 返回不含所需字段）时兜底使用，"
+            "必须填写非空 dbFallbackReason 说明原因"
+        )
     expectations = [key for key in DB_EXPECTATION_KEYS if key in assertion]
     if not expectations:
         raise PlanValidationError(
@@ -743,7 +825,7 @@ def _validate_case_actions(
         errors.append(f"PLAN_INVALID: {label}.dataSummary 必须是字符串")
     if "note" in case and not isinstance(case.get("note"), str):
         errors.append(f"PLAN_INVALID: {label}.note 必须是字符串")
-    if not browser and not str(blocked_reason or "").strip():
+    if not browser and not api_assertions and not db_assertions and not str(blocked_reason or "").strip():
         errors.append(
             f"PLAN_ACTION_INVALID: {label} 缺少 browser 动作且无 blockedReason"
         )
@@ -1027,43 +1109,31 @@ def _valid_allowed_capability(item: Any) -> bool:
     if not isinstance(item, Mapping):
         return False
     capability_id = item.get("id")
-    method = item.get("method")
+    method = str(item.get("method") or "").upper()
     path = item.get("path")
     if not isinstance(capability_id, str) or not capability_id.strip():
         return False
-    if method != "POST" or not isinstance(path, str) or not path.startswith("/api/"):
+    if method not in HTTP_METHODS or not isinstance(path, str) or not path.startswith("/api/"):
         return False
     if capability_id != f"{method} {path}":
         return False
-    if item.get("allowed") is not True or item.get("corroborated") is not True:
+    if item.get("allowed") is not True:
         return False
-    intent = item.get("intent")
-    if intent not in {"create", "business_action"}:
+    if hardline_block_reason(method, path):
         return False
     reasons = item.get("reasons")
-    if not isinstance(reasons, list) or reasons:
+    if reasons is not None and (not isinstance(reasons, list) or len(reasons) > 0):
         return False
     fields = item.get("fields")
     query_fields = item.get("queryFields", [])
-    if not isinstance(fields, list):
-        return False
-    is_whitelist_action = item.get("whitelist") == "business_action" or (
-        item.get("path") in TC_BUSINESS_ACTION_PATHS and intent == "business_action"
-    )
-    if not fields and not query_fields and not is_whitelist_action:
+    if fields is not None and not isinstance(fields, list):
         return False
     if not isinstance(query_fields, list):
         return False
-    if intent == "create" and not fields:
-        return False
-    for field in [*fields, *query_fields]:
+    for field in [*(fields or []), *query_fields]:
         if not isinstance(field, Mapping):
             return False
-        name = field.get("name")
-        field_type = field.get("type")
-        if not isinstance(name, str) or not name.strip():
-            return False
-        if not isinstance(field_type, str) or not field_type.strip():
+        if not str(field.get("name") or "").strip():
             return False
     return True
 
@@ -1602,7 +1672,96 @@ def _new_owned_registry() -> dict[str, set[str]]:
         "storage_ids": set(),
         "owned_area_ids": set(),
         "owned_position_ids": set(),
+        "all_ids": set(),
+        "all_codes": set(),
+        "reused_ids": set(),
+        "reused_codes": set(),
     }
+
+
+OWNED_CREATED_ID_KEYS = (
+    "all_ids",
+    "area_ids",
+    "position_ids",
+    "container_ids",
+    "storage_ids",
+    "owned_area_ids",
+    "owned_position_ids",
+)
+OWNED_CREATED_CODE_KEYS = (
+    "all_codes",
+    "task_codes",
+)
+
+
+def _owned_created_ids(owned: Mapping[str, set[str]]) -> set[str]:
+    ids: set[str] = set()
+    for key in OWNED_CREATED_ID_KEYS:
+        values = owned.get(key) or set()
+        if not isinstance(values, (set, list, tuple)):
+            continue
+        for item in values:
+            text = str(item).strip()
+            if text:
+                ids.add(text)
+    return ids
+
+
+def _owned_created_codes(owned: Mapping[str, set[str]]) -> set[str]:
+    codes: set[str] = set()
+    for key in OWNED_CREATED_CODE_KEYS:
+        values = owned.get(key) or set()
+        if not isinstance(values, (set, list, tuple)):
+            continue
+        for item in values:
+            text = str(item).strip()
+            if text:
+                codes.add(text)
+    return codes
+
+
+def _register_created_entity_ids(
+    entity: Mapping[str, Any],
+    owned: dict[str, set[str]],
+    *,
+    entity_kind: str = "",
+) -> None:
+    """Register ONLY entities this call actually created; never treat FKs like areaId/warehouseId as owned."""
+    own_id = entity.get("id")
+    if own_id is not None and str(own_id).strip():
+        text = str(own_id).strip()
+        owned["all_ids"].add(text)
+        if entity_kind == "area" or (not entity_kind and "areaCode" in entity and "positionCode" not in entity):
+            owned["area_ids"].add(text)
+            owned["owned_area_ids"].add(text)
+        elif entity_kind == "position" or (not entity_kind and "positionCode" in entity):
+            owned["position_ids"].add(text)
+            owned["owned_position_ids"].add(text)
+        elif entity_kind == "container" or (not entity_kind and "containerCode" in entity):
+            owned["container_ids"].add(text)
+    for key in ("taskId", "storageId", "billId", "orderId"):
+        val = entity.get(key)
+        if val is not None and str(val).strip():
+            owned["all_ids"].add(str(val).strip())
+    code_keys = ("code", "taskCode", "areaCode", "positionCode", "containerCode", "billCode", "orderCode")
+    for key in code_keys:
+        val = entity.get(key)
+        if val is not None and str(val).strip():
+            text = str(val).strip()
+            owned["all_codes"].add(text)
+            if key in {"code", "taskCode"}:
+                owned["task_codes"].add(text)
+
+
+def _entity_kind_for_path(path: str, body: Mapping[str, Any] | None = None) -> str:
+    low = str(path or "").lower()
+    if re.search(r"/(area)/(add|create|save)$", low):
+        return "area"
+    if re.search(r"/(position)/(add|create|save)$", low):
+        return "position"
+    if re.search(r"/(container)/(add|create|save)$", low):
+        return "container"
+    return ""
 
 
 def _store_variable(variables: dict[str, Any], name: str, value: Any) -> None:
@@ -1863,104 +2022,103 @@ def _assert_code_owned(value: Any, owned_codes: set[str], label: str) -> str | N
     return None
 
 
+TERMINAL_ID_KEY_RE = re.compile(r"^(?:id|ids|.*id|.*ids)$", re.IGNORECASE)
+TERMINAL_CODE_KEY_RE = re.compile(r"^(?:code|codes|taskCode|billCode|orderCode|codeList)$", re.IGNORECASE)
+
+
+def _collect_terminal_targets(value: Any) -> tuple[list[str], list[str]]:
+    ids: list[str] = []
+    codes: list[str] = []
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, Mapping):
+            for key, item in node.items():
+                norm = str(key).strip()
+                norm_flat = re.sub(r"[\s_\-]", "", norm).lower()
+                if norm_flat == "tenantid":
+                    continue
+                if TERMINAL_CODE_KEY_RE.fullmatch(norm):
+                    items = item if isinstance(item, (list, tuple)) else [item]
+                    for val in items:
+                        if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
+                            codes.append(str(val).strip())
+                    continue
+                if TERMINAL_ID_KEY_RE.fullmatch(norm):
+                    items = item if isinstance(item, (list, tuple)) else [item]
+                    for val in items:
+                        if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
+                            ids.append(str(val).strip())
+                    continue
+                if isinstance(item, (Mapping, list, tuple)):
+                    walk(item, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk(item, depth + 1)
+
+    walk(value)
+    return ids, codes
+
+
+def _terminal_url_targets(path: str) -> list[str]:
+    parts = [seg for seg in str(path or "").rstrip("/").split("/") if seg]
+    found: list[str] = []
+    for seg in parts[1:]:
+        if seg.isdigit() and len(seg) >= 3:
+            found.append(seg)
+    return found
+
+
 def validate_api_request_ownership(
     action: Mapping[str, Any],
     owned: Mapping[str, set[str]],
+    *,
+    method_name: str = "",
 ) -> str | None:
     method = str(action.get("method") or "POST").upper()
     path = str(action.get("path") or "")
-    lower_path = path.lower()
-    for bad in ("delete", "remove", "clear", "role", "tenant", "auth", "login", "user", "privilege", "menu"):
-        if bad in lower_path:
-            return f"API_REQUEST_FORBIDDEN_PATH: {path} 命中禁用关键字 {bad}"
-    is_query = method == "GET" or (method == "POST" and path in TC_QUERY_POST_PATHS)
-    if not is_query and not (method == "POST" and path in TC_BUSINESS_ACTION_PATHS):
-        # Allow read-only GET detail/layer endpoints only; disallow unknown POSTs.
-        if method != "GET":
-            return f"API_REQUEST_NOT_WHITELISTED: {method} {path} 不在 TC 接口白名单内"
-
-    specs: list[tuple[Mapping[str, Any], Any]] = []
-    if isinstance(action.get("requests"), list):
+    specs: list[tuple[Any, Any]] = []
+    if isinstance(action.get("requests"), list) and action["requests"]:
         for item in action["requests"]:
             if isinstance(item, Mapping):
-                specs.append((item.get("query") or {}, item.get("body")))
-    else:
-        specs.append((action.get("query") or {}, action.get("body")))
-
-    if is_query:
-        return None
+                specs.append((item.get("query") if item.get("query") is not None else action.get("query"), item.get("body") if item.get("body") is not None else action.get("body")))
+    if not specs:
+        specs.append((action.get("query"), action.get("body")))
 
     for query, body in specs:
-        query_map = query if isinstance(query, Mapping) else {}
-        if path.endswith(("/assign", "/dispatch", "/complete", "/cancel", "/reallocate", "/disassembly-shelf/complete")):
-            target_id = query_map.get("id")
-            if target_id is None and isinstance(body, Mapping):
-                target_id = body.get("id")
-                if target_id is None:
-                    target_id = body.get("taskId")
-            err = _assert_id_owned(target_id, owned["task_ids"], "task.id")
-            if err:
-                return err
-        elif path.endswith("/area/update"):
-            area_id = body.get("id") if isinstance(body, Mapping) else None
-            err = _assert_id_owned(area_id, owned["area_ids"], "area.id")
-            if err:
-                return err
-        elif path.endswith("/position/update"):
-            pos_id = body.get("id") if isinstance(body, Mapping) else None
-            err = _assert_id_owned(pos_id, owned["position_ids"], "position.id")
-            if err:
-                return err
-        elif "/position/layer/occupy" in path:
-            items = body if isinstance(body, list) else [body]
-            for item in items:
-                pid = item.get("positionId") if isinstance(item, Mapping) else None
-                err = _assert_id_owned(pid, owned["position_ids"], "occupy.positionId")
-                if err:
-                    return err
-                sid = str(item.get("storageId") or "").strip() if isinstance(item, Mapping) else ""
-                if sid and sid.isdigit() and 0 < int(sid) < 9_000_000_000_000_000_000 and sid not in owned["storage_ids"]:
-                    return f"OWNERSHIP_CHECK_FAILED: storageId={sid} 非本次运行 stockIn 产生"
-        elif path.endswith("stockInByWarehouseAreaPosition"):
-            items = body if isinstance(body, list) else [body]
-            for item in items:
-                pid = item.get("positionId") if isinstance(item, Mapping) else None
-                err = _assert_id_owned(pid, owned["position_ids"], "stockIn.positionId")
-                if err:
-                    return err
-        elif path.endswith("stockOutByWarehouseAreaPositionDirect"):
-            items = body if isinstance(body, list) else [body]
-            for item in items:
-                pid = item.get("positionId") if isinstance(item, Mapping) else None
-                err = _assert_id_owned(pid, owned["position_ids"], "stockOut.positionId")
-                if err:
-                    return err
-                sid = str(item.get("storageId") or "").strip() if isinstance(item, Mapping) else ""
-                if sid and sid.isdigit() and int(sid) < 9_000_000_000_000_000_000 and sid not in owned["storage_ids"]:
-                    return f"OWNERSHIP_CHECK_FAILED: storageId={sid} 非本次运行 stockIn 产生"
-        elif path.endswith("/container/update"):
-            cid = body.get("id") if isinstance(body, Mapping) else None
-            err = _assert_id_owned(cid, owned.get("container_ids", set()), "container.id")
-            if err:
-                return err
-            if isinstance(body, Mapping) and body.get("positionId") is not None:
-                err2 = _assert_id_owned(body.get("positionId"), owned["position_ids"], "positionId")
-                if err2:
-                    return err2
-        elif path.endswith("/area-column/add"):
-            items = body if isinstance(body, list) else [body]
-            for item in items:
-                aid = item.get("areaId") if isinstance(item, Mapping) else None
-                err = _assert_id_owned(aid, owned.get("area_ids", set()), "areaColumn.areaId")
-                if err:
-                    return err
-        elif path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")):
-            items = body if isinstance(body, list) else [body]
-            for item in items:
-                if isinstance(item, Mapping) and item.get("sourceBusinessId") is not None:
-                    bid = str(item.get("sourceBusinessId"))
-                    if bid.isdigit() and int(bid) >= 4_000_000_000_000_000:
-                        return "BIZ_ID_TOO_LARGE: sourceBusinessId 必须 < 4e15 以保证 JS 整数精度"
+        hardline = hardline_block_reason(method, path, body=body, query=query, method_name=method_name)
+        if hardline:
+            return f"API_HARDCORE_BLOCKED: {method} {path} 命中非业务硬红线 ({hardline})"
+
+    if not is_terminal_api(method, path, method_name=method_name):
+        return None
+
+    created_ids = _owned_created_ids(owned)
+    created_codes = _owned_created_codes(owned)
+    url_targets = _terminal_url_targets(path)
+    for query, body in specs:
+        q_ids, q_codes = _collect_terminal_targets(query)
+        b_ids, b_codes = _collect_terminal_targets(body)
+        target_ids = [*q_ids, *b_ids, *url_targets]
+        target_codes = [*q_codes, *b_codes]
+        if not target_ids and not target_codes:
+            return (
+                f"TERMINAL_TARGET_REQUIRED: {method} {path} 属于删除/取消/作废/关闭类终结操作，"
+                "必须在 query/body 或路径中显式指定目标对象 ID（且为本次自建）"
+            )
+        for tid in target_ids:
+            if str(tid) not in created_ids and str(tid) not in (owned.get("all_ids") or set()):
+                return (
+                    f"OWNERSHIP_CHECK_FAILED: 终结类接口 {method} {path} 的目标 ID={tid} "
+                    "不是本条用例本次 API 新建的对象（已有数据或 reused 对象禁止删除/取消/作废）"
+                )
+        for tcode in target_codes:
+            if str(tcode) not in created_codes:
+                return (
+                    f"OWNERSHIP_CHECK_FAILED: 终结类接口 {method} {path} 的目标编码={tcode} "
+                    "不是本条用例本次 API 新建的对象"
+                )
     return None
 
 
@@ -4082,6 +4240,8 @@ def _flush_case_logs(
     logs: Mapping[str, list[Mapping[str, Any]]],
     environment: TcEnvironment,
     extra_secrets: Sequence[str],
+    *,
+    write_if_missing_only: bool = False,
 ) -> dict[str, int]:
     counts = {"browser": 0, "api": 0, "db": 0}
     if not any(logs.get(key) for key in ("browser", "api", "db")):
@@ -4089,6 +4249,10 @@ def _flush_case_logs(
     case_dir.mkdir(parents=True, exist_ok=True)
     for key in ("browser", "api", "db"):
         entries = logs.get(key) or []
+        target = case_dir / f"{key}.log"
+        if target.is_file():
+            counts[key] = 1
+            continue
         if not entries:
             continue
         lines = [
@@ -4100,7 +4264,7 @@ def _flush_case_logs(
             )
             for entry in entries
         ]
-        write_text(case_dir / f"{key}.log", "\n".join(lines) + "\n")
+        write_text(target, "\n".join(lines) + "\n")
         counts[key] = 1
     return counts
 
@@ -4257,19 +4421,6 @@ def _evaluate_business_error_response(response: Mapping[str, Any], *, require_er
     return True, ""
 
 
-def _is_safe_readonly_get_path(path: str, capability_set: CapabilitySet) -> bool:
-    if not path.startswith("/api/"):
-        return False
-    for seg in ("delete", "remove", "update", "add", "create", "cancel", "assign", "dispatch", "complete", "occupy", "stockin", "stockout", "role", "user", "tenant", "auth", "login", "menu", "privilege"):
-        if seg in path.lower():
-            return False
-    for item in capability_set.index.values():
-        if item.get("method") == "GET" and item.get("path") == path and item.get("intent") not in ("query", None):
-            # allow read-only GET endpoints even if intent not explicitly query only when tokens look read-only
-            pass
-    return True
-
-
 def _count_readonly_assertions_from_logs(logs: Mapping[str, Any]) -> int:
     total = 0
     for entry in logs.get("browser") or []:
@@ -4287,9 +4438,135 @@ def _count_readonly_assertions_from_logs(logs: Mapping[str, Any]) -> int:
         if isinstance(entry, Mapping) and entry.get("stage") == "assertion":
             total += 1
     for entry in logs.get("db") or []:
-        if isinstance(entry, Mapping) and not entry.get("error"):
+        if isinstance(entry, Mapping) and not entry.get("error") and entry.get("countAsAssertion", not entry.get("preludeFallback")):
             total += 1
     return total
+
+
+def _is_api_response_success(response: Mapping[str, Any]) -> bool:
+    status = response.get("status")
+    payload = response.get("json")
+    if isinstance(response.get("body"), Mapping) and payload is None:
+        payload = response.get("body")
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return False
+    if isinstance(payload, Mapping):
+        if payload.get("success") is False or payload.get("ok") is False:
+            return False
+        code = payload.get("code")
+        if code is not None and str(code).strip() not in {"", "0", "200", "20000"}:
+            if isinstance(payload.get("errors"), list) and payload.get("errors"):
+                return False
+    return True
+
+
+def _is_transient_api_failure(response: Mapping[str, Any] | None) -> bool:
+    if response is None:
+        return True
+    status = response.get("status")
+    if isinstance(status, int):
+        if status == 0 or status in (408, 429, 500, 502, 503, 504):
+            return True
+        if 400 <= status < 500:
+            return False
+        if 200 <= status < 300:
+            payload = response.get("json")
+            if isinstance(payload, Mapping) and (payload.get("success") is False or payload.get("ok") is False):
+                return False
+            return False
+    err = str(response.get("error") or "")
+    return any(tok in err.lower() for tok in ("timeout", "timed out", "connection", "reset", "refused", "网络", "连接"))
+
+
+def _api_call_with_retry(
+    api_request_fn: Callable[..., dict[str, Any]],
+    environment: TcEnvironment,
+    token: str,
+    *,
+    method: str,
+    path: str,
+    body: Any = None,
+    query: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    attempt = 0
+    last_exc: Exception | None = None
+    while True:
+        try:
+            response = api_request_fn(
+                environment,
+                token,
+                method=method,
+                path=path,
+                body=body,
+                query=dict(query) if isinstance(query, Mapping) else query,
+                headers=dict(headers or {}),
+                timeout=max(5, int(timeout)),
+            )
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            transient = any(tok in msg for tok in ("timeout", "timed out", "connection", "connecterror", "reset", "refused", "broken pipe", "网络", "连接", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout"))
+            if attempt == 0 and transient:
+                attempt += 1
+                time.sleep(1.0)
+                continue
+            raise
+        if attempt == 0 and _is_transient_api_failure(response):
+            attempt += 1
+            time.sleep(1.0)
+            continue
+        if isinstance(response, dict):
+            response = dict(response)
+            response["_networkRetries"] = attempt
+        return response
+
+
+def _extract_records_list(payload: Any) -> list[dict[str, Any]]:
+    candidates: list[Any] = []
+    if isinstance(payload, Mapping):
+        data = payload.get("data")
+        if data is None and ("records" in payload or "list" in payload or "rows" in payload or "items" in payload):
+            data = payload
+        if isinstance(data, list):
+            candidates = data
+        elif isinstance(data, Mapping):
+            for key in ("records", "list", "rows", "items", "content", "result", "data"):
+                if isinstance(data.get(key), list):
+                    candidates = data[key]
+                    break
+            else:
+                candidates = [data]
+    elif isinstance(payload, list):
+        candidates = payload
+    return [dict(item) for item in candidates if isinstance(item, Mapping)]
+
+
+def _project_field_path(value: Any, dotted: str) -> Any:
+    current = value
+    for part in str(dotted).split("."):
+        if not part:
+            continue
+        if isinstance(current, Mapping) and part in current:
+            current = current[part]
+        elif isinstance(current, (list, tuple)) and part.isdigit() and int(part) < len(current):
+            current = current[int(part)]
+        else:
+            return None
+    return current
+
+
+def _match_lookup_record(record: Mapping[str, Any], where: Mapping[str, Any] | None, variables: Mapping[str, Any]) -> bool:
+    if not where:
+        return True
+    for key, expected in where.items():
+        actual = _project_field_path(record, str(key))
+        if isinstance(expected, str) and "{{" in expected:
+            expected = resolve_templates(expected, dict(variables))
+        if not _loose_equal(actual, expected):
+            return False
+    return True
 
 
 def _execute_case(
@@ -4315,14 +4592,16 @@ def _execute_case(
     doc_id_by_path: Mapping[str, str] | None = None,
     duplicate_case_ids: set[str] | None = None,
     warehouse_cache: dict[str, str] | None = None,
+    repair_attempts: int = 0,
+    attempt_number: int = 1,
 ) -> tuple[dict[str, Any], CaseStats]:
     case_id = str(case["id"])
     document_path = str(case.get("documentPath") or "")
     started = time.monotonic()
-    case_deadline = started + float(timeout_seconds)
+    case_deadline = float("inf")
     stats = stats if stats is not None else CaseStats()
     teardown_done = False
-    owned = owned if owned is not None else _new_owned_registry()
+    owned = _new_owned_registry()
     doc_id_by_path = doc_id_by_path or {}
     duplicate_case_ids = duplicate_case_ids or set()
     effective_assertions = 0
@@ -4331,8 +4610,38 @@ def _execute_case(
     env_blockers: list[str] = []
     skipped_browser_steps = 0
     action_errors: list[str] = []
-    logs: dict[str, list[Mapping[str, Any]]] = {"browser": [], "api": [], "db": []}
+    class _PersistingLogList(list):
+        def __init__(self, channel: str) -> None:
+            super().__init__()
+            self._channel = channel
+
+        def flush_to_disk(self) -> None:
+            if not self:
+                return
+            case_dir.mkdir(parents=True, exist_ok=True)
+            lines = [
+                json.dumps(
+                    _redact_value(environment, item, secret_pool),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                for item in self
+            ]
+            write_text(case_dir / f"{self._channel}.log", "\n".join(lines) + "\n")
+
+        def append(self, entry: Any) -> None:
+            super().append(entry)
+            self.flush_to_disk()
+
+    logs: dict[str, list[Mapping[str, Any]]] = {
+        "browser": _PersistingLogList("browser"),
+        "api": _PersistingLogList("api"),
+        "db": _PersistingLogList("db"),
+    }
     case_dir = evidence_root / doc_id / case_id
+    if attempt_number > 1 and case_dir.exists():
+        shutil.rmtree(case_dir)
     screenshot_dir = case_dir / "screenshots"
     variables = _build_runtime_variables(
         environment,
@@ -4371,22 +4680,60 @@ def _execute_case(
         if warehouse_cache is not None and warehouse_cache.get("warehouseId") is not None:
             default_warehouse_id = warehouse_cache["warehouseId"]
         else:
+            resolved_via_api = False
             try:
-                warehouse_rows = db_query_runner(
+                token, headers = ensure_auth()
+                wh_resp = _api_call_with_retry(
+                    api_request_fn,
                     environment,
-                    "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position "
-                    "WHERE warehouse_id IS NOT NULL LIMIT 1",
+                    token,
+                    method="POST",
+                    path="/api/warehouse/list",
+                    body={"pageNum": 1, "pageSize": 20},
+                    timeout=request_timeout_seconds,
+                    headers=headers,
                 )
-                if (
-                    isinstance(warehouse_rows, list)
-                    and warehouse_rows
-                    and isinstance(warehouse_rows[0], Mapping)
-                ):
-                    default_warehouse_id = str(
-                        warehouse_rows[0].get("warehouse_id") or ""
-                    ).strip()
+                wh_records = _extract_records_list(wh_resp.get("json") if isinstance(wh_resp, Mapping) else None)
+                for rec in wh_records:
+                    wid = rec.get("id") or rec.get("warehouseId")
+                    if wid is not None and str(wid).strip():
+                        default_warehouse_id = str(wid).strip()
+                        resolved_via_api = True
+                        break
             except Exception:
-                default_warehouse_id = ""
+                resolved_via_api = False
+            if not resolved_via_api:
+                try:
+                    warehouse_rows = db_query_runner(
+                        environment,
+                        "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position "
+                        "WHERE warehouse_id IS NOT NULL LIMIT 1",
+                    )
+                    if (
+                        isinstance(warehouse_rows, list)
+                        and warehouse_rows
+                        and isinstance(warehouse_rows[0], Mapping)
+                    ):
+                        default_warehouse_id = str(
+                            warehouse_rows[0].get("warehouse_id") or ""
+                        ).strip()
+                        if default_warehouse_id:
+                            stats.db_fallback_used = True
+                            reason = "无可用仓库查询 API 返回仓库 ID，准备阶段通过只读查询获取 warehouseId"
+                            if reason not in stats.db_fallback_reasons:
+                                stats.db_fallback_reasons.append(reason)
+                    logs["db"].append(
+                        {
+                            "index": 0,
+                            "sql": "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position WHERE warehouse_id IS NOT NULL LIMIT 1",
+                            "rowCount": len(warehouse_rows) if isinstance(warehouse_rows, list) else 0,
+                            "preludeFallback": True,
+                            "countAsAssertion": False,
+                            "purpose": "resolve warehouseId after API lookup failed",
+                        }
+                    )
+                except Exception:
+                    default_warehouse_id = ""
             if warehouse_cache is not None:
                 warehouse_cache["warehouseId"] = default_warehouse_id
     variables["warehouseId"] = default_warehouse_id
@@ -4415,19 +4762,56 @@ def _execute_case(
         if isinstance(f, Mapping)
     )
     if has_area_add:
+        occupied_orders: set[int] = set()
+        api_area_ok = False
         try:
-            occupied_rows = db_query_runner(
+            token, headers = ensure_auth()
+            area_resp = _api_call_with_retry(
+                api_request_fn,
                 environment,
-                "SELECT DISTINCT area_order FROM t_business_warehouse_area WHERE is_deleted = '0' LIMIT 5000",
+                token,
+                method="POST",
+                path="/api/warehouse/area/list",
+                body={"pageNum": 1, "pageSize": 2000},
+                timeout=request_timeout_seconds,
+                headers=headers,
             )
-            occupied_orders = {
-                int(str(row.get("area_order")))
-                for row in (occupied_rows or [])
-                if isinstance(row, Mapping) and str(row.get("area_order") or "").lstrip("-").isdigit()
-            }
-            free_area_orders = [v for v in range(30000, 100000) if v not in occupied_orders]
+            area_recs = _extract_records_list(area_resp.get("json") if isinstance(area_resp, Mapping) else None)
+            for rec in area_recs:
+                raw_order = rec.get("areaOrder")
+                if raw_order is not None and str(raw_order).strip().lstrip("-").isdigit():
+                    occupied_orders.add(int(str(raw_order)))
+            api_area_ok = True
         except Exception:
-            free_area_orders = []
+            api_area_ok = False
+        if not api_area_ok:
+            try:
+                occupied_rows = db_query_runner(
+                    environment,
+                    "SELECT DISTINCT area_order FROM t_business_warehouse_area WHERE is_deleted = '0' LIMIT 5000",
+                )
+                occupied_orders = {
+                    int(str(row.get("area_order")))
+                    for row in (occupied_rows or [])
+                    if isinstance(row, Mapping) and str(row.get("area_order") or "").lstrip("-").isdigit()
+                }
+                stats.db_fallback_used = True
+                reason = "库区列表 API 查询失败，准备阶段通过只读查询规避 areaOrder 冲突"
+                if reason not in stats.db_fallback_reasons:
+                    stats.db_fallback_reasons.append(reason)
+                logs["db"].append(
+                    {
+                        "index": 0,
+                        "sql": "SELECT DISTINCT area_order FROM t_business_warehouse_area WHERE is_deleted = '0' LIMIT 5000",
+                        "rowCount": len(occupied_rows) if isinstance(occupied_rows, list) else 0,
+                        "preludeFallback": True,
+                            "countAsAssertion": False,
+                        "purpose": "avoid areaOrder collision after area/list failed",
+                    }
+                )
+            except Exception:
+                pass
+        free_area_orders = [v for v in range(30000, 100000) if v not in occupied_orders]
 
     def _remap_fixture_area_order(path: str, body: Any) -> Any:
         nonlocal next_area_order_idx
@@ -4573,9 +4957,11 @@ def _execute_case(
                 quarantine_warnings = [f"收尾隔离异常: {type(exc).__name__}"]
             if quarantine_warnings:
                 note = (note + " | " if note else "") + "收尾隔离告警: " + "；".join(quarantine_warnings[:3])
+        for channel_list in logs.values():
+            if isinstance(channel_list, _PersistingLogList):
+                channel_list.flush_to_disk()
         stats.read_only_assertions = _count_readonly_assertions_from_logs(logs)
-        counts = _flush_case_logs(case_dir, logs, environment, secret_pool)
-        stats.browser_logs = counts["browser"]
+        stats.browser_logs = 1 if (case_dir / "browser.log").is_file() else 0
         shot_paths = _case_screenshot_paths()
         evidence = f"{len(shot_paths)} 张截图" if shot_paths else "无执行证据"
         payload = _failure_payload(
@@ -4589,216 +4975,95 @@ def _execute_case(
             extra_secrets=secret_pool,
             screenshots=shot_paths,
         )
+        payload["createdObjects"] = int(stats.created_objects)
+        payload["reusedObjects"] = int(stats.reused_objects)
+        payload["repairAttempts"] = max(0, int(repair_attempts))
+        payload["attempts"] = int(attempt_number)
+        payload["dbFallbackUsed"] = bool(stats.db_fallback_used)
+        if stats.db_fallback_reasons:
+            payload["dbFallbackReasons"] = list(dict.fromkeys(stats.db_fallback_reasons))[:10]
+        if stats.blocker_chain:
+            payload["blockerChain"] = list(stats.blocker_chain)[:20]
+        if not note and status == "passed":
+            payload.pop("note", None)
         return payload, stats
 
     if blocked_reason:
         return finish("blocked", blocked_reason)
 
 
-    # 1. Fixtures via admitted capabilities; failures isolate to dependent variables.
-    for index, fixture in enumerate(fixture_list, 1):
-        remaining_seconds = case_deadline - time.monotonic()
-        if remaining_seconds <= 0:
-            prereq_errors.append(f"FIXTURE_TIMEOUT: 超过 {timeout_seconds}s，剩余前置跳过")
-            break
-        capability_id = _fixture_capability_id(fixture)
-        alias = str(fixture.get("alias") or f"fixture{index}")
-        capability = capability_set.index.get(capability_id)
-        if capability is None:
-            code = (
-                "API_CAPABILITY_BLOCKED"
-                if capability_id in capability_set.blocked_ids
-                else "API_CAPABILITY_NOT_ALLOWED"
-            )
-            try:
-                validate_fixture(fixture)
-            except PlanValidationError as exc:
-                code = str(exc)
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": code}
-            )
-            prereq_errors.append(f"{code}: {capability_id} (alias={alias})")
-            continue
-        method = str(capability.get("method") or "POST").upper()
-        path = str(capability.get("path") or "")
-        intent = str(capability.get("intent") or "create")
-        is_whitelisted = path in TC_BUSINESS_ACTION_PATHS
-        if not path.startswith("/api/"):
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "error": "CAPABILITY_PATH_INVALID"}
-            )
-            prereq_errors.append(f"API_CAPABILITY_INVALID: {capability_id}")
-            continue
-        fields = [
-            str(item.get("name"))
-            for item in capability.get("fields") or []
-            if isinstance(item, Mapping) and item.get("name")
-        ]
-        query_fields = [
-            str(item.get("name"))
-            for item in capability.get("queryFields") or []
-            if isinstance(item, Mapping) and item.get("name")
-        ]
-        if not fields and not query_fields and not is_whitelisted and intent != "create":
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "error": "FIXTURE_FIELDS_UNRESOLVED"}
-            )
-            prereq_errors.append(f"FIXTURE_FIELDS_UNRESOLVED: {capability_id}")
-            continue
-        object_key = f"{object_prefix}{doc_id}-{case_id}-{index}"
-        short_key = f"{short_seed}-{index}"[:28]
-        variables["objectKey"] = object_key
-        variables["shortKey"] = short_key
-        variables["identifier"] = short_key
-        variables["fixtureIndex"] = index
-        variables["vars"]["areaOrder"] = variables["areaOrder"]
-        variables["vars"]["areaOrder2"] = variables["areaOrder2"]
-        variables["vars"]["areaOrder3"] = variables["areaOrder3"]
-        variables["vars"]["objectKey"] = object_key
-        variables["vars"]["shortKey"] = short_key
-        variables["bizId"] = int(variables["bizId"]) + 1
-        try:
-            body = resolve_templates(fixture.get("body") or {}, variables)
-            query = resolve_templates(fixture.get("query") or {}, variables)
-        except TemplateResolutionError as exc:
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": str(exc)}
-            )
-            prereq_errors.append(f"{alias} 模板未解析: {exc}")
-            continue
-        body = _remap_fixture_area_order(path, body)
-        if not isinstance(body, (Mapping, list)):
-            logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": "FIXTURE_BODY_INVALID"})
-            prereq_errors.append(f"{alias}: FIXTURE_BODY_INVALID body 必须是对象或数组")
-            continue
-        if path.endswith("/position/add") and isinstance(body, dict):
-            meta = owned_area_meta.get(str(body.get("areaId") or ""))
-            if meta:
-                if body.get("bizAttribute") is None and meta.get("bizAttribute") is not None:
-                    body["bizAttribute"] = meta.get("bizAttribute")
-                if body.get("maxStackLayers") is None and meta.get("maxStackLayers") is not None:
-                    body["maxStackLayers"] = meta.get("maxStackLayers")
-        forbidden_fields = _forbidden_fixture_fields(
-            body, "body", allow_body_id=path.endswith(("/area/update", "/position/update"))
-        ) + _forbidden_fixture_fields(
-            query,
-            "query",
-            allow_query_id=intent != "create" and path in TC_BUSINESS_ACTION_PATHS,
+    # 1. Fixtures via open business APIs (non-business hardlines and per-case terminal ownership apply).
+    browser_deadline: float | None = None
+    failed_fixture_aliases: set[str] = set()
+
+    def _call_api_once(
+        *,
+        method: str,
+        path: str,
+        body: Any,
+        query: Mapping[str, Any] | None,
+        timeout_sec: int,
+    ) -> dict[str, Any]:
+        token, headers = ensure_auth()
+        return _api_call_with_retry(
+            api_request_fn,
+            environment,
+            token,
+            method=method,
+            path=path,
+            body=body,
+            query=query,
+            headers=headers,
+            timeout=timeout_sec,
         )
-        if forbidden_fields:
-            note = "FIXTURE_FIELD_FORBIDDEN: " + ", ".join(sorted(forbidden_fields))
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
-            )
-            prereq_errors.append(f"{alias}: {note}")
-            continue
-        if not is_whitelisted:
-            unknown_fields = sorted(set(body) - set(fields)) if isinstance(body, Mapping) else []
-            if unknown_fields:
-                note = "FIXTURE_FIELD_NOT_ALLOWED: " + ", ".join(unknown_fields)
-                logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": note})
-                prereq_errors.append(f"{alias}: {note}")
-                continue
-            unknown_query_fields = sorted(set(query) - set(query_fields))
-            if unknown_query_fields:
-                note = "FIXTURE_QUERY_FIELD_NOT_ALLOWED: " + ", ".join(unknown_query_fields)
-                logs["api"].append({"stage": "fixture", "index": index, "capability": capability_id, "error": note})
-                prereq_errors.append(f"{alias}: {note}")
-                continue
-        if intent == "create" and not (
-            _contains_template_value(body, object_key)
-            or _contains_template_value(query, object_key)
-            or _contains_template_value(body, short_key)
-            or _contains_template_value(query, short_key)
-        ):
-            # Allow read-like side effect preps (e.g. occupy) marked business_action; for pure creates require traceable key.
-            note = "FIXTURE_OBJECT_KEY_REQUIRED: fixture 解析后的 body/query 必须包含本次 objectKey 或 shortKey"
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
-            )
-            prereq_errors.append(f"{alias}: {note}")
-            continue
-        if intent != "create" or path in (
-            "/api/business/transfer/task/shelf-recycle/create",
-            "/api/business/transfer/task/loading-delivery/create",
-            "/api/business/transfer/task/outbound-review/create",
-        ):
-            # For create endpoints validate source positions only if they are pre-existing non-owned IDs? Source positions are owned too.
-            if intent != "create":
-                own_err = validate_api_request_ownership(
-                    {"method": method, "path": path, "query": query, "body": body}, owned
-                )
-                if own_err:
-                    logs["api"].append(
-                        {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": own_err}
-                    )
-                    prereq_errors.append(f"{alias}: {own_err}")
-                    continue
-        try:
-            token, headers = ensure_auth()
-        except Exception as exc:
-            note = redact_text(environment, str(exc), secret_pool)
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
-            )
-            prereq_errors.append(f"{alias} 登录态获取失败: {note}")
-            continue
-        try:
-            response = api_request_fn(
-                environment,
-                token,
-                method=method,
-                path=path,
-                body=body if body else None,
-                query=dict(query) if query else None,
-                headers=headers,
-                timeout=max(1, min(request_timeout_seconds, int(remaining_seconds))),
-            )
-        except Exception as exc:
-            note = redact_text(environment, f"API_FIXTURE_ERROR: {exc}", secret_pool)
-            logs["api"].append(
-                {"stage": "fixture", "index": index, "capability": capability_id, "alias": alias, "error": note}
-            )
-            prereq_errors.append(f"{alias}: {note}")
-            continue
-        status_code = response.get("status") if isinstance(response, Mapping) else None
-        payload_json = response.get("json") if isinstance(response, Mapping) else None
-        succeeded = (
-            isinstance(status_code, int)
-            and 200 <= status_code < 300
-            and not (
-                isinstance(payload_json, Mapping)
-                and (payload_json.get("success") is False or payload_json.get("ok") is False)
-            )
-        )
-        logs["api"].append(
-            {
-                "stage": "fixture",
-                "index": index,
-                "capability": capability_id,
-                "alias": alias,
-                "intent": intent,
-                "objectKey": object_key if intent == "create" else None,
-                "shortKey": short_key,
-                "method": method,
-                "path": path,
-                "body": body,
-                "query": query,
-                "status": status_code,
-                "response": payload_json,
-            }
-        )
-        if not succeeded:
-            fail_msg = _fixture_failure_message(payload_json, status_code)
-            if status_code in (401, 403):
-                env_blockers.append(f"API_FIXTURE_AUTH {alias} ({path}): HTTP {status_code}")
-            prereq_errors.append(f"API_FIXTURE_FAILED {alias} ({path}): {fail_msg}")
-            continue
-        if intent == "create":
-            stats.created_objects += 1
-        identifier = _extract_created_identifier(payload_json, object_key)
+
+    def _apply_entity_to_alias(
+        entity_var: dict[str, Any],
+        *,
+        alias: str,
+        source: str,
+        method: str,
+        path: str,
+        body: Any,
+        payload_json: Any,
+    ) -> None:
+        if source == "created":
+            kind = _entity_kind_for_path(path, body if isinstance(body, Mapping) else None)
+            if isinstance(entity_var.get("id"), (str, int)) and not isinstance(entity_var.get("id"), bool) and str(entity_var["id"]).strip():
+                owned["all_ids"].add(str(entity_var["id"]).strip())
+            record = entity_var.get("record")
+            if isinstance(record, Mapping):
+                _register_created_entity_ids(record, owned, entity_kind=kind)
+            _register_created_entity_ids(entity_var, owned, entity_kind=kind)
+        else:
+            rec_id = entity_var.get("id")
+            if rec_id is not None and str(rec_id).strip():
+                owned["reused_ids"].add(str(rec_id).strip())
+            rec = entity_var.get("record")
+            if isinstance(rec, Mapping):
+                for k in ("id", "areaId", "positionId", "containerId"):
+                    if rec.get(k) is not None and str(rec.get(k)).strip():
+                        owned["reused_ids"].add(str(rec[k]).strip())
+                for k in ("code", "taskCode", "positionCode", "containerCode"):
+                    if rec.get(k) is not None and str(rec[k]).strip():
+                        owned["reused_codes"].add(str(rec[k]).strip())
+        variables[alias] = entity_var
+        _store_variable(variables, alias, entity_var)
+
+    def _build_entity_var_from_response(
+        payload_json: Any,
+        *,
+        fallback_id: str,
+        method: str,
+        path: str,
+        body: Any,
+        short_key: str,
+        object_key: str,
+        lookup_spec: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        identifier = _extract_created_identifier(payload_json, "")
         entity_var: dict[str, Any] = {
-            "id": identifier,
+            "id": identifier or fallback_id,
             "key": short_key,
             "objectKey": object_key,
             "response": payload_json,
@@ -4813,139 +5078,364 @@ def _execute_case(
             if isinstance(storage_item, Mapping) and storage_item.get("storageId") is not None:
                 entity_var["storageId"] = str(storage_item.get("storageId"))
                 break
-        # For business-action fixtures (like assign/dispatch) keep the current owned task info on alias if linked.
-        if intent == "create" and (
-            is_whitelisted
-            or path.endswith(("/area/add", "/position/add", "/container/add", "/shelf-recycle/create"))
-        ):
+
+        found_rec = None
+        if lookup_spec is not None:
             try:
-                rec, lookup_resp = _lookup_created_entity(
+                lmethod = str(lookup_spec.get("method") or "POST").upper()
+                lpath = str(lookup_spec.get("path") or "")
+                lbody = resolve_templates(lookup_spec.get("body") or {}, variables)
+                lquery = resolve_templates(lookup_spec.get("query") or {}, variables)
+                lresp = _call_api_once(
+                    method=lmethod,
+                    path=lpath,
+                    body=lbody if lbody else None,
+                    query=lquery if lquery else None,
+                    timeout_sec=request_timeout_seconds,
+                )
+                recs = _extract_records_list(lresp.get("json") if isinstance(lresp, Mapping) else None)
+                where = lookup_spec.get("where") if isinstance(lookup_spec.get("where"), Mapping) else None
+                matched = [r for r in recs if _match_lookup_record(r, where, variables)]
+                if matched:
+                    found_rec = matched[0]
+            except Exception:
+                found_rec = None
+
+        if found_rec is None:
+            try:
+                rec, _ = _lookup_created_entity(
                     path=path,
                     resolved_body=body if isinstance(body, Mapping) else {},
                     environment=environment,
-                    token=token,
-                    headers=headers,
+                    token=ensure_auth()[0],
+                    headers=ensure_auth()[1],
                     api_request_fn=api_request_fn,
-                    timeout=max(5, min(request_timeout_seconds, int(max(1, case_deadline - time.monotonic())))),
+                    timeout=request_timeout_seconds,
                 )
-            except Exception as exc:
-                rec, lookup_resp = None, None
-            logs["api"].append(
-                {
-                    "stage": "lookup",
-                    "index": index,
-                    "path": path,
-                    "found": rec is not None,
-                }
+                found_rec = rec
+            except Exception:
+                found_rec = None
+
+        if isinstance(found_rec, Mapping):
+            entity_var.update(found_rec)
+            entity_var["record"] = found_rec
+            entity_var["id"] = str(found_rec.get("id") or identifier or fallback_id)
+            if found_rec.get("code") is not None:
+                entity_var["taskCode"] = entity_var.get("taskCode") or found_rec.get("code")
+        return entity_var
+
+    def _execute_single_fixture_call(
+        spec: Mapping[str, Any],
+        *,
+        index: int,
+        alias: str,
+        require_object_key: bool,
+        purpose: str,
+    ) -> tuple[bool, dict[str, Any] | None, str, dict[str, Any], dict[str, Any]]:
+        method, path = _call_spec_method_path(spec)
+        body = resolve_templates(spec.get("body"), variables) if spec.get("body") is not None else {}
+        query = resolve_templates(spec.get("query"), variables) if spec.get("query") is not None else {}
+        body = _remap_fixture_area_order(path, body)
+        if body is None:
+            body = {}
+        intent = classify_api_intent(method, path)
+        is_create_like = intent == "create" and method in {"POST", "PUT"}
+        object_key = f"{object_prefix}{doc_id}-{case_id}-{index}"
+        short_key = f"{short_seed}{index}"[:28]
+        # Keep stable variable templates for this fixture
+        variables["objectKey"] = object_key
+        variables["shortKey"] = short_key
+        variables["identifier"] = short_key
+        variables["fixtureIndex"] = index
+        variables["bizId"] = int(variables.get("bizId") or 0) + 1
+        # Re-resolve templates that reference {{objectKey}}/{{shortKey}} after setting them for this step
+        body = resolve_templates(spec.get("body"), variables) if spec.get("body") is not None else {}
+        query = resolve_templates(spec.get("query"), variables) if spec.get("query") is not None else {}
+        body = _remap_fixture_area_order(path, body)
+
+        own_err = validate_api_request_ownership(
+            {"method": method, "path": path, "query": query, "body": body},
+            owned,
+            method_name=str(spec.get("methodName") or ""),
+        )
+        if own_err:
+            entry = {"stage": "fixture", "origin": "action", "countAsCreate": False, "index": index, "alias": alias, "intent": intent, "method": method, "path": path, "body": body, "query": query, "error": own_err}
+            logs["api"].append(entry)
+            return False, None, own_err, entry, {}
+
+        if is_create_like and require_object_key:
+            if not (
+                _contains_template_value(body, object_key)
+                or _contains_template_value(query, object_key)
+                or _contains_template_value(body, short_key)
+                or _contains_template_value(query, short_key)
+            ):
+                note = "FIXTURE_OBJECT_KEY_REQUIRED: 新建类 fixture 解析后的 body/query 必须包含本次 objectKey 或 shortKey"
+                entry = {"stage": "fixture", "origin": "action", "countAsCreate": False, "index": index, "alias": alias, "intent": intent, "method": method, "path": path, "body": body, "query": query, "error": note}
+                logs["api"].append(entry)
+                return False, None, note, entry, {}
+
+        try:
+            resp = _call_api_once(
+                method=method,
+                path=path,
+                body=body if body else None,
+                query=query if query else None,
+                timeout_sec=request_timeout_seconds,
             )
-            if rec is not None:
-                if path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")):
-                    tid = str(rec.get("id") or "")
-                    tcode = str(rec.get("code") or "")
+        except Exception as exc:
+            err_text = f"API_FIXTURE_ERROR: {exc}"
+            entry = {"stage": "fixture", "origin": "action", "countAsCreate": False, "index": index, "alias": alias, "intent": intent, "method": method, "path": path, "body": body, "query": query, "error": err_text}
+            logs["api"].append(entry)
+            return False, None, err_text, entry, {}
+
+        status_code = resp.get("status")
+        payload_json = resp.get("json")
+        ok = _is_api_response_success(resp)
+        log_entry = {
+            "stage": "fixture",
+            "origin": "created" if (ok and is_create_like) else "action",
+            "countAsCreate": bool(ok and is_create_like),
+            "index": index,
+            "alias": alias,
+            "intent": intent,
+            "objectKey": object_key if is_create_like else None,
+            "shortKey": short_key,
+            "method": method,
+            "path": path,
+            "body": body,
+            "query": query,
+            "status": status_code,
+            "response": payload_json,
+        }
+        if ok:
+            logs["api"].append(log_entry)
+            entity_var = _build_entity_var_from_response(
+                payload_json,
+                fallback_id="",
+                method=method,
+                path=path,
+                body=body if isinstance(body, Mapping) else {},
+                short_key=short_key,
+                object_key=object_key,
+                lookup_spec=spec.get("lookup") if isinstance(spec.get("lookup"), Mapping) else None,
+            )
+            return True, entity_var, "", log_entry, entity_var
+
+        fail_msg = _fixture_failure_message(payload_json, status_code)
+        if status_code in (401, 403):
+            env_blockers.append(f"API_FIXTURE_AUTH {alias} ({path}): HTTP {status_code}")
+        log_entry["error"] = fail_msg
+        logs["api"].append(log_entry)
+        return False, None, f"API_FIXTURE_FAILED {alias} ({method} {path}): {fail_msg}", log_entry, {}
+
+    fixture_errors: list[str] = []
+    for index, fixture in enumerate(fixture_list, 1):
+        alias = str(fixture.get("alias") or f"fixture{index}")
+        variables["objectKey"] = f"{object_prefix}{doc_id}-{case_id}-{index}"
+        variables["shortKey"] = f"{short_seed}{index}"[:28]
+        try:
+            validate_fixture(fixture)
+        except (PlanValidationError, TemplateResolutionError) as exc:
+            code = str(exc)
+            fixture_errors.append(f"{alias}: {code}")
+            prereq_errors.append(f"{alias}: {code}")
+            logs["api"].append({"stage": "fixture", "index": index, "alias": alias, "error": code})
+            continue
+
+        try:
+            reuse = fixture.get("reuseOrCreate")
+            if isinstance(reuse, Mapping):
+                lookup = reuse.get("lookup") if isinstance(reuse.get("lookup"), Mapping) else None
+                create = reuse.get("create") if isinstance(reuse.get("create"), Mapping) else None
+                create_where = reuse.get("where") if isinstance(reuse.get("where"), Mapping) else None
+                matched_record = None
+                lookup_error = ""
+                if lookup is not None:
+                    lmethod, lpath = _call_spec_method_path(lookup)
+                    lbody = resolve_templates(lookup.get("body"), variables) if lookup.get("body") is not None else None
+                    lquery = resolve_templates(lookup.get("query"), variables) if lookup.get("query") is not None else None
+                    try:
+                        lresp = _call_api_once(
+                            method=lmethod,
+                            path=lpath,
+                            body=lbody,
+                            query=lquery,
+                            timeout_sec=request_timeout_seconds,
+                        )
+                        logs["api"].append(
+                            {
+                                "stage": "fixture_lookup",
+                                "index": index,
+                                "alias": alias,
+                                "method": lmethod,
+                                "path": lpath,
+                                "body": lbody,
+                                "query": lquery,
+                                "status": lresp.get("status"),
+                                "response": lresp.get("json"),
+                            }
+                        )
+                        if _is_api_response_success(lresp):
+                            recs = _extract_records_list(lresp.get("json"))
+                            matched_records = [r for r in recs if _match_lookup_record(r, create_where, variables)]
+                            if matched_records:
+                                matched_record = matched_records[0]
+                        else:
+                            lookup_error = _fixture_failure_message(lresp.get("json"), lresp.get("status"))
+                    except Exception as exc:
+                        lookup_error = str(exc)
+
+                if matched_record is not None:
+                    stats.reused_objects += 1
+                    entity_var = dict(matched_record)
+                    rid = matched_record.get("id")
+                    entity_var["id"] = rid if rid is not None else ""
+                    entity_var["key"] = str(matched_record.get("code") or matched_record.get("containerCode") or matched_record.get("positionCode") or rid or alias)
+                    entity_var["objectKey"] = entity_var["key"]
+                    entity_var["record"] = matched_record
+                    entity_var["reused"] = True
+                    _apply_entity_to_alias(entity_var, alias=alias, source="reused", method="GET", path="", body={}, payload_json={})
+                    logs["api"].append(
+                        {
+                            "stage": "fixture_reuse",
+                            "index": index,
+                            "alias": alias,
+                            "id": entity_var.get("id"),
+                            "record": matched_record,
+                            "origin": "reused",
+                        }
+                    )
+                    continue
+
+                if create is None:
+                    reason_msg = (
+                        f"未查到可复用的已有数据且未配置 create 造数接口"
+                        + (f"（lookup 失败: {lookup_error}）" if lookup_error else "")
+                    )
+                    fixture_errors.append(f"{alias}: {reason_msg}")
+                    prereq_errors.append(f"{alias}: {reason_msg}")
+                    failed_fixture_aliases.add(alias)
+                    stats.blocker_chain.append(
+                        {"alias": alias, "step": index, "stage": "lookup", "error": reason_msg}
+                    )
+                    continue
+
+                c_alias = f"{alias}_created"
+                ok, entity_var, err_msg, log_entry, _ = _execute_single_fixture_call(
+                    create,
+                    index=index,
+                    alias=c_alias,
+                    require_object_key=False,
+                    purpose="reuseOrCreate.create",
+                )
+                if not ok and create_where is None:
+                    # retry create without shortKey enforcement disabled already; keep single fail
+                    pass
+                if ok and entity_var is not None:
+                    stats.created_objects += 1
+                    _register_storage_ids(entity_var.get("response"), owned)
+                    rec = entity_var.get("record") if isinstance(entity_var.get("record"), Mapping) else {}
+                    for key in ("code", "taskCode"):
+                        val = entity_var.get(key) or rec.get(key)
+                        if val is not None and str(val).strip():
+                            owned["all_codes"].add(str(val).strip())
+                            owned["task_codes"].add(str(val).strip())
+                    _apply_entity_to_alias(entity_var, alias=alias, source="created", method="POST", path=str(log_entry.get("path") or ""), body=log_entry.get("body"), payload_json=entity_var.get("response"))
+                else:
+                    allow_failure = fixture.get("allowFailure") is True
+                    fixture_errors.append(f"{alias}: {err_msg}")
+                    if not allow_failure:
+                        prereq_errors.append(f"{alias}: {err_msg}")
+                        failed_fixture_aliases.add(alias)
+                    stats.blocker_chain.append({"alias": alias, "step": index, "stage": "create", "method": log_entry.get("method"), "path": log_entry.get("path"), "error": err_msg})
+                continue
+
+            ok, entity_var, err_msg, log_entry, _ = _execute_single_fixture_call(
+                fixture,
+                index=index,
+                alias=alias,
+                require_object_key=True,
+                purpose="fixture",
+            )
+            method = str(log_entry.get("method") or fixture.get("method") or "POST").upper()
+            path = str(log_entry.get("path") or fixture.get("path") or "")
+            intent = classify_api_intent(method, path)
+            is_create_like = intent == "create" and method in {"POST", "PUT"}
+            if ok and entity_var is not None:
+                if is_create_like:
+                    stats.created_objects += 1
+                    _register_storage_ids(entity_var.get("response"), owned)
+                    _register_owned_create_sources({"path": path, "body": log_entry.get("body")}, owned)
+                    _register_owned_descendant_tasks(entity_var.get("response"), owned)
+                    _apply_entity_to_alias(entity_var, alias=alias, source="created", method=method, path=path, body=log_entry.get("body"), payload_json=entity_var.get("response"))
+                    # Ensure downstream task ids from create body/query are tracked when linked
+                    rec = entity_var.get("record") if isinstance(entity_var.get("record"), Mapping) else {}
+                    tid = str(entity_var.get("id") or rec.get("id") or "")
                     if tid:
                         owned["task_ids"].add(tid)
+                    tcode = str(entity_var.get("code") or rec.get("code") or "")
                     if tcode:
                         owned["task_codes"].add(tcode)
-                    entity_var.update(
+                    if entity_var.get("storageId") is not None and str(entity_var.get("storageId")).strip():
+                        owned["storage_ids"].add(str(entity_var.get("storageId")).strip())
+                else:
+                    # Non-create fixtures (query / state action on existing or own objects)
+                    # Only track IDs when this call genuinely produced a new owned id (not terminal mutation of reused ids)
+                    resp_json = log_entry.get("response")
+                    if isinstance(entity_var, dict):
+                        entity_var = {**entity_var}
+                    variables[alias] = entity_var
+                    _store_variable(variables, alias, entity_var)
+                    if entity_var and entity_var.get("response"):
+                        _register_storage_ids(entity_var.get("response"), owned)
+                    # For ownership on /area/update, /position/update of self-created objects, map body id into owned only if created earlier (already there)
+            else:
+                if fixture.get("allowFailure") is True:
+                    variables[alias] = {"error": err_msg, "ok": False}
+                    continue
+                fixture_errors.append(f"{alias}: {err_msg}")
+                prereq_errors.append(f"{alias}: {err_msg}")
+                failed_fixture_aliases.add(alias)
+                if log_entry.get("method"):
+                    stats.blocker_chain.append(
                         {
-                            "id": tid or identifier,
-                            "code": tcode,
-                            "taskCode": tcode,
-                            "status": rec.get("status"),
-                            "targetPositionId": str(rec.get("targetPositionId") or ""),
-                            "targetPositionCode": rec.get("targetPositionCode"),
-                            "sourcePositionId": str(rec.get("sourcePositionId") or ""),
-                            "sourcePositionCode": rec.get("sourcePositionCode"),
-                            "containerCode": rec.get("containerCode"),
-                            "containerType": rec.get("containerType"),
-                            "sourceBusinessId": rec.get("sourceBusinessId"),
-                            "sourceBusinessCode": rec.get("sourceBusinessCode"),
-                            "taskType": rec.get("taskType"),
-                            "warehouseId": rec.get("warehouseId"),
-                            "targetLayerNo": rec.get("targetLayerNo"),
-                            "deviceCode": rec.get("deviceCode"),
-                            "agvTaskCode": rec.get("agvTaskCode"),
-                            "record": rec,
+                            "alias": alias,
+                            "step": index,
+                            "stage": "fixture",
+                            "method": log_entry.get("method"),
+                            "path": log_entry.get("path"),
+                            "error": err_msg,
                         }
                     )
-                elif path.endswith("/area/add"):
-                    aid = str(rec.get("id") or rec.get("areaId") or "")
-                    if aid:
-                        owned["area_ids"].add(aid)
-                    entity_var.update(
-                        {
-                            "id": aid,
-                            "areaId": aid,
-                            "areaCode": rec.get("areaCode"),
-                            "areaName": rec.get("areaName"),
-                            "bizAttribute": rec.get("bizAttribute"),
-                            "maxStackLayers": rec.get("maxStackLayers"),
-                            "record": rec,
-                        }
-                    )
-                    owned_area_meta[str(aid)] = {
-                        "bizAttribute": rec.get("bizAttribute"),
-                        "maxStackLayers": rec.get("maxStackLayers"),
-                        "materialCategories": rec.get("materialCategories"),
-                    }
-                elif path.endswith("/position/add"):
-                    pid = str(rec.get("id") or "")
-                    if pid:
-                        owned["position_ids"].add(pid)
-                    entity_var.update(
-                        {
-                            "id": pid,
-                            "positionId": pid,
-                            "areaId": rec.get("areaId") or body.get("areaId"),
-                            "positionCode": rec.get("positionCode"),
-                            "code": rec.get("positionCode"),
-                            "bizAttribute": rec.get("bizAttribute"),
-                            "maxStackLayers": rec.get("maxStackLayers"),
-                            "columnNo": rec.get("columnNo"),
-                            "rowNo": rec.get("rowNo"),
-                            "status": rec.get("status"),
-                            "pickOrder": rec.get("pickOrder"),
-                            "record": rec,
-                        }
-                    )
-                elif path.endswith("/container/add"):
-                    cid = str(rec.get("id") or rec.get("containerId") or "")
-                    if cid:
-                        owned["container_ids"].add(cid)
-                    cc = str(rec.get("containerCode") or rec.get("code") or "")
-                    entity_var.update(
-                        {
-                            "id": cid or cc,
-                            "containerId": cid,
-                            "containerCode": cc,
-                            "code": cc,
-                            "record": rec,
-                        }
-                    )
-            elif path.endswith(("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create", "/area/add", "/position/add", "/container/add")):
-                # Creation succeeded at HTTP level but lookup found no matching record (e.g. upstream dedup/miss):
-                # do not fabricate an id; keep response only so dependent id templates fail cleanly.
-                prereq_errors.append(f"{alias}: 接口返回成功但未回查到新建对象记录 ({path})")
-                variables[alias] = {"key": short_key, "objectKey": object_key, "response": payload_json}
-                continue
-        variables[alias] = entity_var
-        _store_variable(variables, alias, entity_var)
-        if isinstance(body, Mapping) and body.get("id") is not None:
-            pass
-        _register_storage_ids(payload_json, owned)
-        _register_owned_descendant_tasks(payload_json, owned)
+        except TemplateResolutionError as exc:
+            msg = f"{alias} 模板未解析: {exc}"
+            fixture_errors.append(msg)
+            prereq_errors.append(msg)
+            failed_fixture_aliases.add(alias)
+        except Exception as exc:
+            msg = f"{alias} 执行异常: {type(exc).__name__}: {exc}"
+            fixture_errors.append(msg)
+            prereq_errors.append(msg)
+            failed_fixture_aliases.add(alias)
 
+    # Reset shortKey back to case-level seed after fixture loop
     variables["shortKey"] = short_seed
     variables["vars"]["shortKey"] = short_seed
-    # 2. Browser actions in the visible TaskSpace.
-    if browser_actions:
+
+    # Pre-prune browser actions that reference failed fixture aliases so we fail fast with clear blocker reason
+    browser_deadline = time.monotonic() + max(30.0, float(timeout_seconds))
+
+    # 2. Browser actions in the visible TaskSpace (browser phase gets its own independent budget).
+    case_deadline = browser_deadline if browser_deadline is not None else time.monotonic() + max(30.0, float(timeout_seconds))
+    if browser_actions and not prereq_errors:
         case_dir.mkdir(parents=True, exist_ok=True)
         screenshot_dir.mkdir(parents=True, exist_ok=True)
         case_on_app_page = _is_mobile_document(document_path)
         for step, raw_action in enumerate(browser_actions, 1):
             remaining_ms = int((case_deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
-                action_errors.append(f"CASE_TIMEOUT: 浏览器步骤 {step} 起超过 {timeout_seconds}s")
+                action_errors.append(f"CASE_TIMEOUT: 浏览器步骤超过 {timeout_seconds}s 上限")
                 break
             kind = _canonical_action_type(raw_action.get("type") or raw_action.get("action"))
             screenshot_path = (
@@ -5056,9 +5546,10 @@ def _execute_case(
                     effective_assertions += 1
                 continue
 
-            if kind == "clickRowButton" and normalized.get("buttonText") != "查看":
-                if str(normalized.get("rowCode") or "") not in owned["task_codes"]:
-                    note = f"OWNERSHIP_CHECK_FAILED: clickRowButton 目标任务编码 {normalized.get('rowCode')} 不在本次运行登记表中"
+            if kind == "clickRowButton" and str(normalized.get("buttonText") or "").strip() in {"取消", "删除", "作废", "关闭"}:
+                row_code = str(normalized.get("rowCode") or "")
+                if row_code not in _owned_created_codes(owned):
+                    note = f"OWNERSHIP_CHECK_FAILED: 页面上执行终结类按钮（{normalized.get('buttonText')}）的目标编码 {row_code} 非本条用例本次自建"
                     logs["browser"].append({**entry, "response": {"ok": False, "error": note}})
                     prereq_errors.append(note)
                     continue
@@ -5081,7 +5572,9 @@ def _execute_case(
                     response = adapter.execute(normalized, context)
             except BrowserUnavailableError:
                 logs["browser"].append({**entry, "error": "BROWSER_UNAVAILABLE"})
-                _flush_case_logs(case_dir, logs, environment, secret_pool)
+                for channel_list in logs.values():
+                    if isinstance(channel_list, _PersistingLogList):
+                        channel_list.flush_to_disk()
                 raise
             except BrowserActionError as exc:
                 logs["browser"].append({**entry, "error": str(exc)})
@@ -5167,17 +5660,55 @@ def _execute_case(
                     )
             elif kind == "apiRequest":
                 create_path = str(normalized.get("path") or "")
-                is_create_api = create_path.endswith(
-                    ("/shelf-recycle/create", "/loading-delivery/create", "/outbound-review/create")
-                )
+                req_method = str(normalized.get("method") or "POST").upper()
+                # Non GET/POST methods or cross-origin-heavy calls go through Python HTTP client
+                if req_method not in {"GET", "POST"} or normalized.get("viaPython") is True:
+                    try:
+                        py_resp = _call_api_once(
+                            method=req_method,
+                            path=create_path,
+                            body=normalized.get("body"),
+                            query=normalized.get("query"),
+                            timeout_sec=request_timeout_seconds,
+                        )
+                        response = {
+                            "ok": True,
+                            "status": py_resp.get("status"),
+                            "body": py_resp.get("json"),
+                            "viaPython": True,
+                        }
+                    except Exception as exc:
+                        response = {"ok": False, "status": 0, "error": str(exc)}
+                    logs["browser"][-1]["response"] = response
+                api_resp_ok = _is_api_response_success(
+                    {"status": response.get("status"), "json": response.get("body")}
+                ) if response.get("ok") is not False else False
                 create_succeeded = bool(
-                    is_create_api
-                    and response.get("ok") is not False
-                    and isinstance(response.get("body"), Mapping)
-                    and response["body"].get("success") is not False
+                    not is_terminal_api(req_method, create_path)
+                    and api_resp_ok
+                    and classify_api_intent(req_method, create_path) == "create"
                 )
                 if create_succeeded:
+                    created_obj_id = _extract_created_identifier(response.get("body"), "")
+                    kind = _entity_kind_for_path(create_path, normalized.get("body") if isinstance(normalized.get("body"), Mapping) else None)
+                    body_json = response.get("body")
+                    data_part = body_json.get("data") if isinstance(body_json, Mapping) else None
+                    records_to_reg: list[Mapping[str, Any]] = []
+                    if isinstance(data_part, Mapping):
+                        records_to_reg.append(data_part)
+                    elif isinstance(data_part, list):
+                        records_to_reg.extend(r for r in data_part if isinstance(r, Mapping))
+                    for _rec in records_to_reg:
+                        _register_created_entity_ids(_rec, owned, entity_kind=kind)
+                    if created_obj_id:
+                        owned["all_ids"].add(str(created_obj_id))
+                        if kind == "area":
+                            owned["area_ids"].add(str(created_obj_id))
+                            owned["owned_area_ids"].add(str(created_obj_id))
+                        elif kind == "position":
+                            owned["position_ids"].add(str(created_obj_id))
                     _register_owned_create_sources(normalized, owned)
+                    _register_storage_ids(response.get("body"), owned)
                 save_name = str(normalized.get("saveAs") or "")
                 if normalized.get("expectBusinessError") is True:
                     ok_neg, msg_neg = _evaluate_business_error_response(
@@ -5197,7 +5728,15 @@ def _execute_case(
                         effective_assertions += 1
                     continue
                 if save_name:
-                    _store_variable(variables, save_name, response)
+                    wrapped = dict(response)
+                    if create_succeeded and created_obj_id:
+                        wrapped["id"] = created_obj_id
+                        data_part = response.get("body")
+                        if isinstance(data_part, Mapping) and isinstance(data_part.get("data"), Mapping):
+                            merged_rec = dict(data_part["data"])
+                            merged_rec.setdefault("id", created_obj_id)
+                            wrapped["record"] = merged_rec
+                    _store_variable(variables, save_name, wrapped)
                 _store_variable(variables, "lastApi", response)
                 _register_storage_ids(response.get("body"), owned)
                 _register_owned_descendant_tasks(response.get("body"), owned)
@@ -5205,18 +5744,34 @@ def _execute_case(
                     if isinstance(sub, Mapping):
                         _register_storage_ids(sub.get("body"), owned)
                         _register_owned_descendant_tasks(sub.get("body"), owned)
-                if response.get("status") in (401, 403) or response.get("status") == 0:
+                if response.get("status") in (401, 403):
                     env_blockers.append(
-                        f"apiRequest {normalized['path']} 环境/鉴权异常 HTTP {response.get('status')}"
+                        f"apiRequest {normalized['path']} 鉴权异常 HTTP {response.get('status')}"
                     )
+                elif response.get("ok") is False or response.get("status") == 0 or (
+                    isinstance(response.get("body"), Mapping)
+                    and (response["body"].get("success") is False or response["body"].get("ok") is False)
+                ):
+                    msg_err = _fixture_failure_message(response.get("body"), response.get("status"))
+                    prereq_errors.append(f"apiRequest({req_method} {create_path}) 调用失败: {msg_err}")
+                    stats.blocker_chain.append({"stage": "browser_apiRequest", "step": step, "method": req_method, "path": create_path, "error": msg_err})
             elif response.get("ok") is False:
                 action_errors.append(f"{kind}: {response.get('error') or '动作执行失败'}")
         logs["browser"].append({"browser": "completed", "steps": len(browser_actions)})
+    elif prereq_errors and browser_actions:
+        logs["browser"].append(
+            {
+                "browser": "skipped",
+                "reason": "前置 fixtures 未全部成功，浏览器步骤不执行（避免在无前置数据下误操作环境）",
+                "steps": len(browser_actions),
+            }
+        )
 
-    # 3. API read-only assertions (GET or whitelisted query POST).
+    # 3. API assertions (non-hardline GET or non-terminal POST query endpoints).
+    assertion_deadline = time.monotonic() + max(60.0, float(request_timeout_seconds) * max(1, len(api_assertions)))
     for index, assertion in enumerate(api_assertions, 1):
-        if case_deadline - time.monotonic() <= 0:
-            action_errors.append(f"CASE_TIMEOUT: 超过 {timeout_seconds}s，API 断言跳过")
+        if time.monotonic() > assertion_deadline:
+            action_errors.append("API_ASSERTIONS_TIMEOUT: API 断言整体超过预算")
             break
         try:
             resolved_assertion = resolve_templates(assertion, variables)
@@ -5226,17 +5781,10 @@ def _execute_case(
         method = str(resolved_assertion.get("method") or "GET").upper()
         path = str(resolved_assertion.get("path") or "")
         capability_id = f"{method} {path}"
-        if method == "POST":
-            if path not in TC_QUERY_POST_PATHS:
-                assertion_failures.append(f"API_ASSERTION_BLOCKED: {capability_id} 非只读查询白名单")
-                continue
-        else:
-            if capability_id in capability_set.blocked_ids:
-                assertion_failures.append(f"API_ASSERTION_BLOCKED_OR_MUTATING: {capability_id}")
-                continue
-            if not _is_safe_readonly_get_path(path, capability_set):
-                assertion_failures.append(f"API_ASSERTION_NON_QUERY_GET: {capability_id}")
-                continue
+        reason = hardline_block_reason(method, path, body=resolved_assertion.get("body"), query=resolved_assertion.get("query"))
+        if reason or is_terminal_api(method, path):
+            assertion_failures.append(f"API_ASSERTION_FORBIDDEN: {capability_id} 命中硬红线或终结类接口 ({reason or 'terminal'})")
+            continue
         query = resolved_assertion.get("query") if "query" in resolved_assertion else None
         body = resolved_assertion.get("body") if method == "POST" and resolved_assertion.get("body") else None
         try:
@@ -5244,9 +5792,9 @@ def _execute_case(
         except Exception as exc:
             prereq_errors.append(f"API 断言 {index} 登录态失败: {redact_text(environment, str(exc), secret_pool)}")
             continue
-        stats.read_only_assertions += 1
         try:
-            response = api_request_fn(
+            response = _api_call_with_retry(
+                api_request_fn,
                 environment,
                 token,
                 method=method,
@@ -5254,7 +5802,7 @@ def _execute_case(
                 body=body,
                 query=dict(query) if query else None,
                 headers=headers,
-                timeout=max(1, min(request_timeout_seconds, int(max(1, case_deadline - time.monotonic())))),
+                timeout=max(5, int(request_timeout_seconds)),
             )
         except Exception as exc:
             logs["api"].append(
@@ -5286,16 +5834,23 @@ def _execute_case(
         else:
             effective_assertions += 1
 
-    # 4. Read-only database assertions (templates resolved, SELECT only).
+    # 4. Read-only database fallback assertions (explicit reason recorded and surfaced in reports).
     for index, assertion in enumerate(db_assertions, 1):
-        if case_deadline - time.monotonic() <= 0:
-            action_errors.append(f"CASE_TIMEOUT: 超过 {timeout_seconds}s，DB 断言跳过")
+        if time.monotonic() > assertion_deadline:
+            action_errors.append("DB_ASSERTIONS_TIMEOUT: DB 兜底断言超过预算")
             break
         try:
             resolved_db = resolve_templates(assertion, variables)
         except TemplateResolutionError as exc:
             prereq_errors.append(f"DB 断言 {index} 模板未解析: {exc}")
             continue
+        fb_reason = str(resolved_db.get("dbFallbackReason") or assertion.get("dbFallbackReason") or "").strip()
+        if not fb_reason:
+            assertion_failures.append(f"DB_FALLBACK_REASON_REQUIRED: DB 断言 {index} 缺少 dbFallbackReason")
+            continue
+        stats.db_fallback_used = True
+        if fb_reason not in stats.db_fallback_reasons:
+            stats.db_fallback_reasons.append(fb_reason[:300])
         for int_key in ("expectRowCount", "expectRows", "expectMinRows", "expectMaxRows"):
             if int_key in resolved_db and resolved_db[int_key] is not None:
                 try:
@@ -5310,6 +5865,7 @@ def _execute_case(
         stats.read_only_assertions += 1
         try:
             rows = db_query_runner(environment, safe_sql)
+            logs["db"][-1:] if False else None
         except Exception as exc:
             logs["db"].append({"index": index, "sql": safe_sql, "error": str(exc)})
             prereq_errors.append(redact_text(environment, f"DB_ASSERTION_ERROR: {exc}", secret_pool))
@@ -5380,6 +5936,93 @@ def _execute_case(
     return finish("passed", "")
 
 
+def _iter_evidence_log_entries(log_path: Path) -> list[Mapping[str, Any]]:
+    entries: list[Mapping[str, Any]] = []
+    try:
+        raw_text = log_path.read_text(encoding="utf-8")
+    except OSError:
+        return entries
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, Mapping):
+            entries.append(obj)
+    return entries
+
+
+def _case_evidence_dir(
+    evidence_root: Path,
+    case_result: Mapping[str, Any],
+    doc_id_by_path: Mapping[str, str],
+) -> Path | None:
+    case_id = str(case_result.get("id") or "")
+    doc_path = str(case_result.get("documentPath") or "").replace("\\", "/")
+    norm_doc = normalize_document_path(doc_path) if doc_path else ""
+    doc_id = doc_id_by_path.get(norm_doc, "d01")
+    for candidate in (evidence_root / doc_id / case_id, evidence_root / doc_id / f"{doc_id}-{case_id}"):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def summarize_tc_evidence_root(evidence_root: Path) -> dict[str, int]:
+    evidence_root = Path(evidence_root)
+    created_objects = 0
+    assertion_entries = 0
+    screenshot_files = 0
+    browser_log_files = 0
+    if evidence_root.is_dir():
+        for path in evidence_root.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.parent.name == "screenshots" and path.suffix.lower() == ".png" and path.stat().st_size > 0:
+                screenshot_files += 1
+            if path.name == "browser.log":
+                browser_log_files += 1
+        for log_path in sorted(evidence_root.rglob("api.log")):
+            for entry in _iter_evidence_log_entries(log_path):
+                stage = entry.get("stage")
+                if stage == "fixture":
+                    if "countAsCreate" in entry:
+                        if entry.get("countAsCreate") is True:
+                            created_objects += 1
+                    else:
+                        status = entry.get("status")
+                        payload = entry.get("response")
+                        intent = entry.get("intent")
+                        failed_flag = isinstance(payload, dict) and (
+                            payload.get("success") is False or payload.get("ok") is False
+                        )
+                        if intent in (None, "create") and isinstance(status, int) and 200 <= status < 300 and not failed_flag:
+                            created_objects += 1
+                elif stage == "assertion":
+                    assertion_entries += 1
+        for log_path in sorted(evidence_root.rglob("browser.log")):
+            for entry in _iter_evidence_log_entries(log_path):
+                action = entry.get("action")
+                if not entry.get("skipped") and isinstance(action, dict):
+                    atype = action.get("type")
+                    if atype in ("assertText", "assertSelector", "assertVar"):
+                        assertion_entries += 1
+                    elif atype == "apiRequest" and action.get("expectBusinessError") is True:
+                        assertion_entries += 1
+        for log_path in sorted(evidence_root.rglob("db.log")):
+            for entry in _iter_evidence_log_entries(log_path):
+                if not entry.get("error") and entry.get("countAsAssertion", not entry.get("preludeFallback")) is not False:
+                    assertion_entries += 1
+    return {
+        "createdObjects": created_objects,
+        "readOnlyAssertions": assertion_entries,
+        "screenshots": screenshot_files,
+        "browserLogs": browser_log_files,
+    }
+
+
 def _empty_tc_data(
     *,
     documents: Sequence[Mapping[str, Any]],
@@ -5414,6 +6057,10 @@ def _empty_tc_data(
         "session": session,
         "objectPrefix": object_prefix,
         "evidencePath": evidence_path,
+        "reusedObjects": 0,
+        "repairAttemptsTotal": 0,
+        "dbFallbackCases": 0,
+        "retriedCases": 0,
         "cases": [],
     }
 
@@ -5433,6 +6080,7 @@ def build_tc_data(
     read_only_assertions: int = 0,
     environment: TcEnvironment | None = None,
     extra_secrets: Sequence[str] = (),
+    summary_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     status_counts = {
         "passed": 0,
@@ -5472,7 +6120,11 @@ def build_tc_data(
             status_counts[status] = sum(
                 1 for item in results if item.get("status") == status
             )
-    return {
+    reused_total = sum(int(item.get("reusedObjects") or 0) for item in results if isinstance(item, Mapping) and str(item.get("reusedObjects") or "0").isdigit())
+    repair_total = sum(int(item.get("repairAttempts") or 0) for item in results if isinstance(item, Mapping) and str(item.get("repairAttempts") or "0").isdigit())
+    db_fallback_cases = sum(1 for item in results if isinstance(item, Mapping) and item.get("dbFallbackUsed") is True)
+    retried_cases = sum(1 for item in results if isinstance(item, Mapping) and int(item.get("repairAttempts") or 0) > 0)
+    out = {
         "stage4Docs": len(documents),
         "plannedCases": len(cases),
         "stage4Documents": [
@@ -5498,8 +6150,33 @@ def build_tc_data(
         "session": session,
         "objectPrefix": object_prefix,
         "evidencePath": evidence_path,
+        "reusedObjects": reused_total,
+        "repairAttemptsTotal": repair_total,
+        "dbFallbackCases": db_fallback_cases,
+        "retriedCases": retried_cases,
         "cases": results,
     }
+    if summary_overrides:
+        for key in ("createdObjects", "retainedObjects", "readOnlyAssertions", "screenshots", "browserLogs"):
+            if key in summary_overrides:
+                out[key] = int(summary_overrides[key])
+    return out
+
+
+def _case_execution_fingerprint(case: Mapping[str, Any]) -> str:
+    db_clean = []
+    for item in case.get("dbAssertions") or []:
+        if isinstance(item, Mapping):
+            db_clean.append({k: v for k, v in item.items() if k != "dbFallbackReason"})
+        else:
+            db_clean.append(item)
+    payload = {
+        "fixtures": case.get("fixtures") or [],
+        "browser": case.get("browser") or [],
+        "apiAssertions": case.get("apiAssertions") or [],
+        "dbAssertions": db_clean,
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def execute_tc_plan(
@@ -5511,7 +6188,8 @@ def execute_tc_plan(
     *,
     browser_command: Sequence[str] | None = None,
     browser_profile_id: str | None = None,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = 180,
+    retry_blocked: bool = False,
     browser_adapter: BrowserCommandAdapter | None = None,
     ui_login_fn: Callable[[TcEnvironment], str] | None = None,
     api_request_fn: Callable[..., dict[str, Any]] | None = None,
@@ -5538,6 +6216,8 @@ def execute_tc_plan(
             and not isinstance(doc.get("caseCount"), bool)
         )
 
+    retry_gate_refusal = False
+
     def write_result(
         status: str,
         *,
@@ -5556,7 +6236,10 @@ def execute_tc_plan(
             "finishedAt": finished_at,
             "data": data,
         }
-        write_json(run_dir / "tc-result.json", wrapper)
+        if not retry_gate_refusal:
+            write_json(run_dir / "tc-result.json", wrapper)
+        else:
+            wrapper["_notPersisted"] = True
         return wrapper
 
     if plan is None:
@@ -5604,23 +6287,166 @@ def execute_tc_plan(
     browser_logs = 0
     read_only_assertions = 0
     completed = 0
+    repair_state: dict[tuple[str, str], dict[str, Any]] = {}
+    prev_case_results: dict[tuple[str, str], dict[str, Any]] = {}
+    prev_plan_cases: dict[tuple[str, str], Mapping[str, Any]] = {}
+    retry_only_keys: set[tuple[str, str]] = set()
+    cases_to_execute: list[Mapping[str, Any]] = list(cases)
+
+    if retry_blocked:
+        result_file = run_dir / "tc-result.json"
+        retry_gate_refusal = True
+        if not result_file.is_file():
+            return write_result("BLOCKED", message="RETRY_BLOCKED_NO_RESULT：不存在上一轮 tc-result.json，无法补跑；请先完整执行一次 execute-tc。")
+        prev_wrapper = read_json(result_file)
+        prev_data = prev_wrapper.get("data") if isinstance(prev_wrapper, Mapping) else None
+        if not isinstance(prev_data, Mapping) or not isinstance(prev_data.get("cases"), list):
+            return write_result("BLOCKED", message="RETRY_BLOCKED_NO_RESULT：上一轮 tc-result.json 缺少 data.cases，无法补跑。")
+        prev_case_results = {
+            (str(c.get("documentPath") or ""), str(c.get("id") or "")): dict(c)
+            for c in prev_data.get("cases") or []
+            if isinstance(c, Mapping)
+        }
+        prev_plan_cases = {}
+        fp_sidecar = run_dir / "logs" / "tc-execution-fingerprints.json"
+        if fp_sidecar.is_file():
+            try:
+                sidecar_raw = read_json(fp_sidecar)
+                if isinstance(sidecar_raw, Mapping):
+                    for raw_key, fp in sidecar_raw.items():
+                        if "::" in str(raw_key) and isinstance(fp, str):
+                            doc_part, cid_part = str(raw_key).split("::", 1)
+                            prev_plan_cases[(doc_part, cid_part)] = {"_fp": fp}
+            except Exception:
+                prev_plan_cases = {}
+        prev_plan_path = run_dir / "tc-plan.json"
+
+        backup_candidates = sorted((run_dir / "logs").glob("tc-plan.before-retry-*.json"), reverse=True)
+        search_plans: list[dict[str, Any]] = []
+        for bp in backup_candidates[:1]:
+            try:
+                search_plans.append(read_json(bp))
+            except Exception:
+                pass
+        if prev_plan_path.is_file():
+            try:
+                search_plans.append(read_json(prev_plan_path))
+            except Exception:
+                pass
+        for plan_raw in search_plans:
+            for c in plan_raw.get("cases") or []:
+                if isinstance(c, Mapping):
+                    k = (str(c.get("documentPath") or ""), str(c.get("id") or ""))
+                    prev_plan_cases.setdefault(k, c)
+
+        for case in cases:
+            key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+            prev_case = prev_case_results.get(key)
+            if prev_case is None:
+                return write_result(
+                    "BLOCKED",
+                    message=f"RETRY_BLOCKED_SCOPE_MISMATCH：计划用例 {case.get('id')} 在上一轮结果中不存在。",
+                )
+            prev_status = str(prev_case.get("status") or "")
+            prev_repairs = int(prev_case.get("repairAttempts") or 0)
+            if prev_status != "blocked":
+                case_results_map_entry = dict(prev_case)
+                repair_state[key] = {"keep": case_results_map_entry}
+                continue
+            prev_entry_for_fp = prev_plan_cases.get(key) or {}
+            old_exec = str(prev_entry_for_fp.get("_fp") or "") or (_case_execution_fingerprint(prev_entry_for_fp) if prev_entry_for_fp else "")
+            new_exec = _case_execution_fingerprint(case)
+            changed_actions = (old_exec != new_exec) if old_exec else True
+            if prev_repairs >= 1 and changed_actions:
+                return write_result(
+                    "BLOCKED",
+                    message=(
+                        f"REPAIR_LIMIT_EXCEEDED：{case.get('id')} 的造数/前置修正重试已达上限（1 次），"
+                        "禁止盲目死循环重试。请检查断链原因或人工准备前置数据。"
+                    ),
+                )
+            if changed_actions:
+                repair_state[key] = {"repair_attempts": prev_repairs + 1, "attempt_number": prev_repairs + 2, "rerun": True}
+                retry_only_keys.add(key)
+            else:
+                # Only text explanation updated; keep previous status and attempts, refresh note/blockedReason text
+                refreshed = dict(prev_case)
+                if str(case.get("note") or "").strip():
+                    refreshed["note"] = str(case.get("note")).strip()[:1200]
+                if str(case.get("blockedReason") or "").strip():
+                    br = str(case.get("blockedReason")).strip()
+                    refreshed["note"] = br[:1200] if not str(case.get("note") or "").strip() else str(case.get("note")).strip()[:1200]
+                repair_state[key] = {"keep": refreshed}
+                continue
+        retry_gate_refusal = False
+        if prev_plan_path.is_file() or result_file.is_file():
+            backup_plan_dir = run_dir / "logs"
+            backup_plan_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+            if prev_plan_path.is_file():
+                shutil.copyfile(prev_plan_path, backup_plan_dir / f"tc-plan.before-retry-{stamp}.json")
+            if result_file.is_file():
+                shutil.copyfile(result_file, backup_plan_dir / f"tc-result.before-retry-{stamp}.json")
+        cases_to_execute = [c for c in cases if (str(c.get("documentPath") or ""), str(c.get("id") or "")) in retry_only_keys]
+        kept_results = {
+            (str(entry["keep"].get("documentPath") or ""), str(entry["keep"].get("id") or "")): entry["keep"]
+            for entry in repair_state.values()
+            if isinstance(entry, dict) and "keep" in entry
+        }
+    else:
+        kept_results = {}
+
+    def ordered_case_results(current_results: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        by_key = {
+            (str(item.get("documentPath") or ""), str(item.get("id") or "")): dict(item)
+            for item in current_results
+        }
+        by_key.update(kept_results)
+        ordered: list[dict[str, Any]] = []
+        for c in cases:
+            k = (str(c.get("documentPath") or ""), str(c.get("id") or ""))
+            if k in by_key:
+                ordered.append(by_key.pop(k))
+        ordered.extend(by_key.values())
+        return ordered
+
+    def evidence_summary_overrides() -> dict[str, Any]:
+        return summarize_tc_evidence_root(evidence_root)
 
     def partial_data() -> dict[str, Any]:
+        ordered = ordered_case_results(case_results)
+        summary = evidence_summary_overrides()
         return build_tc_data(
             documents=documents,
             cases=cases,
-            case_results=case_results,
+            case_results=ordered,
             session=session,
             object_prefix=object_prefix,
             evidence_path=evidence_rel,
             allowed_count=capability_set.allowed_count,
-            created_objects=created_objects,
-            screenshots=screenshots,
-            browser_logs=browser_logs,
-            read_only_assertions=read_only_assertions,
             environment=environment,
             extra_secrets=secret_pool,
+            summary_overrides=summary,
+            created_objects=int(summary.get("createdObjects") or 0),
         )
+
+    def _persist_fingerprints() -> None:
+        try:
+            fp_dir = run_dir / "logs"
+            fp_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                f"{str(c.get('documentPath') or '')}::{str(c.get('id') or '')}": _case_execution_fingerprint(c)
+                for c in cases
+            }
+            write_json(fp_dir / "tc-execution-fingerprints.json", payload)
+        except OSError:
+            pass
+
+    if retry_blocked and not cases_to_execute:
+        _persist_fingerprints()
+        evidence_root.mkdir(parents=True, exist_ok=True)
+        merged = partial_data()
+        return write_result("COMPLETED", message="没有需要重新执行的阻塞用例，已保留上一轮全部结果。", completed=len(merged["cases"]), total=len(cases), data=merged)
 
     if not cases:
         evidence_root.mkdir(parents=True, exist_ok=True)
@@ -5715,7 +6541,7 @@ def execute_tc_plan(
                     ),
                     data=partial_data(),
                 )
-        for case in cases:
+        for case in cases_to_execute:
             active_stats = CaseStats()
             document_path = str(case.get("documentPath") or "")
             try:
@@ -5746,6 +6572,8 @@ def execute_tc_plan(
                     doc_id_by_path=doc_id_by_path,
                     duplicate_case_ids=duplicate_case_ids,
                     warehouse_cache=warehouse_cache,
+                    repair_attempts=int((repair_state.get((str(document_path), str(case.get("id"))), {}) or {}).get("repair_attempts") or 0) if retry_blocked else 0,
+                    attempt_number=int((repair_state.get((str(document_path), str(case.get("id"))), {}) or {}).get("attempt_number") or 1) if retry_blocked else 1,
                 )
             except BrowserUnavailableError:
                 created_objects += active_stats.created_objects
@@ -5811,6 +6639,13 @@ def execute_tc_plan(
                     ],
                 )
                 stats = active_stats
+                rk = (str(document_path), str(case.get("id")))
+                rs = repair_state.get(rk) or {}
+                result["createdObjects"] = int(active_stats.created_objects)
+                result["reusedObjects"] = int(active_stats.reused_objects)
+                result["repairAttempts"] = int(rs.get("repair_attempts") or 0)
+                result["attempts"] = int(rs.get("attempt_number") or 1)
+                result["dbFallbackUsed"] = bool(active_stats.db_fallback_used)
             case_results.append(result)
             created_objects += stats.created_objects
             screenshots += stats.screenshots
@@ -5864,7 +6699,7 @@ def execute_tc_plan(
         (str(item.get("documentPath") or ""), str(item.get("id") or ""))
         for item in case_results
     }
-    for case in cases:
+    for case in cases_to_execute:
         key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
         if key not in executed_ids:
             case_results.append(
@@ -5879,11 +6714,12 @@ def execute_tc_plan(
                     extra_secrets=secret_pool,
                 )
             )
+    _persist_fingerprints()
     data = partial_data()
     return write_result(
         "COMPLETED",
         message="; ".join(cleanup_warnings),
-        completed=len(case_results),
+        completed=len(ordered_case_results(case_results)),
         total=len(cases),
         data=data,
     )
@@ -5896,7 +6732,8 @@ def run_tc_from_run_dir(
     capabilities_path: Path | None = None,
     browser_command: Sequence[str] | None = None,
     browser_profile_id: str | None = None,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = 180,
+    retry_blocked: bool = False,
     profile: str = "v1_test",
     test_db_config: Path | None = None,
     credentials_path: Path | str | None = None,
@@ -5945,10 +6782,13 @@ def run_tc_from_run_dir(
         write_json(run_dir / "tc-result.json", result)
         return result
 
-    if str(tc_state.get("status") or "").strip().upper() != "PENDING":
+    cur_tc_status = str(tc_state.get("status") or "").strip().upper()
+    allowed_statuses = {"PENDING", "COMPLETED"} if retry_blocked else {"PENDING"}
+    if cur_tc_status not in allowed_statuses:
         return blocked(
-            "TC_PLAN_INVALID：execution.tc.status 必须为 PENDING，"
-            f"当前为 {str(tc_state.get('status') or 'missing')}。"
+            "TC_PLAN_INVALID：execution.tc.status 必须为 PENDING"
+            + ("（或补跑时的 COMPLETED）" if retry_blocked else "")
+            + f"，当前为 {cur_tc_status or 'missing'}。"
         )
     paths = manifest.get("paths")
     paths = paths if isinstance(paths, Mapping) else {}
@@ -6079,6 +6919,7 @@ def run_tc_from_run_dir(
         browser_command=browser_command,
         browser_profile_id=browser_profile_id,
         timeout_seconds=timeout_seconds,
+        retry_blocked=retry_blocked,
         extra_secrets=extra_secrets,
     )
 
@@ -6105,7 +6946,12 @@ def build_parser() -> argparse.ArgumentParser:
             "clean a dedicated profile"
         ),
     )
-    run_parser.add_argument("--timeout", type=int, default=120, help="per action timeout seconds")
+    run_parser.add_argument("--timeout", type=int, default=180, help="browser phase timeout seconds per case")
+    run_parser.add_argument(
+        "--retry-blocked",
+        action="store_true",
+        help="re-run blocked cases (max 1 action-changing repair) and merge results",
+    )
     run_parser.add_argument("--profile", default="v1_test", help="sekeuitest config profile")
     run_parser.add_argument("--credentials-file", help="optional TC credentials JSON override")
     run_parser.add_argument(
@@ -6129,6 +6975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             browser_command=args.browser_command,
             browser_profile_id=args.browser_profile,
             timeout_seconds=args.timeout,
+            retry_blocked=bool(getattr(args, "retry_blocked", False)),
             profile=args.profile,
             test_db_config=Path(args.test_db_config) if args.test_db_config else None,
             credentials_path=args.credentials_file,

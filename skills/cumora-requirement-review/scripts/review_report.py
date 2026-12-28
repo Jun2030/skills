@@ -178,6 +178,13 @@ V6_TC_CASE_KEYS = {
     "evidence",
     "screenshots",
     "note",
+    "createdObjects",
+    "reusedObjects",
+    "repairAttempts",
+    "attempts",
+    "dbFallbackUsed",
+    "dbFallbackReasons",
+    "blockerChain",
 }
 
 TC_SCREENSHOT_REL_PATTERN = re.compile(r"^TC-evidence/[^/\\]+/[^/\\]+\.png$")
@@ -1697,8 +1704,13 @@ def _validate_tc_data(
         "objectPrefix",
         "evidencePath",
         "cases",
+        "reusedObjects",
+        "repairAttemptsTotal",
+        "dbFallbackCases",
+        "retriedCases",
     }
-    if set(data) != expected_keys:
+    optional_tc_top = {"reusedObjects", "repairAttemptsTotal", "dbFallbackCases", "retriedCases"}
+    if set(data) - optional_tc_top != expected_keys - optional_tc_top or set(data) - expected_keys:
         errors.append(
             "tcData: fields must match the v6 TC execution contract"
         )
@@ -1717,7 +1729,13 @@ def _validate_tc_data(
         "readOnlyAssertions",
         "screenshots",
         "browserLogs",
+        "reusedObjects",
+        "repairAttemptsTotal",
+        "dbFallbackCases",
+        "retriedCases",
     ):
+        if field in optional_tc_top and field not in data:
+            continue
         value = data.get(field)
         if not _is_int(value) or value < 0:
             errors.append(f"tcData.{field}: must be a non-negative integer")
@@ -1790,7 +1808,17 @@ def _validate_tc_data(
         if not isinstance(case, dict):
             errors.append(f"{prefix}: must be an object")
             continue
-        required = V6_TC_CASE_KEYS - {"note", "screenshots"}
+        required = V6_TC_CASE_KEYS - {
+            "note",
+            "screenshots",
+            "createdObjects",
+            "reusedObjects",
+            "repairAttempts",
+            "attempts",
+            "dbFallbackUsed",
+            "dbFallbackReasons",
+            "blockerChain",
+        }
         missing = sorted(required - set(case))
         extra = sorted(set(case) - V6_TC_CASE_KEYS)
         if missing:
@@ -1837,6 +1865,19 @@ def _validate_tc_data(
                 errors.append(
                     f"{prefix}.screenshots: must be an array of TC-evidence/<dir>/<file>.png paths"
                 )
+        for int_opt in ("createdObjects", "reusedObjects", "repairAttempts", "attempts"):
+            if int_opt in case and (not _is_int(case.get(int_opt)) or case.get(int_opt) < 0):
+                errors.append(f"{prefix}.{int_opt}: must be a non-negative integer")
+        if "dbFallbackUsed" in case and not isinstance(case.get("dbFallbackUsed"), bool):
+            errors.append(f"{prefix}.dbFallbackUsed: must be a boolean")
+        if "dbFallbackReasons" in case:
+            reasons_list = case.get("dbFallbackReasons")
+            if not isinstance(reasons_list, list) or any(
+                not isinstance(item, str) or not item.strip() for item in reasons_list
+            ):
+                errors.append(f"{prefix}.dbFallbackReasons: must be an array of non-empty strings")
+        if "blockerChain" in case and not isinstance(case.get("blockerChain"), list):
+            errors.append(f"{prefix}.blockerChain: must be an array")
         requirements = case.get("requirements")
         if not isinstance(requirements, list) or not requirements:
             errors.append(f"{prefix}.requirements: must be a non-empty array")
@@ -3169,6 +3210,53 @@ def _tc_document_short_name(document_path: Any) -> str:
     return name or base or raw or "未标注文档"
 
 
+def _md_tc_status_label(case: dict[str, Any], base_label: str) -> str:
+    badges: list[str] = []
+    if case.get("dbFallbackUsed") is True:
+        badges.append("DB兜底")
+    if int(case.get("repairAttempts") or 0) > 0:
+        badges.append("已重跑")
+    if not badges:
+        return base_label
+    return f"{base_label}（{'/'.join(badges)}）"
+
+
+def _markdown_tc_extra_details(cases: list[dict[str, Any]]) -> list[str]:
+    interesting = [
+        c for c in cases
+        if isinstance(c, dict) and (
+            c.get("dbFallbackUsed") is True
+            or int(c.get("repairAttempts") or 0) > 0
+            or int(c.get("reusedObjects") or 0) > 0
+            or bool(c.get("blockerChain"))
+        )
+    ]
+    if not interesting:
+        return []
+    out = ["", "### 用例造数与兜底补充明细", ""]
+    for case in interesting:
+        tags: list[str] = []
+        if case.get("dbFallbackUsed") is True:
+            tags.append("**数据库只读兜底**")
+        if int(case.get("repairAttempts") or 0) > 0:
+            tags.append(f"已进行 {int(case.get('repairAttempts'))} 次业务造数修正重跑")
+        tag_text = (" · " + "；".join(tags)) if tags else ""
+        out.append(
+            f"- **{_table_cell(case['id'])}**（{_table_cell(case.get('title') or '')}）{tag_text}："
+            f"本条新建对象 {int(case.get('createdObjects') or 0)} 个 · 复用已有对象 {int(case.get('reusedObjects') or 0)} 个 · "
+            f"业务修正次数 {int(case.get('repairAttempts') or 0)}"
+        )
+        reasons = [str(r).strip() for r in (case.get("dbFallbackReasons") or []) if str(r).strip()]
+        for r in reasons[:5]:
+            out.append(f"  - 数据库只读兜底原因：{_table_cell(r)}")
+        chain = [item for item in (case.get("blockerChain") or []) if isinstance(item, dict)]
+        for item in chain[:5]:
+            where = " ".join(str(item.get(k) or "") for k in ("method", "path")).strip() or str(item.get("stage") or "前置")
+            err = str(item.get("error") or "").strip()
+            out.append(f"  - 断链位置 `{_table_cell(where)}`：{_table_cell(err[:260])}")
+    return out
+
+
 def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     lines = ["## 04 TC 真实执行", ""]
     execution = data["execution"]["tc"]
@@ -3226,6 +3314,10 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             f"| TaskSpace 会话 | `{_table_cell(tc['session'])}` |",
             f"| 测试数据前缀 | `{_table_cell(tc['objectPrefix'])}` |",
             f"| 证据目录 | `{_table_cell(tc['evidencePath'])}` |",
+            f"| 造数与兜底补充 | 复用已有对象 {int(tc.get('reusedObjects') or 0)} 个 · "
+            f"DB 只读兜底 {int(tc.get('dbFallbackCases') or sum(1 for c in tc_cases if c.get('dbFallbackUsed')))} 条 · "
+            f"经历造数重跑 {int(tc.get('retriedCases') or sum(1 for c in tc_cases if int(c.get('repairAttempts') or 0) > 0))} 条 · "
+            f"业务修正累计 {int(tc.get('repairAttemptsTotal') or 0)} 次 |",
             "",
             "### 用例执行明细",
             "",
@@ -3256,10 +3348,13 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
             _table_cell(f"{case['title']}；{note}"),
             _table_cell(_tc_case_owner_label(case, meta)),
             _table_cell(case["data"]),
-            status_label[status],
+            _md_tc_status_label(case, status_label[status]),
             _table_cell(_tc_screenshot_label_text(case)),
         ]
         lines.append("| " + " | ".join(row_cells) + " |")
+    extra_detail_lines = _markdown_tc_extra_details(tc_cases)
+    if extra_detail_lines:
+        lines.extend(extra_detail_lines)
     lines.append("")
     return lines
 

@@ -900,8 +900,10 @@ def compile_tc_plan(
     for (document_path, case_id), source in source_cases.items():
         action = action_map.get((document_path, case_id)) or {}
         browser = action.get("browser") or []
+        api_assertions = action.get("apiAssertions") or []
+        db_assertions = action.get("dbAssertions") or []
         blocked_reason = str(action.get("blockedReason") or "").strip()
-        if not browser and not blocked_reason:
+        if not browser and not api_assertions and not db_assertions and not blocked_reason:
             errors.append(
                 f"{case_ref(document_path, case_id)} 未提供 browser 动作，"
                 "也未说明 blockedReason"

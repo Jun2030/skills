@@ -2016,7 +2016,7 @@ def _actions_payload() -> dict:
                 "documentPath": "docs/req-4187-b.md",
                 "browser": [{"action": "open", "url": "/warehouse"}],
                 "apiAssertions": [{"method": "GET", "path": "/api/warehouses"}],
-                "dbAssertions": [{"sql": "SELECT id FROM warehouse LIMIT 1"}],
+                "dbAssertions": [{"sql": "SELECT id FROM warehouse LIMIT 1", "dbFallbackReason": "测试只读兜底"}],
                 "dataSummary": "仓库 1 个",
             },
         ],
@@ -2089,7 +2089,7 @@ class Stage4PlanTests(unittest.TestCase):
                 third["apiAssertions"], [{"method": "GET", "path": "/api/warehouses"}]
             )
             self.assertEqual(
-                third["dbAssertions"], [{"sql": "SELECT id FROM warehouse LIMIT 1"}]
+                third["dbAssertions"], [{"sql": "SELECT id FROM warehouse LIMIT 1", "dbFallbackReason": "测试只读兜底"}]
             )
 
     def test_compile_plan_rejects_missing_extra_or_unactionable_cases(self) -> None:
@@ -2917,8 +2917,8 @@ class TcApiClientTests(unittest.TestCase):
             tc_env, "_opener", side_effect=AssertionError("network should not be used")
         ):
             cases = [
-                ("DELETE", "/api/orders", "不允许的 API 方法: DELETE"),
-                ("PUT", "/api/orders", "不允许的 API 方法: PUT"),
+                ("OPTIONS", "/api/orders", "不允许的 API 方法: OPTIONS"),
+                ("TRACE", "/api/orders", "不允许的 API 方法: TRACE"),
                 ("GET", "api/orders", "API 路径必须位于 /api/"),
                 ("GET", "/orders", "API 路径必须位于 /api/"),
             ]

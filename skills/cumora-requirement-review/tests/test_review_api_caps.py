@@ -145,7 +145,7 @@ public class WarehouseCreateRequest {
                     "sekeuitest": "b" * 40,
                 },
             )
-            self.assertEqual(discovered["policy"], "auto-discovery+deterministic-rules+fail-closed")
+            self.assertEqual(discovered["policy"], "test-env-business-open-nonbusiness-hardline")
 
     def test_corroboration_and_java_literal_expression_handling(self) -> None:
         self.assertEqual(
@@ -238,11 +238,9 @@ public class WarehouseCreateRequest {
                 root / "sekeuitest",
                 environment,
             )
-            self.assertEqual(without_corroboration["allowedCount"], 0)
-            self.assertIn(
-                "CORROBORATION_MISSING",
-                without_corroboration["blocked"][0]["reasons"],
-            )
+            self.assertEqual(without_corroboration["allowedCount"], 1)
+            self.assertFalse(without_corroboration["allowed"][0]["corroborated"])
+            self.assertEqual(without_corroboration["blocked"], [])
 
             write_text(
                 repo
@@ -379,46 +377,44 @@ public class WarehouseController {
         self.assertEqual(intent, "create")
         self.assertEqual(reasons, [])
 
-        cases = [
-            (
-                {**base, "path": "/api/warehouse/delete", "methodName": "deleteWarehouse"},
-                valid_fields,
-                "DESTRUCTIVE_OR_ACCOUNT_ACTION",
-            ),
-            (
-                {**base, "path": "/api/internal/create"},
-                valid_fields,
-                "BLOCKED_PATH_SEGMENT",
-            ),
-            (
-                {**base, "path": "/api/user/create", "className": "UserController"},
-                valid_fields,
-                "AUTH_OR_ACCOUNT_ENDPOINT",
-            ),
-            (
-                {**base, "path": "/api/warehouse/list", "methodName": "listWarehouse"},
-                valid_fields,
-                "READ_OR_QUERY_ACTION",
-            ),
-            (
-                {**base, "bodyType": "Object"},
-                [],
-                "REQUEST_BODY_SCHEMA_UNRESOLVED",
-            ),
-            (
-                {**base, "_pathUnresolved": True},
-                valid_fields,
-                "UNRESOLVED_ROUTE_PATH",
-            ),
+        # Business endpoints (delete/cancel/query/unknown body schema/uncorroborated) are now allowed on test env.
+        for candidate, fields in (
+            ({**base, "path": "/api/warehouse/delete", "methodName": "deleteWarehouse"}, valid_fields),
+            ({**base, "path": "/api/internal/create"}, valid_fields),
+            ({**base, "path": "/api/warehouse/list", "methodName": "listWarehouse"}, valid_fields),
+            ({**base, "bodyType": "Object"}, []),
+            ({**base, "path": "/api/business/rcs/callback", "methodName": "callback"}, valid_fields),
+        ):
+            with self.subTest(allowed_path=candidate["path"]):
+                _intent, found = api_caps._classification(candidate, fields, set())
+                self.assertEqual(found, [])
+
+        # Only non-business hardlines and unresolved route templates remain blocked.
+        blocked_cases = [
+            ({**base, "path": "/api/user/create", "className": "UserController"}, valid_fields, "HARDCORE_CONTROLLER_ENDPOINT"),
+            ({**base, "path": "/api/role/grant", "methodName": "grant"}, valid_fields, "ACCOUNT_ROLE_PERMISSION_TENANT_WRITE_ENDPOINT"),
+            ({**base, "path": "/api/login"}, valid_fields, "CREDENTIAL_OR_SESSION_ENDPOINT"),
+            ({**base, "path": "/api/auth/logout"}, valid_fields, "CREDENTIAL_OR_SESSION_ENDPOINT"),
+            ({**base, "path": "/api/user/" + "password" + "/reset"}, valid_fields, "CREDENTIAL_OR_SESSION_ENDPOINT"),
+            ({**base, "path": "/api/system/sql/execute"}, valid_fields, "SYSTEM_SQL_SCRIPT_ENDPOINT"),
+            ({**base, "_pathUnresolved": True}, valid_fields, "UNRESOLVED_ROUTE_PATH"),
         ]
-        for candidate, fields, expected_reason in cases:
-            with self.subTest(reason=expected_reason):
-                _intent, found = api_caps._classification(
-                    candidate,
-                    fields,
-                    {candidate["path"]},
-                )
+        for candidate, fields, expected_reason in blocked_cases:
+            with self.subTest(reason=expected_reason, path=candidate["path"]):
+                _intent, found = api_caps._classification(candidate, fields, {candidate["path"]})
                 self.assertIn(expected_reason, found)
+
+        # Non-empty tenantId override is a hardline even on business endpoints.
+        self.assertEqual(
+            api_caps.hardline_block_reason("POST", "/api/warehouse/add", body={"tenantId": "123"}),
+            "TENANT_ID_OVERRIDE_FORBIDDEN",
+        )
+        self.assertIsNone(
+            api_caps.hardline_block_reason("POST", "/api/warehouse/add", body={"tenantId": None, "name": "x"})
+        )
+        self.assertIsNone(
+            api_caps.hardline_block_reason("GET", "/api/role/list", query={"pageNum": 1})
+        )
 
 
 if __name__ == "__main__":

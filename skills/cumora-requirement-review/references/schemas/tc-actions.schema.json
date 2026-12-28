@@ -91,6 +91,14 @@
                   "minLength": 1
                 }
               }
+            },
+            {
+              "required": ["apiAssertions"],
+              "properties": { "apiAssertions": { "minItems": 1 } }
+            },
+            {
+              "required": ["dbAssertions"],
+              "properties": { "dbAssertions": { "minItems": 1 } }
             }
           ]
         }
@@ -98,118 +106,44 @@
     },
     "fixture": {
       "type": "object",
-      "description": "只能引用 API 能力清单中 allowed=true 的创建接口或受控白名单业务动作；创建类接口解析后必须包含本次 objectKey 或 shortKey，改状态动作只能作用于本次登记的对象。",
+      "description": "测试环境业务接口已取消白名单（仅保留账号/权限/租户/SQL 硬红线）。支持普通调用、查询型 fixture，以及 reuseOrCreate（先查后造）。新建类业务接口须含 objectKey 或 shortKey，非自建对象禁止终结类操作。",
       "properties": {
-        "capability": {
-          "type": "string",
-          "minLength": 1
-        },
-        "capabilityId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "method": {
-          "type": "string",
-          "minLength": 1
-        },
-        "path": {
-          "type": "string",
-          "pattern": "^/api/"
-        },
-        "alias": {
-          "type": "string",
-          "minLength": 1
-        },
+        "capability": { "type": "string", "minLength": 1 },
+        "capabilityId": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "method": { "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "get", "post", "put", "delete", "patch"] },
+        "path": { "type": "string", "pattern": "^/api/" },
+        "methodName": { "type": "string" },
+        "alias": { "type": "string", "minLength": 1 },
         "body": {
           "oneOf": [
-            {
-              "type": "object"
-            },
-            {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "object"
-              }
-            }
+            { "type": "object" },
+            { "type": "array", "minItems": 1, "items": { "type": "object" } }
           ]
         },
-        "query": {
-          "type": "object"
-        },
-        "prelude": {
-          "type": "boolean"
-        },
-        "allowFailure": {
-          "type": "boolean"
-        }
+        "query": { "type": "object" },
+        "lookup": { "type": "object" },
+        "prelude": { "type": "boolean" },
+        "allowFailure": { "type": "boolean" },
+        "reuseOrCreate": { "$ref": "#/$defs/reuseOrCreate" }
       },
       "allOf": [
         {
           "anyOf": [
+            { "required": ["reuseOrCreate"] },
             {
-              "required": [
-                "capability"
+              "anyOf": [
+                { "required": ["path"] },
+                { "required": ["capability"] },
+                { "required": ["capabilityId"] }
               ]
-            },
-            {
-              "required": [
-                "capabilityId"
-              ]
-            },
-            {
-              "required": [
-                "id"
-              ]
-            },
-            {
-              "required": [
-                "method",
-                "path"
-              ]
-            }
-          ]
-        },
-        {
-          "anyOf": [
-            {
-              "required": [
-                "body"
-              ],
-              "properties": {
-                "body": {
-                  "anyOf": [
-                    {
-                      "type": "object",
-                      "minProperties": 1
-                    },
-                    {
-                      "type": "array",
-                      "minItems": 1
-                    }
-                  ]
-                }
-              }
-            },
-            {
-              "required": [
-                "query"
-              ],
-              "properties": {
-                "query": {
-                  "minProperties": 1
-                }
-              }
             }
           ]
         }
       ],
       "additionalProperties": false
     },
+
     "browserAction": {
       "type": "object",
       "description": "target/selector 使用 ego-browser 支持的元素选择语法；assertText.target 仅允许 CSS selector，省略时检查 body。结构上按 type 约束必填字段组合，动作域语义由 prepare-tc-plan / execute-tc 校验。",
@@ -389,11 +323,9 @@
           "type": "string"
         },
         "method": {
-          "enum": [
-            "GET",
-            "POST"
-          ]
+          "enum": ["GET", "POST", "PUT", "DELETE", "PATCH"]
         },
+        "viaPython": { "type": "boolean" },
         "query": {
           "type": "object"
         },
@@ -1111,10 +1043,13 @@
     "dbAssertion": {
       "type": "object",
       "description": "只读数据库断言；schema 仅约束基本结构与 SELECT 前缀，完整只读语义由 review_tc_env.validate_readonly_sql 校验。",
-      "required": [
-        "sql"
-      ],
+      "required": ["sql", "dbFallbackReason"],
       "properties": {
+        "dbFallbackReason": {
+          "type": "string",
+          "minLength": 4,
+          "description": "必填：说明为什么页面和现有查询 API 无法取得该断言字段、必须只读查询数据库兜底。报告 HTML/MD 中会展示“数据库只读兜底”标签及此原因。"
+        },
         "sql": {
           "type": "string",
           "minLength": 1,
@@ -1215,6 +1150,72 @@
             "expectEmpty"
           ]
         }
+      ],
+      "additionalProperties": false
+    },
+    "callSpec": {
+      "type": "object",
+      "properties": {
+        "capability": { "type": "string", "minLength": 1 },
+        "capabilityId": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "method": { "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "get", "post", "put", "delete", "patch"] },
+        "path": { "type": "string", "pattern": "^/api/" },
+        "methodName": { "type": "string" },
+        "body": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "array", "minItems": 1, "items": { "type": "object" } }
+          ]
+        },
+        "query": { "type": "object" },
+        "lookup": { "type": "object" }
+      },
+      "anyOf": [
+        { "required": ["path"] },
+        { "required": ["capability"] },
+        { "required": ["capabilityId"] }
+      ],
+      "additionalProperties": false
+    },
+    "lookupSpec": {
+      "type": "object",
+      "properties": {
+        "capability": { "type": "string", "minLength": 1 },
+        "capabilityId": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "method": { "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "get", "post", "put", "delete", "patch"] },
+        "path": { "type": "string", "pattern": "^/api/" },
+        "methodName": { "type": "string" },
+        "body": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "array", "minItems": 1, "items": { "type": "object" } }
+          ]
+        },
+        "query": { "type": "object" },
+        "lookup": { "type": "object" },
+        "where": { "type": "object" }
+      },
+      "anyOf": [
+        { "required": ["path"] },
+        { "required": ["capability"] },
+        { "required": ["capabilityId"] }
+      ],
+      "additionalProperties": false
+    },
+    "reuseOrCreate": {
+      "type": "object",
+      "description": "先按 lookup 查询环境已有可用数据；命中则复用（记入 reusedObjects，不允许终结类操作）；未命中再调 create 新建并登记为本次自建对象。",
+      "properties": {
+        "lookup": { "$ref": "#/$defs/lookupSpec" },
+        "create": { "$ref": "#/$defs/callSpec" },
+        "where": { "type": "object", "description": "对 lookup 返回记录做字段过滤（支持 {{模板}}），避免误用状态不符的已有数据" },
+        "objectKeyPath": { "type": "string" }
+      },
+      "anyOf": [
+        { "required": ["lookup"] },
+        { "required": ["create"] }
       ],
       "additionalProperties": false
     }

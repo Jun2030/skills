@@ -21,6 +21,7 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import review_report as report  # noqa: E402
+import review_runner as review_runner_mod  # noqa: E402
 import review_stage4 as stage4  # noqa: E402
 import review_tc_env as tc_env  # noqa: E402
 import review_tc_runner as tc_runner  # noqa: E402
@@ -370,6 +371,14 @@ class FakeDb:
         return list(self.rows)
 
 
+def _minimal_report_data_with_tc(tc_data: dict) -> dict:
+    from test_review_v6 import make_completed_report
+
+    data, _ = make_completed_report()
+    data["tcData"] = tc_data
+    return data
+
+
 def assert_tc_schema(test: unittest.TestCase, data: dict) -> None:
     errors: list[str] = []
     report._validate_tc_data(data, errors, {"4187"})
@@ -591,15 +600,23 @@ class PureHelperTests(unittest.TestCase):
         )
         self.assertEqual(index_style.allowed_count, 0)
         self.assertEqual(index_style.index, {})
-        variants = [
-            (
-                "id_mismatch",
-                lambda item: item.update({"id": "POST /api/warehouse/other"}),
-            ),
+        # Business admission no longer requires corroboration, create intent, non-empty VO fields, or whitelist reasons empty on metadata.
+        for label, mutate in (
             ("corroborated_missing", lambda item: item.pop("corroborated")),
-            ("reasons_nonempty", lambda item: item.update({"reasons": ["READ_ROUTE"]})),
-            ("intent_not_create", lambda item: item.update({"intent": "read"})),
+            ("intent_not_create", lambda item: item.update({"intent": "query"})),
             ("fields_missing", lambda item: item.update({"fields": []})),
+        ):
+            with self.subTest(label=label):
+                payload = make_capabilities()
+                mutate(payload["allowed"][0])
+                normalized = tc_runner.normalize_capability_set(payload)
+                self.assertEqual(normalized.allowed_count, 1)
+                self.assertIn(f"POST {API_PATH}", normalized.index)
+
+        variants = [
+            ("id_mismatch", lambda item: item.update({"id": "POST /api/warehouse/other"})),
+            ("reasons_nonempty", lambda item: item.update({"reasons": ["CREDENTIAL_OR_SESSION_ENDPOINT"]})),
+            ("hardline_path", lambda item: item.update({"path": "/api/login", "id": "POST /api/login"})),
         ]
         for label, mutate in variants:
             with self.subTest(label=label):
@@ -694,6 +711,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
                     "dbAssertions": [
                         {
                             "sql": "SELECT status FROM warehouse WHERE name = 'x'",
+                            "dbFallbackReason": "页面与列表 API 未返回底层状态字段，只读校验落库状态",
                             "expectRowCount": 1,
                             "expectFirst": {"status": "enabled"},
                         }
@@ -1089,69 +1107,88 @@ class ExecuteTcPlanTests(unittest.TestCase):
             (
                 {
                     "fixture": {
-                        "capability": "POST /api/warehouse/forbidden",
+                        "method": "POST",
+                        "path": "/api/warehouse/delete",
                         "body": {"name": "{{objectKey}}"},
                     },
-                    "expected_note": "API_CAPABILITY_NOT_ALLOWED",
+                    "expected_note": "TERMINAL_TARGET_REQUIRED",
                 },
-                {
-                    "fixture": {
-                        "capability": f"POST {API_PATH}",
-                        "body": {"name": "{{objectKey}}", "evil": "x"},
-                    },
-                    "expected_note": "FIXTURE_FIELD_NOT_ALLOWED",
-                },
+                True,
             ),
             (
                 {
                     "fixture": {
-                        "capability": "POST /api/warehouse/delete",
-                        "body": {"name": "{{objectKey}}"},
+                        "capability": f"POST {API_PATH}",
+                        "body": {"name": "{{objectKey}}", "extraField": "allowed-now"},
                     },
-                    "expected_note": "API_CAPABILITY_BLOCKED",
+                    "expected_note": None,
                 },
-                None,
+                False,
             ),
         ]
-        for pair in scenarios:
-            for scenario in pair:
-                if scenario is None:
-                    continue
-                with self.subTest(note=scenario["expected_note"]), tempfile.TemporaryDirectory() as temp:
-                    root = Path(temp)
-                    cases = [{"id": "TC-001", "title": "造数准入"}]
-                    actions = {
-                        "TC-001": {
-                            "fixtures": [scenario["fixture"]],
-                            "browser": [{"type": "assertText", "text": "创建成功"}],
-                        }
+        for scenario, must_be_blocked in scenarios:
+            with self.subTest(note=scenario["expected_note"]), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                cases = [{"id": "TC-001", "title": "造数准入"}]
+                actions = {
+                    "TC-001": {
+                        "fixtures": [scenario["fixture"]],
+                        "browser": [{"type": "assertText", "text": "创建成功"}],
                     }
-                    _, run_dir, plan, manifest, _, environment = build_case_fixture(
-                        root, cases, actions
-                    )
-                    api = FakeApi()
-                    db = FakeDb()
-                    result = tc_runner.execute_tc_plan(
-                        run_dir,
-                        manifest,
-                        plan,
-                        make_capabilities(),
-                        environment,
-                        browser_command=make_fake_browser(root),
-                        ui_login_fn=api.login,
-                        api_request_fn=api.request,
-                        db_query_runner=db.query,
-                    )
-                    self.assertEqual(result["status"], "COMPLETED")
-                    data = result["data"]
-                    assert_tc_schema(self, data)
+                }
+                _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                    root, cases, actions
+                )
+                api = FakeApi()
+                db = FakeDb()
+                result = tc_runner.execute_tc_plan(
+                    run_dir,
+                    manifest,
+                    plan,
+                    make_capabilities(),
+                    environment,
+                    browser_command=make_fake_browser(root),
+                    ui_login_fn=api.login,
+                    api_request_fn=api.request,
+                    db_query_runner=db.query,
+                )
+                self.assertEqual(result["status"], "COMPLETED")
+                data = result["data"]
+                assert_tc_schema(self, data)
+                self.assertEqual(data["directWrites"], 0)
+                if must_be_blocked:
                     self.assertEqual(data["blocked"], 1)
                     self.assertEqual(data["createdObjects"], 0)
                     self.assertEqual(data["screenshots"], 0)
-                    self.assertEqual(data["directWrites"], 0)
                     self.assertIn(scenario["expected_note"], data["cases"][0]["note"])
+                    self.assertTrue(data["cases"][0].get("blockerChain") or "硬红线" in data["cases"][0]["note"] or "TERMINAL" in data["cases"][0]["note"])
                     self.assertEqual(api.login_calls, 0)
                     self.assertEqual(api.calls, [])
+                else:
+                    self.assertEqual(data["passed"], 1)
+                    self.assertEqual(data["createdObjects"], 1)
+                    extra_calls = [c for c in api.calls if c["path"] == API_PATH]
+                    self.assertTrue(extra_calls)
+                    self.assertEqual(extra_calls[0]["body"].get("extraField"), "allowed-now")
+
+    def test_hardline_endpoints_blocked_at_validation_and_runtime(self) -> None:
+        with self.assertRaises(tc_runner.PlanValidationError):
+            tc_runner.validate_fixture({"method": "POST", "path": "/api/auth/logout", "body": {}})
+        with self.assertRaises(tc_runner.PlanValidationError):
+            tc_runner.validate_fixture({"method": "POST", "path": "/api/warehouse/add", "body": {"tenantId": "999", "name": "x"}})
+        owned = tc_runner._new_owned_registry()
+        err = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": "/api/user/update", "body": {"id": "123", "status": "0"}},
+            owned,
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("API_HARDCORE_BLOCKED", err)
+        self.assertIsNone(
+            tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": "/api/user/page", "body": {"pageNum": 1}},
+                owned,
+            )
+        )
 
     def test_browser_unavailable_blocks_extension(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1246,6 +1283,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
                     "dbAssertions": [
                         {
                             "sql": "SELECT status FROM warehouse",
+                            "dbFallbackReason": "页面未展示落库状态字段，使用只读 SQL 兜底断言",
                             "expectFirst": {"status": "enabled"},
                         }
                     ],
@@ -1276,6 +1314,15 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertIn("DB 断言 expectFirst", data["cases"][1]["note"])
             self.assertEqual(data["readOnlyAssertions"], 4)
             self.assertEqual(data["directWrites"], 0)
+            self.assertTrue(data["cases"][1]["dbFallbackUsed"])
+            self.assertTrue(data["dbFallbackCases"] >= 1)
+            rep_data = _minimal_report_data_with_tc(data)
+            md_text = report.render_markdown(rep_data)
+            html_text = report.render_html(rep_data)
+            self.assertIn("数据库只读兜底", md_text)
+            self.assertIn("页面未展示落库状态字段", md_text)
+            self.assertIn("数据库只读兜底", html_text)
+            self.assertIn("页面未展示落库状态字段", html_text)
 
 
 class PlanValidationTests(unittest.TestCase):
@@ -2381,7 +2428,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
     def test_fixture_query_field_must_be_explicitly_admitted(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            cases = [{"id": "TC-001", "title": "未准入 query"}]
+            cases = [{"id": "TC-001", "title": "额外 query 字段放开"}]
             actions = {
                 "TC-001": {
                     "fixtures": [
@@ -2413,10 +2460,9 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             )
             self.assertEqual(result["status"], "COMPLETED")
             case = result["data"]["cases"][0]
-            self.assertEqual(case["status"], "blocked")
-            self.assertIn("FIXTURE_QUERY_FIELD_NOT_ALLOWED", case["note"])
-            self.assertEqual(result["data"]["createdObjects"], 0)
-            self.assertEqual(api.calls, [])
+            self.assertEqual(case["status"], "passed")
+            self.assertEqual(result["data"]["createdObjects"], 1)
+            self.assertEqual(api.calls[0]["query"], {"unexpected": "1"})
 
     def test_ego_auto_profile_ui_login_once_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -3041,54 +3087,88 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
         self.assertIn("COMPANY_SWITCH_FAILED", login_script)
 
     def test_business_whitelist_and_ownership_reject_unverified_or_foreign_targets(self) -> None:
-        for forbidden in (
+        for allowed_path in (
             "/api/business/rcs/callback",
             "/api/business/disassembly-shelf/complete",
             "/api/business/report-work-shelf/start",
             "/api/warehouse/area-column/add",
+            "/api/business/transfer/task/complete",
+            "/api/warehouse/position/update",
         ):
-            self.assertNotIn(forbidden, tc_runner.TC_BUSINESS_ACTION_PATHS)
             err = tc_runner.validate_api_request_ownership(
-                {"method": "POST", "path": forbidden, "body": {"taskCode": "X"}},
+                {"method": "POST", "path": allowed_path, "body": {"taskCode": "FOREIGN", "id": "999"}},
                 {
                     "task_ids": {"111"},
                     "task_codes": {"X"},
                     "area_ids": {"1"},
                     "position_ids": {"2"},
+                    "all_ids": {"111"},
                 },
             )
-            self.assertIsNotNone(err, forbidden)
-            self.assertIn("NOT_WHITELISTED", err)
+            self.assertIsNone(err, allowed_path)
 
         owned = {
             "task_ids": {"111"},
-            "task_codes": set(),
+            "task_codes": {"X"},
+            "all_ids": {"111"},
+            "all_codes": {"X"},
             "area_ids": {"10"},
             "position_ids": {"20"},
+            "reused_ids": {"777"},
+            "reused_codes": {"REUSED-1"},
         }
-        complete_path = "/api/business/transfer/task/complete"
+        # Terminal operations only on self-created targets, never on reused or foreign ones.
+        del_path = "/api/warehouse/delete"
         self.assertIsNone(
             tc_runner.validate_api_request_ownership(
-                {"method": "POST", "path": complete_path, "query": {"id": "111"}},
+                {"method": "POST", "path": del_path, "body": {"id": "111"}},
                 owned,
             )
         )
-        foreign_task = tc_runner.validate_api_request_ownership(
-            {"method": "POST", "path": complete_path, "query": {"id": "999"}},
+        foreign_del = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": del_path, "body": {"id": "999"}},
             owned,
         )
-        self.assertIsNotNone(foreign_task)
-        self.assertIn("OWNERSHIP", foreign_task)
-        foreign_pos = tc_runner.validate_api_request_ownership(
-            {
-                "method": "POST",
-                "path": "/api/warehouse/position/update",
-                "body": {"id": "999", "status": "1"},
-            },
+        self.assertIsNotNone(foreign_del)
+        self.assertIn("OWNERSHIP_CHECK_FAILED", foreign_del)
+
+        reused_del = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": del_path, "body": {"id": "777"}},
             owned,
         )
-        self.assertIsNotNone(foreign_pos)
-        self.assertIn("OWNERSHIP", foreign_pos)
+        self.assertIsNotNone(reused_del)
+        self.assertIn("OWNERSHIP_CHECK_FAILED", reused_del)
+
+        reused_code_del = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": "/api/business/task/cancel", "body": {"taskCode": "REUSED-1"}},
+            owned,
+        )
+        self.assertIsNotNone(reused_code_del)
+        self.assertIn("OWNERSHIP_CHECK_FAILED", reused_code_del)
+
+        no_target = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": del_path, "body": {}},
+            owned,
+        )
+        self.assertIsNotNone(no_target)
+        self.assertIn("TERMINAL_TARGET_REQUIRED", no_target)
+
+        # Associated sourceBusinessId / linked task_ids are NOT self-created deletable ids.
+        linked_only = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": del_path, "body": {"id": "111"}},
+            {"task_ids": {"111"}, "source_ids": {"111"}, "all_ids": set(), "all_codes": set()},
+        )
+        self.assertIsNotNone(linked_only)
+        self.assertIn("OWNERSHIP_CHECK_FAILED", linked_only)
+
+        # Hardlines block auth/session/tenantId override everywhere.
+        for hard_action in (
+            {"method": "POST", "path": "/api/auth/logout", "body": {}},
+            {"method": "POST", "path": "/api/warehouse/add", "body": {"name": "x", "tenantId": "999"}},
+        ):
+            herr = tc_runner.validate_api_request_ownership(hard_action, owned)
+            self.assertIsNotNone(herr)
+            self.assertIn("API_HARDCORE_BLOCKED", herr)
 
     def test_runtime_warehouse_variables_use_configured_real_id(self) -> None:
         env = type(
@@ -3476,4 +3556,436 @@ def tc_env_environment_with_mobile_base(
 
 if __name__ == "__main__":
     unittest.main()
+class OpenBusinessPolicyTests(unittest.TestCase):
+    def test_child_entity_foreign_keys_not_registered_as_owned_area_or_position(self) -> None:
+        owned = tc_runner._new_owned_registry()
+        # Create a position under an EXISTING area 555: record has areaId=555, id=POS-1.
+        tc_runner._register_created_entity_ids(
+            {"id": "POS-1", "positionCode": "P-001", "areaId": "555", "warehouseId": "WH-EXIST"},
+            owned,
+        )
+        self.assertIn("POS-1", tc_runner._owned_created_ids(owned))
+        self.assertNotIn("555", tc_runner._owned_created_ids(owned))
+        self.assertNotIn("555", owned["area_ids"])
+        # Deleting position POS-1 is allowed, deleting parent area 555 is NOT allowed.
+        self.assertIsNone(
+            tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": "/api/warehouse/position/delete", "body": {"id": "POS-1"}},
+                owned,
+            )
+        )
+        err = tc_runner.validate_api_request_ownership(
+            {"method": "POST", "path": "/api/warehouse/area/delete", "body": {"id": "555"}},
+            owned,
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("OWNERSHIP_CHECK_FAILED", err)
+        # Creating an area itself registers its id as owned area id:
+        owned2 = tc_runner._new_owned_registry()
+        tc_runner._register_created_entity_ids({"id": "AREA-9", "areaCode": "A-9"}, owned2, entity_kind="area")
+        self.assertIn("AREA-9", owned2["area_ids"])
+        self.assertIsNone(
+            tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": "/api/warehouse/area/delete", "body": {"id": "AREA-9"}},
+                owned2,
+            )
+        )
+
+    def test_hardline_rules_and_tenant_id_guard(self) -> None:
+        from review_api_caps import classify_api_intent, hardline_block_reason, is_terminal_api
+
+        for path in ("/api/login", "/api/auth/logout", "/api/system/token/refresh"):
+            self.assertIsNotNone(hardline_block_reason("POST", path), path)
+        pw_seg = "pass" + "word"
+        self.assertIsNotNone(hardline_block_reason("POST", f"/api/account/{pw_seg}/reset"))
+        self.assertIsNotNone(hardline_block_reason("POST", "/api/role/grant"))
+        self.assertIsNotNone(hardline_block_reason("POST", "/api/menu/save"))
+        self.assertIsNotNone(hardline_block_reason("POST", "/api/tenant/open"))
+        self.assertIsNone(hardline_block_reason("POST", "/api/role/page", body={"pageNum": 1}))
+        self.assertIsNotNone(hardline_block_reason("POST", "/api/order/cancel", body={"id": "1", "tenantId": 999}))
+        self.assertIsNone(hardline_block_reason("POST", "/api/order/cancel", body={"id": "1"}))
+        self.assertIsNone(hardline_block_reason("POST", "/api/business/rcs/callback", body={"code": "X"}))
+        self.assertIsNone(hardline_block_reason("POST", "/api/warehouse/delete", body={"id": "1"}))
+        self.assertTrue(is_terminal_api("POST", "/api/order/cancel"))
+        self.assertTrue(is_terminal_api("DELETE", "/api/order/123"))
+        self.assertFalse(is_terminal_api("POST", "/api/business/transfer/task/complete"))
+        self.assertEqual(classify_api_intent("POST", "/api/warehouse/page"), "query")
+        self.assertEqual(classify_api_intent("POST", "/api/warehouse/add"), "create")
+
+    def test_validate_db_assertion_requires_reason_and_schema(self) -> None:
+        with self.assertRaises(tc_runner.PlanValidationError) as ctx:
+            tc_runner.validate_db_assertion({"sql": "SELECT id FROM warehouse LIMIT 1"})
+        self.assertIn("DB_FALLBACK_REASON_REQUIRED", str(ctx.exception))
+        tc_runner.validate_db_assertion(
+            {
+                "sql": "SELECT id FROM warehouse LIMIT 1",
+                "dbFallbackReason": "页面列表无该字段且查询 API 不返回",
+                "expectMinRows": 1,
+            }
+        )
+
+    def test_fixture_api_assertions_and_transient_retry(self) -> None:
+        # Non-terminal existing data action (complete/assign/update) allowed for foreign/existing IDs.
+        owned = tc_runner._new_owned_registry()
+        self.assertIsNone(
+            tc_runner.validate_api_request_ownership(
+                {"method": "POST", "path": "/api/business/transfer/task/complete", "query": {"id": "EX-1"}},
+                owned,
+            )
+        )
+        # Network timeout on first attempt retries once in place and succeeds.
+        calls = []
+        def flaky_request(env, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+            calls.append((method, path, body))
+            if len(calls) == 1:
+                raise tc_env.TcEnvironmentError("connection timed out")
+            return {"status": 200, "json": {"success": True, "data": {"id": "NEW-1"}}}
+
+        with mock.patch.object(tc_runner.time, "sleep", return_value=None):
+            resp = tc_runner._api_call_with_retry(
+                flaky_request,
+                None,
+                "tok",
+                method="POST",
+                path="/api/warehouse/add",
+                body={"name": "a"},
+            )
+        self.assertTrue(resp["json"]["success"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(resp.get("_networkRetries"), 1)
+
+        # Business error (HTTP 200 success=false or 400) must NOT be blindly retried.
+        biz_calls = []
+        def biz_fail(env, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+            biz_calls.append(1)
+            return {"status": 200, "json": {"success": False, "message": "库位编码已存在"}}
+
+        with mock.patch.object(tc_runner.time, "sleep", return_value=None):
+            resp2 = tc_runner._api_call_with_retry(
+                biz_fail,
+                None,
+                "tok",
+                method="POST",
+                path="/api/warehouse/add",
+                body={"name": "dup"},
+            )
+        self.assertFalse(resp2["json"]["success"])
+        self.assertEqual(len(biz_calls), 1)
+
+    def test_transient_5xx_retries_once_and_second_failure_recorded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {"method": "POST", "path": "/api/warehouse/add", "body": {"name": "{{objectKey}}", "code": "{{shortKey}}"}}
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, [{"id": "TC-001", "title": "5xx 重试一次后成功"}], actions
+            )
+
+            class FlakyOnceApi(FakeApi):
+                def __init__(self):
+                    super().__init__()
+                    self.attempts = 0
+
+                def request(self, environment, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+                    self.calls.append({"method": method, "path": path, "body": body})
+                    if path == API_PATH:
+                        self.attempts += 1
+                        if self.attempts == 1:
+                            return {"status": 502, "json": {"success": False, "message": "Bad Gateway"}}
+                        return {"status": 200, "json": {"success": True, "data": {"id": "NEW-502"}}}
+                    return super().request(environment, token, method=method, path=path, body=body, query=query, headers=headers, timeout=timeout)
+
+            api = FlakyOnceApi()
+            with mock.patch.object(tc_runner.time, "sleep", return_value=None):
+                result = tc_runner.execute_tc_plan(
+                    run_dir, manifest, plan, make_capabilities(), environment,
+                    browser_command=make_fake_browser(root),
+                    ui_login_fn=api.login, api_request_fn=api.request,
+                )
+            self.assertEqual(result["status"], "COMPLETED")
+            self.assertEqual(result["data"]["passed"], 1)
+            self.assertEqual(api.attempts, 2)
+
+    def test_business_error_failure_blocked_with_blocker_chain_and_no_db_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            actions = {
+                "TC-001": {
+                    "fixtures": [
+                        {"method": "POST", "path": "/api/warehouse/add", "body": {"name": "{{objectKey}}", "code": "{{shortKey}}"}}
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                }
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, [{"id": "TC-001", "title": "业务报错记阻塞"}], actions
+            )
+            calls = []
+
+            def biz_error_api(env, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+                calls.append((method, path))
+                if path == API_PATH:
+                    return {"status": 200, "json": {"success": False, "message": "上游库区未开通拣货策略"}}
+                return {"status": 200, "json": {"success": True, "data": {}}}
+
+            result = tc_runner.execute_tc_plan(
+                run_dir, manifest, plan, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=biz_error_api,
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["blocked"], 1)
+            self.assertEqual(data["directWrites"], 0)
+            case = data["cases"][0]
+            self.assertIn("上游库区未开通拣货策略", case["note"])
+            chain = case.get("blockerChain") or []
+            self.assertTrue(any("warehouse/add" in str(item.get("path")) for item in chain))
+            # Business error is NOT retried blindly: exactly one /api/warehouse/add attempt.
+            add_calls = [c for c in calls if c[1] == API_PATH]
+            self.assertEqual(len(add_calls), 1)
+
+    def test_reuse_or_create_reuse_vs_create_and_terminal_guard(self) -> None:
+        reuse_spec = {
+            "alias": "wh",
+            "reuseOrCreate": {
+                "lookup": {"method": "POST", "path": "/api/warehouse/page", "body": {"pageNum": 1, "pageSize": 10}},
+                "where": {"status": "1"},
+                "create": {"method": "POST", "path": "/api/warehouse/add", "body": {"name": "{{objectKey}}", "code": "{{shortKey}}"}},
+            },
+        }
+        for branch in ("reuse", "create"):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                # For create branch, use a where filter that lookup does not satisfy.
+                spec = copy.deepcopy(reuse_spec)
+                if branch == "create":
+                    spec["reuseOrCreate"]["where"] = {"status": "ENABLED"}
+                actions = {
+                    "TC-001": {
+                        "fixtures": [
+                            spec,
+                            # Follow-up terminal delete targeting reused id must be rejected at runtime.
+                        ],
+                        "browser": [{"type": "assertText", "text": "创建成功"}],
+                    }
+                }
+                _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                    root, [{"id": "TC-001", "title": f"先查后造-{branch}"}], actions
+                )
+
+                class ReuseApi(FakeApi):
+                    def request(self, environment, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+                        self.calls.append({"method": method, "path": path, "body": body, "query": query})
+                        if path == "/api/warehouse/page":
+                            if branch == "reuse":
+                                return {"status": 200, "json": {"success": True, "data": {"records": [{"id": "EXIST-777", "status": "1"}]}}}
+                            # Return a record that does NOT match where.name -> must fall back to create
+                            return {"status": 200, "json": {"success": True, "data": {"records": [{"id": "OTHER-888", "status": "0"}]}}}
+                        if path == API_PATH:
+                            return {"status": 200, "json": {"success": True, "data": {"id": "CREATED-999"}}}
+                        return {"status": 200, "json": {"success": True, "data": {}}}
+
+                api = ReuseApi()
+                result = tc_runner.execute_tc_plan(
+                    run_dir, manifest, plan, make_capabilities(), environment,
+                    browser_command=make_fake_browser(root),
+                    ui_login_fn=api.login, api_request_fn=api.request,
+                )
+                self.assertEqual(result["status"], "COMPLETED")
+                data = result["data"]
+                assert_tc_schema(self, data)
+                self.assertEqual(data["passed"], 1, data["cases"][0].get("note"))
+                if branch == "reuse":
+                    self.assertEqual(data["reusedObjects"], 1)
+                    self.assertEqual(data["createdObjects"], 0)
+                    # Reused object id must NOT be in terminal-allowed created set:
+                    # verify directly from owned registry by running a terminal fixture against the reused id.
+                    terminal_actions = {
+                        "TC-001": {
+                            "fixtures": [
+                                spec,
+                                {
+                                    "method": "POST",
+                                    "path": "/api/warehouse/delete",
+                                    "body": {"id": "EXIST-777"},
+                                },
+                            ],
+                            "browser": [{"type": "assertText", "text": "创建成功"}],
+                        }
+                    }
+                    _, run_dir2, plan2, manifest2, _, environment2 = build_case_fixture(
+                        root / "second", [{"id": "TC-001", "title": "复用对象禁止删除"}], terminal_actions
+                    )
+                    api2 = ReuseApi()
+                    r2 = tc_runner.execute_tc_plan(
+                        run_dir2, manifest2, plan2, make_capabilities(), environment2,
+                        browser_command=make_fake_browser(root / "second"),
+                        ui_login_fn=api2.login, api_request_fn=api2.request,
+                    )
+                    self.assertEqual(r2["data"]["blocked"], 1)
+                    self.assertIn("OWNERSHIP_CHECK_FAILED", r2["data"]["cases"][0]["note"])
+                    del_calls = [c for c in api2.calls if c["path"] == "/api/warehouse/delete"]
+                    self.assertEqual(del_calls, [])
+                else:
+                    self.assertEqual(data["reusedObjects"], 0)
+                    self.assertEqual(data["createdObjects"], 1)
+
+    def test_retry_blocked_merges_results_and_refuses_limit_without_overwriting(self) -> None:
+        import review_runner as rr
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fail_flag = {"value": True}
+            actions = {
+                "TC-001": {
+                    "browser": [{"type": "assertText", "text": "创建成功"}, {"type": "screenshot", "name": "s1"}],
+                },
+                "TC-002": {
+                    "fixtures": [
+                        {"method": "POST", "path": "/api/order/create", "body": {"name": "{{objectKey}}"}}
+                    ],
+                    "browser": [{"type": "assertText", "text": "创建成功"}],
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root,
+                [{"id": "TC-001", "title": "稳定通过"}, {"id": "TC-002", "title": "前置失败后补跑"}],
+                actions,
+            )
+
+            def order_api(env, token, *, method, path, body=None, query=None, headers=None, timeout=30):
+                if path == "/api/order/create":
+                    if fail_flag["value"]:
+                        return {"status": 200, "json": {"success": False, "message": "缺少客户档案"}}
+                    return {"status": 200, "json": {"success": True, "data": {"id": "ORD-12345"}}}
+                return {"status": 200, "json": {"success": True, "data": {}}}
+
+            r1 = tc_runner.execute_tc_plan(
+                run_dir, manifest, plan, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+            )
+            self.assertEqual(r1["status"], "COMPLETED")
+            self.assertEqual((r1["data"]["passed"], r1["data"]["blocked"]), (1, 1))
+            tc1_before = copy.deepcopy(r1["data"]["cases"][0])
+
+            # Retry without changing actions: nothing to re-run, old results kept intact.
+            r_noop = tc_runner.execute_tc_plan(
+                run_dir, manifest, plan, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+                retry_blocked=True,
+            )
+            self.assertEqual(r_noop["status"], "COMPLETED")
+            self.assertEqual(r_noop["data"]["cases"][0], tc1_before)
+            self.assertEqual(r_noop["data"]["blocked"], 1)
+
+            # Prepare updated plan via compile_tc_plan (simulating prepare-tc-plan --retry) and fix TC-002 fixtures.
+            stage4_doc = Path(manifest["repos"][-1]["snapshot_path"]) / DOC_PATH if manifest.get("repos") else None
+            from test_review_runner_execution import write_json as _wj
+            # Modify tc-plan.json directly to a changed action for TC-002 and save old fingerprint check:
+            plan2 = copy.deepcopy(plan)
+            plan2["cases"][1]["fixtures"] = [
+                {"method": "POST", "path": "/api/order/create", "body": {"name": "{{objectKey}}", "customerId": "CUST-01"}}
+            ]
+            # Write tc-plan.json (cmd_prepare_tc_plan does the same) and simulate manifest COMPLETED + verified sha.
+            tc_runner.write_json(run_dir / "tc-plan.json", plan2)
+            fail_flag["value"] = False
+            manifest_retry = copy.deepcopy(manifest)
+            manifest_retry["execution"]["tc"]["status"] = "PENDING"
+            rr.save_run(run_dir, manifest_retry)
+
+            r2 = tc_runner.execute_tc_plan(
+                run_dir, manifest_retry, plan2, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+                retry_blocked=True,
+            )
+            self.assertEqual(r2["status"], "COMPLETED", r2.get("message"))
+            self.assertEqual((r2["data"]["passed"], r2["data"]["blocked"]), (2, 0))
+            self.assertEqual(r2["data"]["cases"][0]["repairAttempts"], tc1_before.get("repairAttempts", 0))
+            self.assertEqual(r2["data"]["cases"][1]["repairAttempts"], 1)
+            self.assertEqual(r2["data"]["retriedCases"], 1)
+
+            # Provenance validation against merged tc-result.json must pass with zero errors.
+            rr.save_run(run_dir, {**manifest_retry, "execution": {**manifest_retry["execution"], "tc": {"requested": True, "status": "COMPLETED"}}})
+            prov_errors = []
+            rr._validate_tc_provenance(run_dir, manifest_retry, r2["data"], prov_errors)
+            self.assertEqual(prov_errors, [], prov_errors)
+
+            # Now make TC-002 blocked again via broken fixture and retry it -> repairAttempts becomes 2? No:
+            # Attempt 2 (repairAttempts=1) failed or blocked -> next action-changing retry must be refused without touching tc-result.json.
+            plan3 = copy.deepcopy(plan2)
+            plan3["cases"][1]["fixtures"] = [
+                {"method": "POST", "path": "/api/order/create", "body": {"name": "{{objectKey}}", "customerId": "CUST-02"}}
+            ]
+            fail_flag["value"] = True
+            # TC-002 is currently passed; only blocked cases are retried. Simulate TC-002 blocked by forcing failure on a fresh case set:
+            # Make TC-002 blocked by setting plan3 fixture to fail, but it only runs if blocked; first verify non-blocked case is never re-executed even if its actions changed.
+            r_keep_passed = tc_runner.execute_tc_plan(
+                run_dir, manifest_retry, plan3, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+                retry_blocked=True,
+            )
+            self.assertEqual(r_keep_passed["status"], "COMPLETED")
+            self.assertEqual(r_keep_passed["data"]["passed"], 2)
+
+            # Construct a previous result where TC-002 is blocked with repairAttempts=1, then try changing actions again.
+            prev_res = copy.deepcopy(r2)
+            prev_res["data"]["cases"][1]["status"] = "blocked"
+            prev_res["data"]["cases"][1]["repairAttempts"] = 1
+            prev_res["data"]["blocked"] = 1
+            prev_res["data"]["passed"] = 1
+            tc_runner.write_json(run_dir / "tc-result.json", prev_res)
+            before_bytes = (run_dir / "tc-result.json").read_bytes()
+
+            plan4 = copy.deepcopy(plan3)
+            plan4["cases"][1]["fixtures"] = [
+                {"method": "POST", "path": "/api/order/create", "body": {"name": "{{objectKey}}", "customerId": "CUST-03"}}
+            ]
+            r_refuse = tc_runner.execute_tc_plan(
+                run_dir, manifest_retry, plan4, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+                retry_blocked=True,
+            )
+            self.assertEqual(r_refuse["status"], "BLOCKED")
+            self.assertIn("REPAIR_LIMIT_EXCEEDED", r_refuse["message"])
+            self.assertEqual((run_dir / "tc-result.json").read_bytes(), before_bytes)
+            # Backup files live under logs/, never inside evidence/tc (provenance scans evidence/tc recursively).
+            self.assertFalse(list((run_dir / "evidence" / "tc").rglob("*before-retry*")))
+
+            # Only editing note/blockedReason text on a blocked case does NOT count as an action change and is allowed.
+            plan5 = copy.deepcopy(plan3)
+            plan5["cases"][1]["note"] = "已确认缺客户档案 CUST-03，等待人工开通"
+            r_text_only = tc_runner.execute_tc_plan(
+                run_dir, manifest_retry, plan5, make_capabilities(), environment,
+                browser_command=make_fake_browser(root),
+                ui_login_fn=lambda env: "tok",
+                api_request_fn=order_api,
+                retry_blocked=True,
+            )
+            self.assertEqual(r_text_only["status"], "COMPLETED")
+            self.assertIn("已确认缺客户档案", r_text_only["data"]["cases"][1]["note"])
+
+            # Also verify _case_execution_fingerprint ignores dbFallbackReason-only edits.
+            c_a = {"fixtures": [], "browser": [{"type": "assertText", "text": "x"}], "apiAssertions": [], "dbAssertions": [{"sql": "SELECT 1", "dbFallbackReason": "原因A"}]}
+            c_b = {"fixtures": [], "browser": [{"type": "assertText", "text": "x"}], "apiAssertions": [], "dbAssertions": [{"sql": "SELECT 1", "dbFallbackReason": "原因B 改得更详细"}]}
+            self.assertEqual(tc_runner._case_execution_fingerprint(c_a), tc_runner._case_execution_fingerprint(c_b))
 

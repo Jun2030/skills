@@ -36,112 +36,338 @@ READ_TOKENS = frozenset(
         "statistics",
     }
 )
-# Code-reviewed, verified business API allowlist. Every non-query entry here is
-# subject to validate_api_request_ownership (own-run objects only).
-TC_BUSINESS_ACTION_PATHS = {
-    # 创建类：转运任务、库区、库位、容器
-    "/api/business/transfer/task/shelf-recycle/create": "create",
-    "/api/business/transfer/task/loading-delivery/create": "create",
-    "/api/business/transfer/task/outbound-review/create": "create",
-    "/api/warehouse/area/add": "create",
-    "/api/warehouse/position/add": "create",
-    "/api/business/container/add": "create",
-    # 状态流转类：分配、下发、完成、取消（仅限本次 run 自建任务 ID）
-    "/api/business/transfer/task/assign": "business_action",
-    "/api/business/transfer/task/dispatch": "business_action",
-    "/api/business/transfer/task/complete": "business_action",
-    "/api/business/transfer/task/cancel": "business_action",
-    # 库存与库位类：库区/库位启停更新、预占层、出入库（仅限本次 run 自建库位/库存）
-    "/api/warehouse/area/update": "business_action",
-    "/api/warehouse/position/update": "business_action",
-    "/api/warehouse/position/layer/occupy": "business_action",
-    "/api/warehouse/position/layer/occupyBatch": "business_action",
-    "/api/warehouse/stockInByWarehouseAreaPosition": "business_action",
-    "/api/warehouse/stockOutByWarehouseAreaPositionDirect": "business_action",
-}
-TC_QUERY_POST_PATHS = frozenset(
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+
+HARDCORE_AUTH_EXACT_SEGMENTS = frozenset(
     {
-        "/api/business/transfer/task/page",
-        "/api/warehouse/area/list",
-        "/api/warehouse/position/list",
-        "/api/warehouse/area-column/list",
-        "/api/business/container/page",
-        "/api/business/container/type/page",
-    }
-)
-TC_WHITELIST_FORBIDDEN_TOKENS = frozenset(
-    {
-        "delete", "remove", "clear", "purge", "drop", "truncate",
-        "role", "permission", "tenant", "auth", "login", "logout",
-        "user", "account", "privilege", "menu", "dict",
-    }
-)
-
-
-def _assert_tc_whitelist_safe() -> None:
-    for raw_path in (*TC_BUSINESS_ACTION_PATHS.keys(), *TC_QUERY_POST_PATHS):
-        segments = [
-            segment.lower()
-            for segment in raw_path.split("/")
-            if segment and segment not in {"api", "business", "warehouse", "transfer", "task", "position", "layer"}
-        ]
-        for segment in segments:
-            for token in TC_WHITELIST_FORBIDDEN_TOKENS:
-                if token in segment:
-                    raise RuntimeError(
-                        f"TC whitelist contains forbidden token {token!r} in {raw_path}"
-                    )
-
-
-_assert_tc_whitelist_safe()
-
-BLOCKED_PATH_SEGMENTS = frozenset(
-    {
-        "internal",
-        "debug",
-        "test",
-        "testing",
-        "mock",
-        "dev",
-        "admin",
-        "sql",
-        "db",
-        "database",
-        "execute",
-        "shell",
-        "script",
-        "remote",
-        "callback",
-        "webhook",
-    }
-)
-BLOCKED_ACTIONS = frozenset(
-    {
-        "delete",
-        "remove",
-        "update",
-        "edit",
-        "modify",
-        "patch",
-        "batchdelete",
-        "complete",
-        "close",
-        "cancel",
-        "void",
-        "invalid",
-        "invalidate",
-        "disable",
-        "enable",
-        "reset",
-        "clear",
         "login",
         "logout",
+        "signin",
+        "signout",
         "register",
-        "unaudited",
-        "withdraw",
-        "revoke",
+        "captcha",
+        "sso",
+        "oauth",
+        "oauth2",
+        "jwt",
+        "token",
+        "tokens",
+        "refreshtoken",
+        "accesstoken",
+        "password",
+        "passwd",
+        "pwd",
+        "resetpassword",
+        "updatepassword",
+        "changepassword",
+        "forgetpassword",
+        "auth",
+        "authentication",
+        "authorization",
+        "smslogin",
+        "phonelogin",
+        "loginbycode",
+        "gettoken",
+        "chanjetauth",
+        "wxauth",
     }
 )
+HARDCORE_ACCOUNT_SEGMENTS = frozenset(
+    {
+        "user",
+        "users",
+        "staff",
+        "staffs",
+        "role",
+        "roles",
+        "permission",
+        "permissions",
+        "privilege",
+        "privileges",
+        "menu",
+        "menus",
+        "tenant",
+        "tenants",
+        "organization",
+        "organizations",
+        "post",
+        "posts",
+        "button",
+        "buttons",
+        "apipermission",
+        "apiresource",
+        "api-resource",
+        "api-permission",
+        "rolepermission",
+        "usertenant",
+        "datarole",
+        "datapermission",
+        "dataroles",
+        "datapermissions",
+        "fieldroleaccess",
+        "changetenant",
+        "switchtenant",
+        "currenttenant",
+    }
+)
+HARDCORE_SYSTEM_SEGMENTS = frozenset(
+    {
+        "sql",
+        "ddl",
+        "dml",
+        "executesql",
+        "execsql",
+        "runsql",
+        "cleardata",
+        "cleartable",
+        "truncate",
+        "truncatetable",
+        "script",
+        "scripts",
+        "groovy",
+        "xxljob",
+        "xxl-job",
+        "database",
+        "datasource",
+        "dbmanager",
+        "sqlconsole",
+    }
+)
+QUERY_ACTION_TOKENS = frozenset(
+    {
+        "page",
+        "list",
+        "query",
+        "search",
+        "detail",
+        "get",
+        "tree",
+        "info",
+        "select",
+        "count",
+        "find",
+        "all",
+        "byids",
+        "getlist",
+        "pagelist",
+        "getinfo",
+        "getbyid",
+        "check",
+        "precheck",
+        "valid",
+        "validate",
+        "exist",
+        "exists",
+    }
+)
+
+
+def _is_query_like_request(method: str, path: str, method_name: str = "") -> bool:
+    http_method = str(method or "POST").upper()
+    if http_method in {"GET", "HEAD"}:
+        return True
+    lower_path = path.lower()
+    last = lower_path.rstrip("/").rsplit("/", 1)[-1]
+    last_tokens = _camel_tokens(last) | _camel_tokens(method_name)
+    if last_tokens & {"page", "list", "query", "search", "tree", "count", "select", "find", "get", "detail", "info", "all"}:
+        return True
+    last_compact = re.sub(r"[^a-z0-9]", "", last.lower())
+    return any(last_compact.startswith(token) for token in ("page", "list", "query", "get", "find", "select", "search", "count", "detail", "tree"))
+
+
+AUTH_COMPACT_SEGMENTS = frozenset(
+    {
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "register",
+        "captcha",
+        "sso",
+        "oauth",
+        "oauth2",
+        "token",
+        "tokens",
+        "refreshtoken",
+        "accesstoken",
+        "password",
+        "passwd",
+        "pwd",
+        "password",
+        "resetpassword",
+        "updatepassword",
+        "changepassword",
+        "forgetpassword",
+        "auth",
+        "authentication",
+        "tenantchange",
+        "changetenant",
+        "switchtenant",
+    }
+)
+SYSTEM_COMPACT_SEGMENTS = frozenset(
+    {
+        "sql",
+        "ddl",
+        "dml",
+        "executesql",
+        "execsql",
+        "runsql",
+        "cleardata",
+        "cleartable",
+        "truncate",
+        "truncatetable",
+        "script",
+        "scripts",
+        "groovy",
+        "xxljob",
+        "sqlconsole",
+        "dbsql",
+        "sqlconsoleexecute",
+    }
+)
+ACCOUNT_TOKEN_WORDS = frozenset(
+    {
+        "user",
+        "users",
+        "role",
+        "roles",
+        "permission",
+        "permissions",
+        "privilege",
+        "privileges",
+        "menu",
+        "menus",
+        "tenant",
+        "tenants",
+        "staff",
+        "staffs",
+        "button",
+        "buttons",
+        "datarole",
+        "datapermission",
+        "datapermissions",
+    }
+)
+ACCOUNT_COMPACT_SEGMENTS = frozenset({"organization", "organizations", "changetenant", "switchtenant", "usertenant", "userrole", "userroles", "rolemenu", "rolemenue", "rolepermission"})
+
+
+def hardline_block_reason(
+    method: str,
+    path: str,
+    *,
+    body: Any = None,
+    query: Any = None,
+    class_name: str = "",
+    method_name: str = "",
+) -> str | None:
+    http_method = str(method or "POST").strip().upper()
+    raw_path = str(path or "").strip()
+    if http_method not in HTTP_METHODS:
+        return f"HTTP_METHOD_FORBIDDEN:{http_method}"
+    if not raw_path.startswith("/api/") or len(raw_path) <= len("/api/"):
+        return "PATH_NOT_UNDER_API"
+    if (
+        ".." in raw_path
+        or "${" in raw_path
+        or "#{" in raw_path
+        or "*" in raw_path
+        or "?" in raw_path
+        or "#" in raw_path
+        or any(char.isspace() or ord(char) < 32 for char in raw_path)
+    ):
+        return "UNSAFE_ROUTE_PATH"
+
+    raw_segments = [seg for seg in raw_path.split("/") if seg][1:]
+    segments = [seg.lower() for seg in raw_segments]
+    compact_segments = [re.sub(r"[-_]", "", seg) for seg in segments]
+    path_tokens: set[str] = set()
+    for seg in raw_segments:
+        path_tokens |= _camel_tokens(seg)
+    is_query = _is_query_like_request(http_method, raw_path, method_name)
+
+    if any(seg in AUTH_COMPACT_SEGMENTS for seg in compact_segments):
+        return "CREDENTIAL_OR_SESSION_ENDPOINT"
+    if segments and segments[0] in {"auth", "oauth", "oauth2", "sso", "login"}:
+        return "CREDENTIAL_OR_SESSION_ENDPOINT"
+    if len(segments) > 1 and segments[0] in {"other", "system", "platform", "base"} and compact_segments[1] in AUTH_COMPACT_SEGMENTS:
+        return "CREDENTIAL_OR_SESSION_ENDPOINT"
+    if any(seg in SYSTEM_COMPACT_SEGMENTS for seg in compact_segments):
+        return "SYSTEM_SQL_SCRIPT_ENDPOINT"
+
+    class_compact = re.sub(r"[^a-z0-9]", "", class_name.lower())
+    if not is_query and any(
+        token in class_compact
+        for token in (
+            "xxljob",
+            "sqlcontroller",
+            "sqlconsole",
+            "scriptcontroller",
+            "groovy",
+            "databasemanage",
+            "databaseexecute",
+            "usercontroller",
+            "rolecontroller",
+            "menucontroller",
+            "tenantcontroller",
+            "permissioncontroller",
+            "privilegecontroller",
+            "organizationcontroller",
+        )
+    ):
+        return "HARDCORE_CONTROLLER_ENDPOINT"
+
+    account_hit = bool(
+        (path_tokens & ACCOUNT_TOKEN_WORDS)
+        or (set(compact_segments) & ACCOUNT_COMPACT_SEGMENTS)
+        or (set(compact_segments) & {"organization", "organizations", "post", "posts"})
+        or (class_compact and any(t in class_compact for t in ("usercontroller", "rolecontroller", "menucontroller", "tenantcontroller", "permissioncontroller", "privilegecontroller", "organizationcontroller")))
+    )
+    if account_hit and not is_query:
+        return "ACCOUNT_ROLE_PERMISSION_TENANT_WRITE_ENDPOINT"
+
+    def _has_tenant_id(value: Any) -> bool:
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                norm = re.sub(r"[\s_\-]", "", str(key)).lower()
+                if norm == "tenantid":
+                    if item not in (None, "", [], {}):
+                        return True
+                elif _has_tenant_id(item):
+                    return True
+        elif isinstance(value, (list, tuple)):
+            return any(_has_tenant_id(item) for item in value)
+        return False
+
+    if _has_tenant_id(body) or _has_tenant_id(query):
+        return "TENANT_ID_OVERRIDE_FORBIDDEN"
+    return None
+
+
+def classify_api_intent(method: str, path: str, method_name: str = "") -> str:
+    http_method = str(method or "POST").upper()
+    if http_method == "GET":
+        return "query"
+    lower_path = path.lower()
+    last = lower_path.rstrip("/").rsplit("/", 1)[-1]
+    tokens = _camel_tokens(last) | _camel_tokens(method_name)
+    compact_last = re.sub(r"[^a-z0-9]", "", last)
+    if http_method == "DELETE" or "delete" in tokens or "remove" in tokens or compact_last.startswith(("delete", "remove")):
+        return "delete"
+    if tokens & {"cancel", "invalid", "invalidate", "close", "unaudited", "void", "revoke", "withdraw"} or any(
+        compact_last.startswith(token) for token in ("cancel", "invalid", "unaudited")
+    ):
+        return "cancel"
+    if _is_query_like_request(http_method, path, method_name):
+        return "query"
+    if tokens & {"create", "add", "save", "insert", "new"} or compact_last.startswith(("create", "add", "save")):
+        return "create"
+    return "action"
+
+
+def is_terminal_api(method: str, path: str, method_name: str = "") -> bool:
+    return classify_api_intent(method, path, method_name) in {"delete", "cancel"}
+
 ACCOUNT_AUTH_TOKENS = frozenset(
     {
         "auth",
@@ -773,7 +999,17 @@ def _extract_mapping_paths(args: str) -> tuple[list[str], bool]:
 def _mapping_spec(
     annotation_kind: str,
     args: str,
-) -> tuple[bool, list[str], bool]:
+) -> tuple[list[str], list[str], bool]:
+    direct = {
+        "PostMapping": "POST",
+        "GetMapping": "GET",
+        "PutMapping": "PUT",
+        "DeleteMapping": "DELETE",
+        "PatchMapping": "PATCH",
+    }
+    if annotation_kind in direct:
+        paths, unresolved = _extract_mapping_paths(args)
+        return [direct[annotation_kind]], paths, unresolved
     if annotation_kind == "RequestMapping":
         methods: set[str] = set()
         segments = (
@@ -787,10 +1023,11 @@ def _mapping_spec(
                 methods.update(
                     re.findall(r"RequestMethod\s*\.\s*([A-Za-z]+)", match.group(2))
                 )
-        if methods != {"POST"}:
-            return False, [""], False
+        resolved_methods = [m.upper() for m in sorted(methods) if m.upper() in HTTP_METHODS]
+        if not resolved_methods:
+            resolved_methods = ["POST"]
     paths, unresolved = _extract_mapping_paths(args)
-    return True, paths, unresolved
+    return resolved_methods, paths, unresolved
 
 
 def _class_mapping_info(clean: str, class_start: int) -> tuple[list[str], bool]:
@@ -1214,27 +1451,34 @@ def _parse_controller_annotations(
                 cursor += 1
                 continue
             name, args, annotation_end = annotation
-            if name in {"PostMapping", "RequestMapping"}:
-                accepted, paths, path_unresolved = _mapping_spec(name, args)
-                if accepted:
-                    method = _parse_method_after(
-                        clean,
-                        annotation_end,
-                        class_close,
-                    )
-                    if method:
-                        method_name, params = method
-                        raw_types = _request_body_raw_types(params)
-                        if len(raw_types) == 1:
-                            body_type, body_unsupported = _normalize_body_type(
-                                raw_types[0]
-                            )
-                        elif len(raw_types) > 1:
-                            body_type, body_unsupported = "", True
-                        else:
-                            body_type, body_unsupported = "", False
-                        param_fields = _request_param_fields(params)
-                        line_number = text.count("\n", 0, cursor) + 1
+            if name in {
+                "PostMapping",
+                "GetMapping",
+                "PutMapping",
+                "DeleteMapping",
+                "PatchMapping",
+                "RequestMapping",
+            }:
+                http_methods, paths, path_unresolved = _mapping_spec(name, args)
+                method = _parse_method_after(
+                    clean,
+                    annotation_end,
+                    class_close,
+                )
+                if method:
+                    method_name, params = method
+                    raw_types = _request_body_raw_types(params)
+                    if len(raw_types) == 1:
+                        body_type, body_unsupported = _normalize_body_type(
+                            raw_types[0]
+                        )
+                    elif len(raw_types) > 1:
+                        body_type, body_unsupported = "", True
+                    else:
+                        body_type, body_unsupported = "", False
+                    param_fields = _request_param_fields(params)
+                    line_number = text.count("\n", 0, cursor) + 1
+                    for http_method in http_methods:
                         for prefix in prefix_paths or [""]:
                             for method_path in paths or [""]:
                                 combined = _normalize_path(
@@ -1247,11 +1491,11 @@ def _parse_controller_annotations(
                                         "line": line_number,
                                         "className": class_name,
                                         "methodName": method_name,
-                                        "httpMethod": "POST",
+                                        "httpMethod": http_method,
                                         "path": combined,
-                                        "bodyType": body_type,
+                                        "bodyType": body_type if http_method != "GET" else "",
                                         "queryFields": param_fields,
-                                        "_bodyUnsupported": body_unsupported,
+                                        "_bodyUnsupported": body_unsupported and http_method != "GET",
                                         "_pathUnresolved": (
                                             prefix_unresolved or path_unresolved
                                         ),
@@ -1392,55 +1636,18 @@ def _classification(
 ) -> tuple[str, list[str]]:
     path = str(candidate.get("path") or "")
     method_http = str(candidate.get("httpMethod") or "POST").upper()
-    if method_http == "POST" and (
-        path in TC_BUSINESS_ACTION_PATHS or path in TC_QUERY_POST_PATHS
-    ):
-        if candidate.get("_pathUnresolved") or "${" in path or "#{" in path:
-            return ("unknown", ["UNRESOLVED_ROUTE_PATH"])
-        if path in TC_QUERY_POST_PATHS:
-            return "query", ["READONLY_QUERY_POST"]
-        return TC_BUSINESS_ACTION_PATHS[path], []
     method_name = str(candidate.get("methodName") or "")
     class_name = str(candidate.get("className") or "")
-    body_type = str(candidate.get("bodyType") or "")
-    segments = [segment for segment in path.split("/") if segment]
-    lower_segments = [segment.lower() for segment in segments]
-    path_tokens: set[str] = set()
-    for segment in segments:
-        path_tokens.update(_camel_tokens(segment))
-    method_tokens = _camel_tokens(method_name)
-    class_tokens = _camel_tokens(class_name)
-    action_tokens = path_tokens | method_tokens
-    all_tokens = action_tokens | class_tokens
-    last_segment = lower_segments[-1] if lower_segments else ""
+    intent = classify_api_intent(method_http, path, method_name)
+    hardline_reason = hardline_block_reason(
+        method_http,
+        path,
+        class_name=class_name,
+        method_name=method_name,
+    )
     reasons: list[str] = []
-    if not path.startswith("/api/"):
-        reasons.append("PATH_NOT_UNDER_API")
-    namespace_hit = _blocked_namespace(lower_segments)
-    if any(segment in BLOCKED_PATH_SEGMENTS for segment in lower_segments):
-        reasons.append("BLOCKED_PATH_SEGMENT")
-    if re.search(
-        r"(?:download|export|list|page|detail|info|query|search|tree|"
-        r"count|view|preview|summary|statistics)$",
-        last_segment,
-    ):
-        reasons.append("READ_ROUTE")
-    if action_tokens.intersection(BLOCKED_ACTIONS):
-        reasons.append("DESTRUCTIVE_OR_ACCOUNT_ACTION")
-    if (
-        namespace_hit
-        or class_name in BLOCKED_CONTROLLER_NAMES
-        or all_tokens.intersection(ACCOUNT_AUTH_TOKENS)
-    ):
-        reasons.append("AUTH_OR_ACCOUNT_ENDPOINT")
-    if action_tokens.intersection(READ_TOKENS):
-        reasons.append("READ_OR_QUERY_ACTION")
-    if action_tokens.intersection(PRINT_TOKENS):
-        reasons.append("PRINT_ENDPOINT_BLOCKED")
-    if action_tokens.intersection(HIGH_SIDE_EFFECT_TOKENS):
-        reasons.append("HIGH_SIDE_EFFECT_ACTION")
-    if "submit" in action_tokens:
-        reasons.append("UNTRUSTED_SUBMIT_ACTION")
+    if hardline_reason:
+        reasons.append(hardline_reason)
     if (
         bool(candidate.get("_pathUnresolved"))
         or "${" in path
@@ -1448,24 +1655,7 @@ def _classification(
         or "*" in path
     ):
         reasons.append("UNRESOLVED_ROUTE_PATH")
-    if not path or path not in corroborated_paths:
-        reasons.append("CORROBORATION_MISSING")
-    create_intent = bool(action_tokens.intersection(CREATE_TOKENS))
-    if not create_intent:
-        reasons.append("CREATE_INTENT_UNPROVEN")
-    body_base = body_type.split("<", 1)[0].split(".")[-1].strip().lower()
-    if (
-        bool(candidate.get("_bodyUnsupported"))
-        or not body_type
-        or body_base in UNSUPPORTED_BODY_TYPES
-        or body_type.endswith("[]")
-        or "<" in body_type
-    ):
-        reasons.append("REQUEST_BODY_SCHEMA_UNRESOLVED")
-    if _fields_unresolved(fields):
-        reasons.append("REQUEST_BODY_FIELDS_UNRESOLVED")
-    deduped = list(dict.fromkeys(reasons))
-    return ("create" if create_intent else "unknown"), deduped
+    return intent, list(dict.fromkeys(reasons))
 
 
 def discover_api_capabilities(
@@ -1550,22 +1740,7 @@ def discover_api_capabilities(
             for item in candidate.get("queryFields") or []
             if isinstance(item, Mapping)
         ]
-        whitelisted = method == "POST" and (
-            path in TC_BUSINESS_ACTION_PATHS or path in TC_QUERY_POST_PATHS
-        )
         intent, reasons = _classification(candidate, fields, corroborated_paths)
-        if len(group) > 1 and not whitelisted:
-            identities = {
-                (
-                    item["repo"],
-                    item["sourcePath"],
-                    item["className"],
-                    item["methodName"],
-                )
-                for item in group
-            }
-            if len(identities) > 1:
-                reasons.append("AMBIGUOUS_DUPLICATE_ROUTE")
         reasons = list(dict.fromkeys(reasons))
         source = {
             "repo": candidate["repo"],
@@ -1579,18 +1754,15 @@ def discover_api_capabilities(
             "method": method,
             "path": path,
             "intent": intent,
+            "terminal": intent in {"cancel", "delete"},
             "allowed": not reasons,
             "reasons": reasons,
             "bodyType": candidate.get("bodyType") or "",
             "fields": fields,
             "queryFields": query_fields,
-            "corroborated": True if whitelisted else (path in corroborated_paths),
+            "corroborated": path in corroborated_paths,
             "source": source,
         }
-        if whitelisted:
-            capability["whitelist"] = (
-                "query" if path in TC_QUERY_POST_PATHS else "business_action"
-            )
         capabilities.append(capability)
 
     allowed = [item for item in capabilities if item["allowed"]]
@@ -1614,7 +1786,7 @@ def discover_api_capabilities(
             "companyName": environment.company_name,
         },
         "binding": binding,
-        "policy": "auto-discovery+deterministic-rules+fail-closed",
+        "policy": "test-env-business-open-nonbusiness-hardline",
         "candidateCount": len(capabilities),
         "allowedCount": len(allowed),
         "allowed": allowed,
@@ -1677,6 +1849,15 @@ def verify_capability_manifest(
         errors.append(
             "TC_API_CAPABILITIES_STALE：允许能力清单与重新计算结果不一致，请重新运行 discover-api。"
         )
+    stored_blocked = stored.get("blocked")
+    fresh_blocked = fresh.get("blocked")
+    if isinstance(stored_blocked, list) and isinstance(fresh_blocked, list):
+        stored_b = sorted(json.dumps(dict(x), ensure_ascii=False, sort_keys=True) for x in stored_blocked if isinstance(x, Mapping))
+        fresh_b = sorted(json.dumps(dict(x), ensure_ascii=False, sort_keys=True) for x in fresh_blocked if isinstance(x, Mapping))
+        if stored_b != fresh_b:
+            errors.append(
+                "TC_API_CAPABILITIES_STALE：禁用能力清单与重新计算结果不一致，请重新运行 discover-api。"
+            )
     return errors
 
 

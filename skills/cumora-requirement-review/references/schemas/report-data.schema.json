@@ -711,7 +711,14 @@
             "pattern": "^TC-evidence/[^/\\\\]+/[^/\\\\]+\\.png$"
           }
         },
-        "note": { "type": "string" }
+        "note": { "type": "string" },
+        "createdObjects": { "type": "integer", "minimum": 0 },
+        "reusedObjects": { "type": "integer", "minimum": 0 },
+        "repairAttempts": { "type": "integer", "minimum": 0 },
+        "attempts": { "type": "integer", "minimum": 1 },
+        "dbFallbackUsed": { "type": "boolean" },
+        "dbFallbackReasons": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "blockerChain": { "type": "array", "items": { "type": "object" } }
       }
     },
     "tcData": {
@@ -758,6 +765,10 @@
         "readOnlyAssertions": { "type": "integer", "minimum": 0 },
         "screenshots": { "type": "integer", "minimum": 0 },
         "browserLogs": { "type": "integer", "minimum": 0 },
+        "reusedObjects": { "type": "integer", "minimum": 0 },
+        "repairAttemptsTotal": { "type": "integer", "minimum": 0 },
+        "dbFallbackCases": { "type": "integer", "minimum": 0 },
+        "retriedCases": { "type": "integer", "minimum": 0 },
         "session": { "type": "string", "minLength": 1 },
         "objectPrefix": { "type": "string", "pattern": "^RV6-[A-Za-z0-9._-]+-$" },
         "evidencePath": {

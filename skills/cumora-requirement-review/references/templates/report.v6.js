@@ -767,7 +767,7 @@ function renderCaseRowsV6(){
       </td>
       <td><div class="tc-owner-cell" data-tc-tip-title="负责人" data-tc-tip-text="${esc(ownerText)}">${ownerHtml}</div></td>
       <td><div class="tc-data-cell" data-tc-tip-title="测试数据" data-tc-tip-text="${esc(item.data)}">${esc(item.data)}</div></td>
-      <td><span class="tc-status ${status.tone}"><i></i>${esc(status.label)}</span></td>
+      <td><div class="tc-status-wrap">${tcStatusBadgeHtmlV6(item.status)}${tcInlineBadgesHtmlV6(item)}</div></td>
       <td>${tcEvidenceCellHtmlV6(item)}</td>
     </tr>`;
   }).join('');
@@ -779,6 +779,46 @@ function tcNoteLabelV6(status){
 function tcStatusBadgeHtmlV6(status){
   const meta = caseMetaV6(status);
   return `<span class="tc-status ${meta.tone}"><i></i>${esc(meta.label)}</span>`;
+}
+function tcInlineBadgesHtmlV6(item){
+  const badges = [];
+  if (item && item.dbFallbackUsed === true) badges.push(`<span class="tc-mini-tag tag-db" tabindex="0" data-tc-tip-title="数据库只读兜底" data-tc-tip-text="该用例通过只读查询数据库完成兜底断言（悬停或查看详情可见原因）">DB兜底</span>`);
+  const repair = Number(item && item.repairAttempts) || 0;
+  if (repair > 0) badges.push(`<span class="tc-mini-tag tag-retry" tabindex="0" data-tc-tip-title="造数修正重跑" data-tc-tip-text="该用例在首轮阻塞后由 AI 修正参数/补充上游造数并重跑了 ${repair} 次">已重跑</span>`);
+  return badges.join('');
+}
+function tcRunInfoHtmlV6(item){
+  const created = Number(item.createdObjects) || 0;
+  const reused = Number(item.reusedObjects) || 0;
+  const repair = Number(item.repairAttempts) || 0;
+  const hasDb = item.dbFallbackUsed === true;
+  const reasons = Array.isArray(item.dbFallbackReasons) ? item.dbFallbackReasons.filter(Boolean) : [];
+  const chain = Array.isArray(item.blockerChain) ? item.blockerChain.filter(x => x && typeof x === 'object') : [];
+  if (!created && !reused && !repair && !hasDb && !chain.length) return '';
+  const reasonItems = hasDb
+    ? (reasons.length ? reasons.map(r => `<li>${esc(r)}</li>`).join('') : '<li>本用例执行了数据库只读兜底查询，具体 SQL 与行数记录见本地执行证据。</li>')
+    : '';
+  const chainItems = chain.map(c => {
+    const loc = [c.method, c.path].filter(Boolean).join(' ') || String(c.stage || '前置调用');
+    const alias = c.alias ? `（${c.alias}）` : '';
+    return `<li><code>${esc(loc)}</code>${esc(alias)}：${esc(String(c.error || '未满足前置'))}</li>`;
+  }).join('');
+  return `<div class="tc-runinfo">
+    <div class="tc-runinfo-head">
+      <strong>执行与造数信息</strong>
+      <div class="tc-runinfo-tags">
+        ${hasDb ? '<span class="tc-badge-db">数据库只读兜底</span>' : ''}
+        ${repair > 0 ? `<span class="tc-badge-retry">已重跑 ${repair} 次</span>` : ''}
+      </div>
+    </div>
+    <div class="tc-runinfo-stats">
+      <span>本条新建对象 <b>${created}</b> 个</span>
+      <span>复用已有对象 <b>${reused}</b> 个</span>
+      <span>业务修正次数 <b>${repair}</b> / 1</span>
+    </div>
+    ${hasDb ? `<div class="tc-runinfo-block db-block"><div class="sub-title">数据库只读兜底原因（页面与查询 API 未能取得所需字段）</div><ul>${reasonItems}</ul></div>` : ''}
+    ${chain.length ? `<div class="tc-runinfo-block chain-block"><div class="sub-title">前置断链 / 阻塞位置（AI 可据此补上游造数或修正参数）</div><ul>${chainItems}</ul></div>` : ''}
+  </div>`;
 }
 function tcEvidenceCellHtmlV6(item){
   const shots = Array.isArray(item.screenshots) ? item.screenshots : [];
@@ -957,14 +997,15 @@ function renderTCV6(scenario){
     <div class="v6-metric-grid">
       <div class="v6-metric-card"><div class="label">用例总数</div><div class="metric">${summary.total}<small>条</small></div><div class="sub">阶段四文档全部用例 · 无优先级筛选</div></div>
       <div class="v6-metric-card"><div class="label">逐项执行状态 / 已执行通过率</div><div class="metric">${summary.passed}<small>通过</small> · ${summary.failed}<small>失败</small>${extraStatuses.length ? ` · ${extraStatuses.join(' · ')}` : ''}</div><div class="sub">已执行通过率 <b>${executedRateText}</b>（${summary.passed} 通过 / ${summary.executed} 已执行，不含阻塞与未执行）· 通过率 ${pctTextV6(summary.rate)}（${summary.passed}/${summary.total}）</div></div>
-      <div class="v6-metric-card"><div class="label">API 创建数据</div><div class="metric">${created}<small>个对象</small></div><div class="sub">${d.apiCapabilities} 个 API · 保留 ${retained} · 移除 ${removed} · 直接写库 ${d.directWrites} 次</div></div>
+      <div class="v6-metric-card"><div class="label">API 创建数据</div><div class="metric">${created}<small>个对象</small></div><div class="sub">复用已有 ${Number(d.reusedObjects) || 0} 个 · 保留 ${retained} · 直接写库 ${d.directWrites} 次</div></div>
       <div class="v6-metric-card"><div class="label">执行证据</div><div class="metric">${d.screenshots}<small>张截图</small></div><div class="sub">${d.readOnlyAssertions} 次只读断言 · 点击明细截图查看</div></div>
     </div>
     <div class="v6-tc-archive" aria-label="TC 执行档案">
       <span class="v6-tc-archive-item"><b>TaskSpace 会话</b><code>${esc(d.session || '未记录')}</code></span>
       <span class="v6-tc-archive-item"><b>测试数据前缀</b><code>${esc(d.objectPrefix || '未记录')}</code></span>
       <span class="v6-tc-archive-item"><b>证据目录</b><code title="${esc(d.evidencePath || '未记录')}">${esc(d.evidencePath || '未记录')}</code></span>
-      <span class="v6-tc-archive-item"><b>造数约束</b>业务对象仅由 API 创建；只读账号与会话仅作前置</span>
+      <span class="v6-tc-archive-item"><b>造数约束</b>测试环境业务接口放开（保留账号/权限/租户硬红线）· 终结类操作仅限本条自建对象</span>
+      <span class="v6-tc-archive-item"><b>兜底与重跑</b>数据库只读兜底 ${Number(d.dbFallbackCases) || (d.cases || []).filter(c => c.dbFallbackUsed).length} 条 · 经历重跑 ${Number(d.retriedCases) || (d.cases || []).filter(c => Number(c.repairAttempts) > 0).length} 条</span>
     </div>
     <div class="subhead v6-tc-list-head">
       <h3>用例执行明细</h3>
@@ -1247,6 +1288,7 @@ function renderTcDetailDialogV6(focusSelector){
           <strong>${esc(tcNoteLabelV6(item.status))}：</strong>
           <div class="tc-note-text">${esc(noteText)}</div>
         </div>
+        ${tcRunInfoHtmlV6(item)}
         <div class="tc-desc-grid">
           <div class="tc-desc-card">
             <div class="lbl"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h12M4 10h12M4 15h8"/></svg>测试数据说明</div>

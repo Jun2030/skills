@@ -243,6 +243,78 @@ class RunnerExtensionCommandTests(unittest.TestCase):
         runner.save_run(run_dir, manifest)
         return run_dir, config_path, runner.load_run(run_dir), digest
 
+    def test_retry_blocked_preserves_previous_tc_result_on_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, config_path, manifest, _ = self._plan_run(root)
+            previous = {
+                "status": "COMPLETED",
+                "message": "",
+                "progress": {"completed": 2, "total": 2},
+                "finishedAt": "2026-12-22 16:40",
+                "data": {
+                    "totalCases": 2,
+                    "passed": 1,
+                    "failed": 0,
+                    "blocked": 1,
+                    "notRun": 0,
+                    "cases": [
+                        {"id": "TC-001", "documentPath": "docs/web/仓储/4187-阶段四-测试用例文档.md", "status": "passed"},
+                        {"id": "TC-002", "documentPath": "docs/web/仓储/4187-阶段四-测试用例文档.md", "status": "blocked"},
+                    ],
+                },
+            }
+            write_json(run_dir / "tc-result.json", previous)
+            before_bytes = (run_dir / "tc-result.json").read_bytes()
+
+            stored_caps = json.loads((run_dir / "api-capabilities.json").read_text(encoding="utf-8"))
+            refusal = {
+                "status": "BLOCKED",
+                "message": "REPAIR_LIMIT_EXCEEDED：TC-002 已达上限",
+                "progress": {"completed": 0, "total": 2},
+                "finishedAt": "2026-12-22 16:50",
+                "data": None,
+                "_notPersisted": True,
+            }
+            with patch.object(
+                runner, "load_tc_environment", return_value=object()
+            ), patch.object(
+                runner, "discover_api_capabilities", return_value=stored_caps
+            ), patch.object(
+                runner, "execute_tc_plan", return_value=refusal
+            ) as exec_mock:
+                result = runner.cmd_execute_tc(
+                    Namespace(
+                        run=str(run_dir),
+                        config=str(config_path),
+                        timeout=None,
+                        retry_blocked=True,
+                    )
+                )
+            self.assertFalse(result["ok"])
+            self.assertIn("REPAIR_LIMIT_EXCEEDED", result["message"])
+            exec_mock.assert_called_once()
+            self.assertTrue(exec_mock.call_args.kwargs.get("retry_blocked"))
+            self.assertEqual((run_dir / "tc-result.json").read_bytes(), before_bytes)
+            saved = runner.load_run(run_dir)
+            self.assertEqual(saved["execution"]["tc"]["status"], "COMPLETED")
+            self.assertTrue((run_dir / "tc-plan.json").is_file())
+
+            # Missing previous tc-result.json -> refused without executing or creating a fake result.
+            (run_dir / "tc-result.json").unlink()
+            with patch.object(runner, "execute_tc_plan") as exec_mock2:
+                missing_result = runner.cmd_execute_tc(
+                    Namespace(
+                        run=str(run_dir),
+                        config=str(config_path),
+                        timeout=None,
+                        retry_blocked=True,
+                    )
+                )
+            self.assertFalse(missing_result["ok"])
+            exec_mock2.assert_not_called()
+            self.assertFalse((run_dir / "tc-result.json").exists())
+
     def test_persist_extension_result_updates_manifest_and_redacts(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             run_dir, _, _, _ = self._base_run(Path(raw))

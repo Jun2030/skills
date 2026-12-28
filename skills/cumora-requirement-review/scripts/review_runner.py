@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import shutil
+import time
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -94,6 +95,7 @@ from review_tc_env import (
 from review_tc_runner import (
     TcPlanError,
     execute_tc_plan,
+    summarize_tc_evidence_root,
     load_tc_plan,
     run_requires_app,
     validate_plan,
@@ -2249,7 +2251,27 @@ def _clear_tc_plan_artifacts(
 def _reset_tc_plan_for_prepare(
     run_dir: Path,
     manifest: dict[str, Any],
+    *,
+    preserve_result: bool = False,
 ) -> None:
+    if preserve_result:
+        result_file = run_dir / "tc-result.json"
+        if result_file.is_file():
+            backup_dir = run_dir / "logs"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            shutil.copyfile(result_file, backup_dir / f"tc-result.before-prepare-retry-{stamp}.json")
+        execution = manifest.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            manifest["execution"] = execution
+        current = dict(execution.get("tc")) if isinstance(execution.get("tc"), dict) else {}
+        current["requested"] = True
+        current["requestSource"] = str(current.get("requestSource") or "default")
+        current["status"] = "PENDING"
+        execution["tc"] = current
+        save_run(run_dir, manifest)
+        return
     _clear_tc_plan_artifacts(run_dir, manifest, remove_result=True)
     execution = manifest.get("execution")
     if not isinstance(execution, dict):
@@ -2284,13 +2306,16 @@ def _block_tc_gate(
 def _load_verified_tc_plan(
     run_dir: Path,
     manifest: dict[str, Any],
+    *,
+    allow_completed: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     execution = manifest.get("execution")
     execution = execution if isinstance(execution, dict) else {}
     tc_state = execution.get("tc")
     tc_state = tc_state if isinstance(tc_state, dict) else {}
     current_status = str(tc_state.get("status") or "").strip().upper()
-    if current_status != "PENDING":
+    allowed_statuses = {"PENDING", "COMPLETED"} if allow_completed else {"PENDING"}
+    if current_status not in allowed_statuses:
         return None, (
             "TC_PLAN_INVALID：execution.tc.status 必须为 PENDING，"
             f"当前为 {current_status or 'missing'}。"
@@ -2348,12 +2373,46 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
             "status": "SKIPPED_BY_USER",
             "message": _skipped_extension_message(manifest, "tc"),
         }
-    _reset_tc_plan_for_prepare(run_dir, manifest)
+    preserve_result = bool(getattr(args, "retry", False))
+    if preserve_result:
+        result_check = run_dir / "tc-result.json"
+        if not result_check.is_file():
+            return {
+                "ok": False,
+                "run_id": manifest.get("run_id"),
+                "status": "BLOCKED",
+                "message": "TC_PLAN_INVALID：--retry 需要先存在上一轮 tc-result.json。",
+            }
+    _reset_tc_plan_for_prepare(run_dir, manifest, preserve_result=preserve_result)
+    def _block_prepare(
+        run_dir: Path,
+        manifest: dict[str, Any],
+        message: str,
+        *,
+        extra_secrets: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        if not preserve_result:
+            return _write_tc_blocked(run_dir, manifest, message, extra_secrets=extra_secrets)
+        # Preserve previous tc-result.json and keep manifest execution.tc COMPLETED
+        execution = manifest.get("execution") or {}
+        tc_state = dict(execution.get("tc") or {})
+        tc_state["status"] = "COMPLETED"
+        tc_state["message"] = str(message)[:4000]
+        execution["tc"] = tc_state
+        manifest["execution"] = execution
+        save_run(run_dir, manifest)
+        return {
+            "ok": False,
+            "run_id": manifest.get("run_id"),
+            "status": "BLOCKED",
+            "message": f"{str(message)[:3900]}（已保留上一轮 tc-result.json 未改动）",
+        }
+
     config = load_config(getattr(args, "config", None))
     secrets = _collect_run_redaction_secrets(manifest, config)
     docs_path = run_dir / "docs-index.json"
     if not docs_path.is_file():
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             "TC_DOCS_INDEX_MISSING：docs-index.json 不存在，请先运行 index-docs。",
@@ -2361,7 +2420,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
         )
     docs_index = read_json(docs_path)
     if docs_index.get("status") != "ok":
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             "TC_DOCS_INDEX_INVALID：docs-index.json 状态不是 ok。",
@@ -2370,7 +2429,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     requirements = manifest_requirements(manifest)
     stage4_docs = _stage4_documents(docs_index)
     if not stage4_docs:
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             "STAGE4_DOC_NOT_FOUND：未定位到目标需求的阶段四测试用例文档。",
@@ -2389,7 +2448,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     save_run(run_dir, manifest)
     if not parsed.get("valid"):
         message = _validation_error_message(parsed.get("errors") or [])
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             message,
@@ -2419,7 +2478,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
         try:
             action_payload = load_json_file(Path(actions_path).expanduser().resolve())
         except ValueError as exc:
-            return _write_tc_blocked(
+            return _block_prepare(
                 run_dir,
                 manifest,
                 f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
@@ -2438,7 +2497,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
             session_name=f"rv6-{run_id}",
         )
     except (TypeError, ValueError) as exc:
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             f"TC_PLAN_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
@@ -2448,7 +2507,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     if not plan_errors:
         plan_errors = validate_compiled_plan_actions(plan)
     if plan_errors:
-        return _write_tc_blocked(
+        return _block_prepare(
             run_dir,
             manifest,
             "TC_PLAN_INVALID：" + "；".join(plan_errors),
@@ -2458,7 +2517,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     plan_path = run_dir / "tc-plan.json"
     write_json(plan_path, redact_sensitive_value(plan, extra_secrets=secrets))
     stale_result = run_dir / "tc-result.json"
-    if stale_result.exists():
+    if stale_result.exists() and not preserve_result:
         stale_result.unlink()
     current = manifest.setdefault("execution", {}).get("tc")
     current = dict(current) if isinstance(current, dict) else {}
@@ -2494,20 +2553,53 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
         }
     config = load_config(getattr(args, "config", None))
     secrets = _collect_run_redaction_secrets(manifest, config)
+    retry_blocked = bool(getattr(args, "retry_blocked", False))
+
+    def _block_execute_tc(run_dir: Path, manifest: dict[str, Any], message: str, secrets: Sequence[str]) -> dict[str, Any]:
+        if retry_blocked:
+            execution = manifest.get("execution") if isinstance(manifest.get("execution"), dict) else {}
+            tc_state = dict(execution.get("tc") or {})
+            tc_state["status"] = "COMPLETED"
+            tc_state["message"] = str(message)[:4000]
+            execution["tc"] = tc_state
+            manifest["execution"] = execution
+            save_run(run_dir, manifest)
+            return {
+                "ok": False,
+                "run_id": manifest.get("run_id"),
+                "status": "BLOCKED",
+                "message": f"{str(message)[:3900]}（已保留上一轮 tc-result.json 未改动）",
+            }
+        return _block_tc_gate(run_dir, manifest, message, secrets)
+
     try:
         case_timeout = _tc_case_timeout(config, getattr(args, "timeout", None))
         browser_command = _tc_browser_command(config)
     except ReviewError as exc:
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             f"TC_CONFIG_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
             secrets,
         )
 
-    plan, plan_error = _load_verified_tc_plan(run_dir, manifest)
+    if retry_blocked and not (run_dir / "tc-result.json").is_file():
+        return {
+            "ok": False,
+            "run_id": manifest.get("run_id"),
+            "status": "BLOCKED",
+            "message": "RETRY_BLOCKED_NO_RESULT：缺少上一轮 tc-result.json，不能执行 --retry-blocked。",
+        }
+    plan, plan_error = _load_verified_tc_plan(run_dir, manifest, allow_completed=retry_blocked)
     if plan_error:
-        return _block_tc_gate(
+        if retry_blocked:
+            return {
+                "ok": False,
+                "run_id": manifest.get("run_id"),
+                "status": "BLOCKED",
+                "message": redact_sensitive_text(plan_error, extra_secrets=secrets),
+            }
+        return _block_execute_tc(
             run_dir,
             manifest,
             redact_sensitive_text(plan_error, extra_secrets=secrets),
@@ -2519,8 +2611,15 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
     capabilities_path = Path(
         str(paths.get("api_capabilities") or run_dir / "api-capabilities.json")
     )
+    if not capabilities_path.is_file() and retry_blocked:
+        return {
+            "ok": False,
+            "run_id": manifest.get("run_id"),
+            "status": "BLOCKED",
+            "message": "TC_API_CAPABILITIES_MISSING：api-capabilities.json 不存在，请先运行 discover-api。",
+        }
     if not capabilities_path.is_file():
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             "TC_API_CAPABILITIES_MISSING：api-capabilities.json 不存在，请先运行 discover-api。",
@@ -2529,14 +2628,14 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
     try:
         capabilities = read_json(capabilities_path)
     except ReviewError as exc:
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             f"TC_API_CAPABILITIES_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
             secrets,
         )
     if not isinstance(capabilities, dict):
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             "TC_API_CAPABILITIES_INVALID：api-capabilities.json 顶层必须是对象。",
@@ -2554,7 +2653,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             profile_config_path=_resolve_tc_profile_config_file(snapshot, manifest, config),
         )
     except TcEnvironmentError as exc:
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             f"TC_ENVIRONMENT_INVALID：{redact_sensitive_text(str(exc), extra_secrets=secrets)}",
@@ -2563,7 +2662,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
     try:
         fresh_capabilities = discover_api_capabilities(manifest, snapshot, environment)
     except Exception as exc:
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             redact_sensitive_text(
@@ -2575,7 +2674,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
         )
     capability_errors = verify_capability_manifest(capabilities, fresh_capabilities)
     if capability_errors:
-        return _block_tc_gate(
+        return _block_execute_tc(
             run_dir,
             manifest,
             redact_sensitive_text("；".join(capability_errors), extra_secrets=secrets),
@@ -2592,6 +2691,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             browser_command=browser_command,
             browser_profile_id=_tc_browser_profile(config) or None,
             timeout_seconds=case_timeout,
+            retry_blocked=retry_blocked,
             extra_secrets=secrets,
         )
     except Exception as exc:
@@ -2606,6 +2706,25 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
                 str(manifest.get("timezone") or "Asia/Shanghai")
             ),
             "data": None,
+        }
+    disk_result_path = run_dir / "tc-result.json"
+    not_persisted = bool(result.pop("_notPersisted", False))
+    if not_persisted:
+        # Gate refusals from execute_tc_plan do not write tc-result.json; preserve previous complete result.
+        execution = manifest.get("execution") if isinstance(manifest.get("execution"), dict) else {}
+        tc_state = dict(execution.get("tc") or {})
+        tc_state["status"] = "COMPLETED"
+        tc_state["message"] = str(result.get("message") or "")[:4000]
+        execution["tc"] = tc_state
+        manifest["execution"] = execution
+        save_run(run_dir, manifest)
+        return {
+            "ok": False,
+            "run_id": manifest.get("run_id"),
+            "status": result.get("status"),
+            "message": f"{redact_sensitive_text(str(result.get('message') or ''), extra_secrets=secrets)[:3900]}（已保留上一轮 tc-result.json 未改动）",
+            "progress": result.get("progress"),
+            "tc_result": str(disk_result_path),
         }
     result_path = _persist_extension_result(
         run_dir,
@@ -3509,43 +3628,9 @@ def _validate_tc_provenance(
             f"tcData.browserLogs: {expected_browser_logs} does not match "
             f"{len(browser_log_files)} browser.log files in evidence"
         )
-    created_objects = 0
-    assertion_entries = 0
-    for log_path in sorted(evidence_root.rglob("api.log")):
-        label = log_path.relative_to(run_dir).as_posix()
-        for entry in _read_evidence_log_lines(log_path, label, errors):
-            stage = entry.get("stage")
-            if stage == "fixture":
-                status = entry.get("status")
-                payload = entry.get("response")
-                intent = entry.get("intent")
-                failed_flag = isinstance(payload, dict) and (
-                    payload.get("success") is False or payload.get("ok") is False
-                )
-                if (
-                    intent in (None, "create")
-                    and isinstance(status, int)
-                    and 200 <= status < 300
-                    and not failed_flag
-                ):
-                    created_objects += 1
-            elif stage == "assertion":
-                assertion_entries += 1
-    for log_path in sorted(evidence_root.rglob("browser.log")):
-        label = log_path.relative_to(run_dir).as_posix()
-        for entry in _read_evidence_log_lines(log_path, label, errors):
-            action = entry.get("action")
-            if not entry.get("skipped") and isinstance(action, dict):
-                atype = action.get("type")
-                if atype in ("assertText", "assertSelector", "assertVar"):
-                    assertion_entries += 1
-                elif atype == "apiRequest" and action.get("expectBusinessError") is True:
-                    assertion_entries += 1
-    for log_path in sorted(evidence_root.rglob("db.log")):
-        label = log_path.relative_to(run_dir).as_posix()
-        for entry in _read_evidence_log_lines(log_path, label, errors):
-            if not entry.get("error"):
-                assertion_entries += 1
+    summary_counts = summarize_tc_evidence_root(evidence_root)
+    created_objects = summary_counts["createdObjects"]
+    assertion_entries = summary_counts["readOnlyAssertions"]
     expected_created = (
         tc_data.get("createdObjects")
         if isinstance(tc_data.get("createdObjects"), int)
@@ -4906,6 +4991,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--emit-actions-template",
         help="write an empty actions template for every stage-4 case",
     )
+    prepare_tc.add_argument(
+        "--retry",
+        action="store_true",
+        help="compile updated tc-actions while preserving previous tc-result.json for --retry-blocked",
+    )
     prepare_tc.add_argument("--json", action="store_true")
     prepare_tc.set_defaults(func=cmd_prepare_tc_plan)
 
@@ -4916,6 +5006,11 @@ def build_parser() -> argparse.ArgumentParser:
     execute_tc.add_argument("--run", required=True)
     execute_tc.add_argument("--config")
     execute_tc.add_argument("--timeout", type=int, help="per-case timeout seconds")
+    execute_tc.add_argument(
+        "--retry-blocked",
+        action="store_true",
+        help="re-run blocked cases (at most 1 action-changing repair per case) and merge with previous results",
+    )
     execute_tc.add_argument("--json", action="store_true")
     execute_tc.set_defaults(func=cmd_execute_tc)
 

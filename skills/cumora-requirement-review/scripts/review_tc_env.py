@@ -625,7 +625,7 @@ def api_request(
     timeout: int = 30,
 ) -> dict[str, Any]:
     method = method.upper()
-    if method not in {"GET", "POST"}:
+    if method not in {"GET", "POST", "PUT", "DELETE", "PATCH"}:
         raise TcEnvironmentError(f"不允许的 API 方法: {method}")
     safe_path = _validate_api_path(path)
     api_root = environment.api_base_url()
@@ -636,13 +636,17 @@ def api_request(
     ):
         raise TcEnvironmentError("拒绝执行：API 请求地址不是受认可的测试环境。")
     if query:
-        encoded = urllib.parse.urlencode(
-            {
-                str(key): str(value)
-                for key, value in query.items()
-                if value is not None
-            }
-        )
+        pairs: list[tuple[str, str]] = []
+        for key, value in query.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if item is not None:
+                        pairs.append((str(key), str(item)))
+            else:
+                pairs.append((str(key), str(value)))
+        encoded = urllib.parse.urlencode(pairs)
         if encoded:
             url += ("&" if "?" in url else "?") + encoded
     request_headers = {"Accept": "application/json"}

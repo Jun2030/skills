@@ -15,7 +15,7 @@ compatibility: Windows 10/11; Python 3.10+; Git; PyYAML recommended; python-docx
 - **审查范围。** 源需求、阶段一至阶段四文档以及关联提交代码（代码实现、接口与链路、模块交互、产品体验四个视角）。不核验部署版本、不做 AC 基线、不设置独立复核/生命周期，不对审查问题输出“通过/不通过”结论。
 - **默认全跑。** `/review` 默认依次运行四角色审查、UT 覆盖率与阶段四 TC 真实执行。`--no-ut`、`--no-tc` 仅供用户显式关闭对应增量；关闭后仍输出 v6 报告，并显示“用户选择未执行”，不降级为旧版三章节模板。
 - **谁执行扩展。** 不新增角色。Nova 负责工作范围、阶段四规范校验、声明式计划编译与串行调度；受控执行器调用可见 `ego-browser` TaskSpace。Atlas、Bram、Iris 始终保持只读审查。
-- **TC 数据约束。** 阶段四有效文档中的全部用例均执行，不按 P0/P1 筛选。测试业务对象只能由业务 API 创建，可保留、不要求删除；直接写库必须为 0。`%USERPROFILE%\.config\recircle\test-db.json` 只用于测试环境识别与只读断言，禁止回显凭据。
+- **TC 数据约束。** 阶段四有效文档中的全部用例均执行，不按 P0/P1 筛选。测试环境内业务接口不设白名单，缺数据优先查已有复用、没有再调用业务 API 逐级向上游造数；`delete/remove` 与 `cancel/invalid/close/unaudited` 等终结类操作只允许作用于本条用例自建对象。直接写库必须为 `0`；DB 只读优先用 API 替代，仅页面与查询 API 都拿不到所需字段时才兜底并必须填写原因、在报告中标注 `数据库只读兜底`。`%USERPROFILE%\.config\recircle\test-db.json` 禁止回显凭据。
 - **失败隔离。** UT 或 TC 失败不阻断四角色审查；TC 文档不符合 `STAGE4_TEST_CASE_SPEC.md` 时标 `DOC_SCHEMA_INVALID` 并只阻断 TC，审查与 UT 继续。
 - **先核验再取数。** 远端核验失败、源需求不可读、全部业务仓无关联提交、没有命中阶段文档时中止，不生成空报告或残缺报告。
 - **模板固定，数据驱动。** Agent 只产出审查数据与归一化执行结果；`build-report`、`validate`、`render` 统一计算统计并用固定 v6 模板生成 HTML 与 Markdown。不得手写版式、伪造指标或绕过校验。
@@ -208,17 +208,43 @@ python scripts\review_runner.py execute-tc --run <run-dir> --config review.confi
 执行前置与约束：
 
 1. `prepare-tc-plan --emit-actions-template` 在本次 `sekeuitest` 快照定位目标需求的全部阶段四文档，按 `docs/_meta/STAGE4_TEST_CASE_SPEC.md` 与模板校验版本日志、9 列结构和 `TC-NNN`（单文档内唯一、跨文档可重名），并列出全部用例。任一目标文档不合格即标 `DOC_SCHEMA_INVALID`，只阻断 TC；不改写文档。
-2. Nova 按 `references/schemas/tc-actions.schema.json` 为全部用例编写 `tc-actions.json`：每条用例必须填写与阶段四文档一致的 `documentPath`（与 `id` 组成唯一键）；从 `api-capabilities.json` 中 `allowed=true` 的能力选择造数接口，映射受控浏览器动作与只读断言；无法可靠映射的用例保留并填写 `blockedReason`。不得按 P0/P1 筛选、删除用例、执行时改写步骤/预期或另写独立脚本。
+2. Nova 按 `references/schemas/tc-actions.schema.json` 为全部用例编写 `tc-actions.json`：每条用例必须填写与阶段四文档一致的 `documentPath`（与 `id` 组成唯一键）；从 `api-capabilities.json` 中 `allowed=true` 的能力选择业务接口，按“先查后造（`reuseOrCreate`）→ 逐级上游 API 造数 → 真实页面点击与断言”映射动作。不得按 P0/P1 筛选、删除用例、执行时改写步骤/预期或另写独立脚本；`blockedReason` 只允许在确认遇到非业务硬红线、非自建数据终结操作或造数链真实报错断链且修正重试已达上限后填写，不能用来逃避造数。
 3. `prepare-tc-plan --actions` 校验全部用例覆盖、来源摘要和动作结构后生成 `tc-plan.json`。受控执行器按计划逐条调用可见 `ego-browser` TaskSpace（当前桌面 Web 渲染模式），通过页面真实点击、填写和只读校验执行，并在本地 run 目录保存截图、浏览器日志、API/DB 断言日志与结果。
 4. 默认每次 run 自动创建非默认专用 `ego-browser` profile，在可见页面中只登录一次，内存复用 token 与菜单上下文，结束时只清理本次自建 profile。不得另走独立 API 登录；cookie、token 不落盘、不回显。登录账号、密码与企业名称从技能本地私有凭据文件 `execution.tc.credentialsFile`（默认 `config/tc-credentials.json`，需加入 `.gitignore` 且不提交）读取：文件结构为 `{"profile": "v1_test", "user": {"user_phone": "手机号", "password": "密码"}, "v1web": {"company_name": "企业名称"}}`，凭据文件优先级高于 `v1_test.yml` 同名配置；技能自动把密码、手机号、token 等纳入证据脱敏。登录默认企业已与 `company_name` 一致时直接使用，否则在可见页面按完整企业名精确匹配切换并回读校验。若登录态能取得当前菜单上下文（`X-Menu-Url`/`X-Menu-Token`）则随请求发送；非菜单上下文接口在后端放行时不因缺菜单 token 直接判阻塞。
-5. 测试对象与状态变更只能通过业务 API 或受控浏览器页面操作；禁止直接写库（DB 断言只读 `SELECT`）。`%USERPROFILE%\.config\recircle\test-db.json` 仅用于测试环境识别和只读断言，凭据不得输出。新建对象使用 `RV6-<run-id>-<文档短标识>-<TC编号>-<序号>`（或带 `{{shortKey}}` 的短编码，编码类字段不超过 30 字符）作为归属标识，可保留不删除；执行器维护本次 run 自建对象登记表（任务 ID/编码、库区/库位/容器 ID），状态变更类 fixture 与 `apiRequest`（白名单内的 `/assign`、`/dispatch`、`/complete`、`/cancel`、`/area/update`、`/position/update` 等）只允许作用于登记表内的本次自建对象，防止误改环境已有数据。fixture 禁止 `id`（操作类 `body`/`query` 中指向已登记自建对象的 `id` 除外）、`version`、`tenantId`、`isDeleted`、`createBy/createTime/updateBy/updateTime` 等系统审计/身份字段；新建类 fixture 须含 `objectKey`/`shortKey` 以便回查与追踪。
-6. 将计划用例与逐项结果、通过/失败/阻塞/未执行计数、API 创建/保留对象数、`directWrites=0`、只读断言数、截图/日志数（内部溯源字段 `browserLogs` 保留在 JSON 契约中，报告界面不再展示日志份数）、TaskSpace 会话、对象前缀、证据目录及每条用例的 `screenshots`（`TC-evidence/<子目录>/<文件>.png`）写入 `<run-dir>/tc-result.json`，格式见 `references/spec-v6.md` §8.6。
-7. API 准入采用自动发现 + 确定性规则 + 代码内显式业务接口清单（创建类 + 状态流转白名单 + 只读查询白名单）+ 失败关闭，不接受运行时临时加白；写接口必须证明写入测试环境且目标属于本次 run 自建对象。缺少可靠造数接口或安全约束内无法合成前置（如真实销售车次/MES 上下文）时记 `blocked` 并在 `note` 写明缺失前置；前置已执行但断言与预期不符（含阶段四文档与代码行为/文案冲突）记 `failed` 并在 `note` 写明实测值。
+5. 测试数据准备与归属（已取消业务接口白名单，仅保留非业务硬红线）：
+   - **测试环境与硬红线底线**：`v1web.base_url` / `api.base_url` 仍强制校验 `test`/`apptest` 测试域名，预发/生产域名拒绝执行。业务接口（含 `delete`/`cancel` 路径、`/api/internal/...`、未在前端出现过的接口、POST 查询带 body、未在前端或脚本 corroborated 的接口）**全部允许调用**；仅以下非业务硬红线在计划校验与运行期双重拒绝：登录/登出/会话/令牌/密码修改重置接口、角色/权限/菜单/岗位/租户开通注销或授权写接口（只读分页/详情查询仍允许）、SQL 执行/清表/脚本调度类接口，以及请求 `body`/`query` 携带非空 `tenantId`（越权切换租户）。
+   - **非终结操作优先用已有数据**：查询、审核、分配、复核、装车、完成、普通更新等非终结调用可以直接使用环境已有数据，不要求属于本次 run 自建；新建类 fixture（`intent=create` 的 POST/PUT）仍须含 `{{objectKey}}` 或 `{{shortKey}}` 便于追溯。
+   - **终结类操作严格限自建**：路径或 HTTP 方法判定为 `delete`/`remove` 或 `cancel`/`invalid`/`close`/`unaudited`（含 HTTP `DELETE`）的接口，以及页面 `clickRowButton` 的 `删除`/`取消`/`作废`/`关闭` 按钮，必须在参数中显式给出目标 ID/编码，且目标必须属于**本条用例自己通过 API 新建并登记**的对象（跨用例共享账本已隔离为每条用例独立账本）。复用已有对象（`reused`）、环境已有对象、无目标参数一律拒绝并报 `OWNERSHIP_CHECK_FAILED` / `TERMINAL_TARGET_REQUIRED`；需要删除验证时优先自己调 API 造一条再删。
+   - **先查后造 `reuseOrCreate`**：非破坏性基础资料/前置数据优先使用：
+     ```json
+     {
+       "alias": "warehouse",
+       "reuseOrCreate": {
+         "lookup": {"method": "POST", "path": "/api/warehouse/page", "body": {"pageNum": 1, "pageSize": 20}},
+         "where": {"warehouseCode": "{{objectKey}}"},
+         "create": {"method": "POST", "path": "/api/warehouse/add", "body": {"warehouseCode": "{{objectKey}}", "warehouseName": "{{objectKey}}"}}
+       }
+     }
+     ```
+     `lookup` 查询成功且记录满足 `where`（按字段相等过滤，支持模板变量）时复用该记录并记 `reusedObjects`（不进入可终结自建账本，且禁止对其执行终结操作）；未命中时才执行 `create` 建单并记 `createdObjects`（若未命中且未配 `create` 才记前置失败）。
+   - **上游递归造数与重试纪律**：缺前置数据时沿业务依赖向**上游**调用 API 制造（例如要库位先造库区、要库区先确认仓库），**不限制递归层数，也不设前置造数总耗时上限**。每条用例的 `fixtures` 阶段不受用例 `timeout` 截断，只受单次 HTTP 请求超时（默认 30s）约束；前置结束后浏览器阶段单独按自身预算计时，后续 `apiAssertions` / `dbAssertions` 不再被前置耗时挤压。
+   - **报错处理不盲目死循环**：同一接口返回业务报错（HTTP 200 但 `success=false` 或 4xx 业务拒绝）时，Nova 可根据报错信息修正参数或补上游数据后，通过补跑机制对同一用例最多重试 **1 次**；runner 自身遇到业务报错不重试。网络超时/连接中断/5xx 属于环境抖动，单次 HTTP 请求原地重发最多 **1 次**（不改参数、不计业务修正次数）。
+   - **断链如实记 `blocked`**：造数链走不通（如必须线下实物扫码、外部真实第三方回调、硬红线账号操作、修正 1 次后仍失败）时记 `blocked`，在 `note` 与 `blockerChain` 写清调了哪个接口、后端具体报错、还缺什么人工条件，绝不伪造数据、绝不写库（`directWrites` 恒为 `0`）。
+   - **禁止写库与 DB 只读兜底标记**：严禁任何数据库写操作。DB 读优先使用 API 查询接口，只有页面与 API 都拿不到所需字段导致用例会阻塞/无法断言时，才允许只读 `SELECT` 兜底，且必须填写 `dbFallbackReason`（说明为什么 API/页面拿不到），执行后在 HTML 和 Markdown 报告中同时打上 **`数据库只读兜底`** 标签并展示原因（列表仍保持 9 列不横向滚动，标签在行内徽标区与详情补充卡片中展示）。
+6. 将计划用例与逐项结果、通过/失败/阻塞/未执行计数、API 创建/复用/保留对象数（`createdObjects`/`reusedObjects`/`retainedObjects`）、`directWrites=0`、只读断言数、`dbFallbackCases`/`retriedCases`、每条用例的 `createdObjects`/`reusedObjects`/`repairAttempts`/`attempts`/`dbFallbackUsed`/`dbFallbackReasons`/`blockerChain`、截图与日志计数、证据目录及 `screenshots`（`TC-evidence/<子目录>/<文件>.png`）写入 `<run-dir>/tc-result.json`，格式见 `references/spec-v6.md` §8.6。
+7. API 准入策略为 `test-env-business-open-nonbusiness-hardline`：`discover-api` 从后端 Controller 自动发现接口并标注 `intent`（`query`/`create`/`action`/`delete`/`cancel`）、`terminal` 与 `corroborated`（后三者仅作信息参考，不作准入门槛），只把命中非业务硬红线或路由模板无法解析（含 `${`/`#{`/`*`）的接口放进 `blocked`。runner 运行期会对每次调用再次独立执行硬红线与终结归属校验（不单纯依赖静态清单），并允许引用未出现在静态发现清单中的 `/api/` 业务路径。前置已执行但断言与预期不符（含阶段四文档与代码行为/文案冲突）记 `failed` 并在 `note` 写明实测值。
 8. 声明式动作除 `goto`/`fill`/`click`/`select`/`wait`/`press`/`snapshot`/`screenshot`/`assertText`/`assertSelector` 外，还支持页面交互与数据校验原语（均编译进 `tc-plan.json` 由执行器统一执行，不得另写独立浏览器脚本）：
    - 页面交互：`fillQueryField`（按查询项 label 填输入框）、`selectQueryOption`（按 label 展开并选 Element Plus 下拉项）、`clickText`（按文本点击，可指定 `scope`）、`clickRowButton`（按 `rowCode` 精确匹配行并点击 `buttonText` 按钮，支持弹窗确认/取消与 toast 捕获）、`clickDialogButton`、`fillDateRange`、`setVar`。
    - 数据提取与断言：`extract`（`mode` 支持 `text`/`texts`/`headers`/`rows`/`rowCells`/`detailRows`/`detailHeaders`/`detailMap`/`formItemMap`/`rowButtons`/`rowButtonClasses`/`sections`/`collapseSections`/`queryLabels`/`queryValues`/`colValues`/`activeTabLabels`/`dropdownOptions`/`paginationTotal`/`toasts`/`toastClasses`/`url`/`value`/`count`/`visibleButtonTexts`/`formLabels` 等）、`assertVar`（Python 侧断言变量，支持 `equals`/`notEquals`/`contains`/`notContains`/`lengthEquals`/`lengthMin`/`lengthMax`/`everyEquals`/`everyContains`/`orderedEquals`/`regex`/`allMatchRegex`/`notEmpty`/`isEmpty`/`numEquals`/`greaterThan`/`greaterOrEqual` 等，可配合 `field` 点路径投影）。
-   - 会话内业务请求：`apiRequest`（在已登录页面上下文 `fetch` 同源接口，自动携带登录态，支持 GET 只读查询、`TC_QUERY_POST_PATHS` 只读分页查询、`TC_BUSINESS_ACTION_PATHS` 业务接口；支持 `query`/`body`、`concurrency` + `requests` 并发、`saveAs` 保存响应、`expectBusinessError` 断言业务拒绝且错误信息非空）。
+   - 会话内业务请求：`apiRequest`（默认在已登录页面上下文 `fetch` 同源接口并自动携带登录态；`PUT`/`DELETE`/`PATCH` 或 `viaPython: true` 走执行器 Python HTTP 客户端并复用登录 token；业务接口不受白名单限制，支持 POST 查询携带 `body`；支持 `query`/`body`、`concurrency` + `requests` 并发、`saveAs` 保存响应、`expectBusinessError` 断言业务拒绝且错误信息非空；仍受非业务硬红线与终结类限自建归属门约束）。
 9. 用例状态与通过率口径：用例级只用 `passed` / `failed` / `blocked` / `not_run`；跑完全部用例即 `execution.tc.status=COMPLETED` 并生成 `tcData`。主通过率保持 `passed / totalCases`（`tcData` 字段契约不变），报告 HTML 与 Markdown 同时并列展示 `passed/failed/blocked/not_run` 原始计数及“已执行通过率 `passed/(passed+failed)`”（分母为 0 显示 `-`），只呈现数据，不输出需求级通过/不通过结论。
+
+10. **AI 诊断后分批补跑（最多修正重跑 1 次）**：首轮 `execute-tc` 完成后，Nova 分析 `tc-result.json` 中 `blocked` 用例的 `note` 与 `blockerChain`。对可以通过改参数或补上游 API 造数解决的阻塞项，修改 `tc-actions.json` 中**对应 `(documentPath, id)` 用例的执行动作**（`fixtures`/`browser`/`apiAssertions`/`dbAssertions` 内容），然后运行：
+    ```powershell
+    python scripts\review_runner.py prepare-tc-plan --run <run-dir> --retry --actions <run-dir>\tc-actions.json --config review.config.json --json
+    python scripts\review_runner.py execute-tc --run <run-dir> --retry-blocked --config review.config.json --json
+    ```
+    规则：只重跑上一轮状态为 `blocked` 且执行动作有变化的用例，其余用例（含已通过 `passed`）原样保留并合并结果；仅改 `note`/`blockedReason` 说明文字不算动作变化，不消耗重试次数。`repairAttempts` 已达 `1` 的用例若再次修改动作要求重跑，会以 `REPAIR_LIMIT_EXCEEDED` 拒绝且**不覆盖上一轮 `tc-result.json`**。补跑的旧计划与旧结果备份存放在 `<run-dir>/logs/`（绝不放进 `evidence/tc/`，以免干扰溯源扫描）。
 
 `manifest.execution.tc.requested=false` 时不校验执行前置、不发现 API、不创建数据、不启动 `ego-browser`，也不生成 `tc-result.json`。
 
