@@ -31,7 +31,7 @@ import sys
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -231,6 +231,9 @@ class BrowserActionContext:
     timeout_ms: int
     evidence_dir: Path
     screenshot_path: Path | None = None
+    app_origin: str = ""
+    web_origin: str = ""
+    auth_token: str = field(default="", repr=False, compare=False)
 
 
 @dataclass
@@ -1205,6 +1208,98 @@ def _origin_tuple(origin: str) -> tuple[str, str, int | None] | None:
     return (parsed.scheme, parsed.hostname.lower(), parsed.port)
 
 
+MOBILE_VIEWPORT = {"width": 390, "height": 844, "deviceScaleFactor": 3}
+DESKTOP_VIEWPORT = {"width": 1600, "height": 900, "deviceScaleFactor": 1}
+MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+)
+DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def _app_origin_match_js(app_origin: str, indent: str = "  ") -> list[str]:
+    raw_app = str(app_origin or "").strip()
+    parsed = urllib.parse.urlparse(raw_app)
+    origin_only = (
+        f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    )
+    path_prefix = (parsed.path or "").rstrip("/")
+    prefix_json = json.dumps(origin_only + path_prefix, ensure_ascii=False)
+    return [
+        f"{indent}const APP_PREFIX = {prefix_json};",
+        f"{indent}const isAppPage = (u) => {{",
+        f"{indent}  if (!APP_PREFIX || !u) return false;",
+        f"{indent}  try {{",
+        f"{indent}    const parsed = new URL(String(u));",
+        f"{indent}    const origin = parsed.origin;",
+        f"{indent}    if (!APP_PREFIX.startsWith(origin)) return false;",
+        f"{indent}    const basePath = APP_PREFIX.slice(origin.length);",
+        f"{indent}    const p = parsed.pathname || '/';",
+        f"{indent}    return !basePath || p === basePath || p.startsWith(basePath + '/');",
+        f"{indent}  }} catch (e) {{ return false; }}",
+        f"{indent}}};",
+    ]
+
+
+def _device_emulation_lines(
+    app_origin: str,
+    *,
+    mode_expr: str,
+) -> list[str]:
+    mobile_json = json.dumps(MOBILE_VIEWPORT)
+    desktop_json = json.dumps(DESKTOP_VIEWPORT)
+    lines: list[str] = _app_origin_match_js(app_origin)
+    indent = "  "
+    lines.append(f"{indent}const modeIsApp = Boolean({mode_expr});")
+    lines.append(f"{indent}if (page.cdp) try {{")
+    inner = indent + "  "
+    lines.extend(
+        [
+            f"{inner}if (modeIsApp) {{",
+            f"{inner}  await page.cdp('Emulation.setDeviceMetricsOverride', {{ ...{mobile_json}, mobile: true, screenWidth: {MOBILE_VIEWPORT['width']}, screenHeight: {MOBILE_VIEWPORT['height']} }});",
+            f"{inner}  await page.cdp('Emulation.setTouchEmulationEnabled', {{ enabled: true, maxTouchPoints: 5 }}).catch(() => null);",
+            f"{inner}  await page.cdp('Emulation.setEmitTouchEventsForMouse', {{ enabled: true, configuration: 'mobile' }}).catch(() => null);",
+            f"{inner}  await page.cdp('Emulation.setUserAgentOverride', {{ userAgent: {json.dumps(MOBILE_USER_AGENT)} }});",
+            f"{inner}}} else {{",
+            f"{inner}  await page.cdp('Emulation.setTouchEmulationEnabled', {{ enabled: false }}).catch(() => null);",
+            f"{inner}  await page.cdp('Emulation.setEmitTouchEventsForMouse', {{ enabled: false }}).catch(() => null);",
+            f"{inner}  await page.cdp('Emulation.setDeviceMetricsOverride', {{ ...{desktop_json}, mobile: false, screenWidth: {DESKTOP_VIEWPORT['width']}, screenHeight: {DESKTOP_VIEWPORT['height']} }});",
+            f"{inner}  await page.cdp('Emulation.setUserAgentOverride', {{ userAgent: {json.dumps(DESKTOP_USER_AGENT)} }});",
+            f"{inner}}}",
+            f"{indent}}} catch (err) {{}}",
+        ]
+    )
+    return lines
+
+
+def _is_mobile_document(document_path: Any) -> bool:
+    parts = [p for p in str(document_path or "").replace("\\", "/").split("/") if p]
+    return len(parts) >= 2 and parts[0] == "docs" and parts[1].startswith("mobile")
+
+
+def is_app_page_url(url: Any, app_origin: Any) -> bool:
+    """Return True when url belongs to the configured app origin and path prefix."""
+    raw_url = str(url or "").strip()
+    raw_app = str(app_origin or "").strip()
+    if not raw_url or not raw_app:
+        return False
+    parsed_url = urllib.parse.urlparse(raw_url)
+    parsed_app = urllib.parse.urlparse(raw_app)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
+        return False
+    url_origin = _origin_tuple(raw_url)
+    app_tuple = _origin_tuple(raw_app)
+    if url_origin is None or app_tuple is None or url_origin != app_tuple:
+        return False
+    app_prefix = parsed_app.path.rstrip("/") or ""
+    if not app_prefix:
+        return True
+    return parsed_url.path == app_prefix or parsed_url.path.startswith(app_prefix + "/")
+
+
 def _plan_requires_app(plan: Mapping[str, Any]) -> bool:
     for doc in plan.get("documents") or []:
         if isinstance(doc, Mapping):
@@ -1299,6 +1394,7 @@ def normalize_browser_action(
     variables: Mapping[str, Any],
     timeout_ms: int,
     screenshot_path: Path | None = None,
+    default_origin: str = "web",
 ) -> dict[str, Any]:
     validate_browser_action(action)
     kind = _canonical_action_type(action.get("type") or action.get("action"))
@@ -1310,6 +1406,8 @@ def normalize_browser_action(
             url_action["url"] = resolve_templates(action["url"], variables)
         if isinstance(action.get("path"), str):
             url_action["path"] = resolve_templates(action["path"], variables)
+        if not str(url_action.get("origin") or "").strip():
+            url_action["origin"] = "app" if default_origin == "app" else "web"
         normalized["url"] = resolve_browser_url(url_action, environment)
         normalized["timeout"] = _timeout_ms(action, timeout_ms)
     elif kind == "fill":
@@ -2831,11 +2929,11 @@ const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRec
 document.querySelectorAll('[data-rv6-btn]').forEach((el) => el.removeAttribute('data-rv6-btn'));
 const scope = act.scope ? document.querySelector(act.scope) : document;
 if (!scope) return { ok: false, error: 'CLICK_SCOPE_NOT_FOUND: ' + act.scope };
-const buttons = Array.from(scope.querySelectorAll('button, .el-button')).filter(isVis);
+const buttons = Array.from(scope.querySelectorAll('button, .el-button, uni-button, u-button, up-button, .u-button')).filter(isVis).filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el) && (other.matches('button, uni-button, u-button, up-button, .el-button, .u-button')) && String(other.innerText || '').trim() === String(el.innerText || '').trim()));
 const want = String(act.text || '').trim();
 const hit = buttons.find((b) => String(b.innerText || b.textContent || '').trim() === want) || buttons.find((b) => String(b.innerText || b.textContent || '').replace(/\s+/g, '') === want);
 if (!hit) return { ok: false, error: 'BUTTON_NOT_FOUND: ' + want, visibleButtons: buttons.map((b) => String(b.innerText || '').trim()) };
-if (hit.disabled || hit.classList.contains('is-disabled')) return { ok: false, error: 'BUTTON_DISABLED: ' + want };
+if (hit.disabled || hit.classList.contains('is-disabled') || hit.classList.contains('u-button--disabled') || hit.getAttribute('disabled') === 'true') return { ok: false, error: 'BUTTON_DISABLED: ' + want };
 hit.setAttribute('data-rv6-btn', '1');
 return { ok: true, marked: true, text: want };
 """
@@ -3176,8 +3274,14 @@ if (rawTok) {
     else if (typeof p === 'string') token = p;
   } catch (e) { token = String(rawTok).replace(/^"|"$/g, ''); }
 }
+if (!token && act.authToken) token = String(act.authToken);
 const buildUrl = (path, query) => {
   let u = String(path || '');
+  if (u.startsWith('/') && act.webOrigin) {
+    try {
+      if (window.location.origin !== new URL(String(act.webOrigin)).origin) u = String(act.webOrigin).replace(/\/+$/, '') + u;
+    } catch (e) {}
+  }
   if (query && typeof query === 'object') {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) { if (v !== undefined && v !== null) sp.append(k, String(v)); }
@@ -3254,15 +3358,21 @@ def build_ego_browser_script(
     *,
     timeout_ms: int,
     profile_id: str,
+    app_origin: str = "",
+    web_origin: str = "",
+    app_auth_token: str = "",
 ) -> str:
     session_json = json.dumps(session, ensure_ascii=False)
     profile_json = json.dumps(profile_id, ensure_ascii=False)
     action_json = json.dumps(action, ensure_ascii=False)
+    app_token_json = json.dumps(str(app_auth_token or ""))
+    web_origin_json = json.dumps(str(web_origin or ""))
     kind = str(action.get("type"))
     lines = [
         f"const SESSION = {session_json};",
         f"const PROFILE_ID = {profile_json};",
         f"const ACTION = {action_json};",
+        f"const APP_AUTH_TOKEN = {app_token_json};",
         "if (!PROFILE_ID) { throw new Error('BROWSER_PROFILE_REQUIRED'); }",
         "const availableProfiles = await profiles();",
         "const selectedProfile = availableProfiles.find((entry) => entry && entry.id === PROFILE_ID);",
@@ -3283,179 +3393,207 @@ def build_ego_browser_script(
         "try {",
     ]
     if kind == "goto":
+        lines.extend(_device_emulation_lines(app_origin, mode_expr="isAppPage(ACTION.url)"))
         lines.append("  await page.goto(ACTION.url, { timeout: ACTION.timeout });")
+        lines.append("  await page.waitForLoadState('domcontentloaded', { timeout: Math.min(10000, ACTION.timeout) }).catch(() => null);")
+        lines.append("  if (modeIsApp && APP_AUTH_TOKEN) {")
+        lines.append("    const syncAppSessionAndReload = async () => {")
+        lines.append("      await page.evaluate((tok) => {")
+        lines.append("        localStorage.setItem('token', JSON.stringify({ token: tok, loginType: 'password' }));")
+        lines.append("        localStorage.removeItem('authRedirect');")
+        lines.append("      }, APP_AUTH_TOKEN).catch(() => null);")
+        lines.append("      await page.goto(ACTION.url, { timeout: ACTION.timeout }).catch(() => null);")
+        lines.append("      const reloaded = page.cdp ? await page.cdp('Page.reload', { ignoreCache: true }).then(() => true).catch(() => false) : false;")
+        lines.append("      if (!reloaded) {")
+        lines.append("        await page.goto('about:blank', { timeout: ACTION.timeout }).catch(() => null);")
+        lines.append("        await page.goto(ACTION.url, { timeout: ACTION.timeout }).catch(() => null);")
+        lines.append("      }")
+        lines.append("      await page.waitForLoadState('domcontentloaded', { timeout: Math.min(10000, ACTION.timeout) }).catch(() => null);")
+        lines.append("      await new Promise((r) => setTimeout(r, 800));")
+        lines.append("    };")
+        lines.append("    await syncAppSessionAndReload();")
+        lines.append("    const landedUrl = String(await page.url() || '');")
+        lines.append("    if (landedUrl.indexOf('/pages/login') >= 0 || landedUrl.indexOf('pages/startup') >= 0) {")
+        lines.append("      await syncAppSessionAndReload();")
+        lines.append("    }")
+        lines.append("  }")
         lines.append("  result = { ok: true, url: await page.url() };")
     elif kind == "fill":
+        lines.extend(_device_emulation_lines(app_origin, mode_expr="isAppPage(String(await page.url() || ''))"))
         lines.append(
             "  await page.fill(ACTION.target, ACTION.value, { timeout: ACTION.timeout });"
         )
         lines.append("  result = { ok: true };")
-    elif kind == "click":
-        lines.append("  await page.click(ACTION.target, { timeout: ACTION.timeout });")
-        lines.append("  result = { ok: true };")
-    elif kind == "select":
-        lines.extend(_EGO_SELECT_LINES)
-    elif kind == "wait":
-        if "ms" in action:
+    else:
+        lines.extend(_device_emulation_lines(app_origin, mode_expr="isAppPage(String(await page.url() || ''))"))
+        if kind == "click":
+            lines.append("  await page.click(ACTION.target, { timeout: ACTION.timeout });")
+            lines.append("  result = { ok: true };")
+        elif kind == "select":
+            lines.extend(_EGO_SELECT_LINES)
+        elif kind == "wait":
+            if "ms" in action:
+                lines.append(
+                    "  await new Promise((resolve) => setTimeout(resolve, ACTION.ms));"
+                )
+            elif "url" in action:
+                lines.append(
+                    "  await page.waitForURL(ACTION.url, { timeout: ACTION.timeout });"
+                )
+            else:
+                lines.append(
+                    '  await page.waitForSelector(ACTION.target, { state: ACTION.state || "visible", timeout: ACTION.timeout });'
+                )
+            lines.append("  result = { ok: true };")
+        elif kind == "press":
+            lines.append("  if (ACTION.target) {")
             lines.append(
-                "  await new Promise((resolve) => setTimeout(resolve, ACTION.ms));"
+                "    await page.press(ACTION.target, ACTION.key, { timeout: ACTION.timeout });"
             )
-        elif "url" in action:
+            lines.append("  } else {")
+            lines.append("    await page.keyboard.press(ACTION.key);")
+            lines.append("  }")
+            lines.append("  result = { ok: true };")
+        elif kind == "snapshot":
             lines.append(
-                "  await page.waitForURL(ACTION.url, { timeout: ACTION.timeout });"
+                '  const snapshot = ACTION.scope === "full_page" ? await page.snapshot({ scope: "full_page" }) : await page.snapshot();'
             )
-        else:
+            lines.append("  result = { ok: true, snapshot: String(snapshot) };")
+        elif kind == "screenshot":
+            lines.append(
+                "  const shotPath = await page.screenshot({ path: ACTION.path, fullPage: ACTION.fullPage === true });"
+            )
+            lines.append("  result = { ok: true, path: shotPath || ACTION.path };")
+        elif kind == "assertText":
+            lines.extend(
+                [
+                    "  await new Promise((resolve) => setTimeout(resolve, Math.min(300, ACTION.timeout)));",
+                    "  const actual = await page.evaluate((selector) => {",
+                    "    const element = selector ? document.querySelector(selector) : document.body;",
+                    '    return element ? String(element.innerText || element.textContent || "") : "";',
+                    "  }, ACTION.target || null);",
+                    "  let ok = true;",
+                    "  const failures = [];",
+                    "  if (ACTION.contains !== undefined && !actual.includes(ACTION.contains)) { ok = false; failures.push('missing contains'); }",
+                    "  if (ACTION.equals !== undefined && actual !== ACTION.equals) { ok = false; failures.push('equals mismatch'); }",
+                    "  if (ACTION.notContains !== undefined && actual.includes(ACTION.notContains)) { ok = false; failures.push('forbidden text present'); }",
+                    "  result = { ok, actual, error: ok ? undefined : failures.join('; ') };",
+                ]
+            )
+        elif kind == "assertSelector":
             lines.append(
                 '  await page.waitForSelector(ACTION.target, { state: ACTION.state || "visible", timeout: ACTION.timeout });'
             )
-        lines.append("  result = { ok: true };")
-    elif kind == "press":
-        lines.append("  if (ACTION.target) {")
-        lines.append(
-            "    await page.press(ACTION.target, ACTION.key, { timeout: ACTION.timeout });"
-        )
-        lines.append("  } else {")
-        lines.append("    await page.keyboard.press(ACTION.key);")
-        lines.append("  }")
-        lines.append("  result = { ok: true };")
-    elif kind == "snapshot":
-        lines.append(
-            '  const snapshot = ACTION.scope === "full_page" ? await page.snapshot({ scope: "full_page" }) : await page.snapshot();'
-        )
-        lines.append("  result = { ok: true, snapshot: String(snapshot) };")
-    elif kind == "screenshot":
-        lines.append(
-            "  const shotPath = await page.screenshot({ path: ACTION.path, fullPage: ACTION.fullPage === true });"
-        )
-        lines.append("  result = { ok: true, path: shotPath || ACTION.path };")
-    elif kind == "assertText":
-        lines.extend(
-            [
-                "  await new Promise((resolve) => setTimeout(resolve, Math.min(300, ACTION.timeout)));",
-                "  const actual = await page.evaluate((selector) => {",
-                "    const element = selector ? document.querySelector(selector) : document.body;",
-                '    return element ? String(element.innerText || element.textContent || "") : "";',
-                "  }, ACTION.target || null);",
-                "  let ok = true;",
-                "  const failures = [];",
-                "  if (ACTION.contains !== undefined && !actual.includes(ACTION.contains)) { ok = false; failures.push('missing contains'); }",
-                "  if (ACTION.equals !== undefined && actual !== ACTION.equals) { ok = false; failures.push('equals mismatch'); }",
-                "  if (ACTION.notContains !== undefined && actual.includes(ACTION.notContains)) { ok = false; failures.push('forbidden text present'); }",
-                "  result = { ok, actual, error: ok ? undefined : failures.join('; ') };",
-            ]
-        )
-    elif kind == "assertSelector":
-        lines.append(
-            '  await page.waitForSelector(ACTION.target, { state: ACTION.state || "visible", timeout: ACTION.timeout });'
-        )
-        lines.append("  result = { ok: true, matched: 1 };")
-    elif kind == "fillQueryField":
-        lines.append(
-            "  result = await page.evaluate(async (act) => {"
-        )
-        lines.extend(_js_indented(_EGO_FILL_QUERY_FIELD_JS))
-        lines.append("  }, ACTION);")
-    elif kind == "selectQueryOption":
-        lines.extend(_ego_select_option_lines("ACTION", "ACTION.timeout"))
-    elif kind == "clickText":
-        lines.append("  const markRes = await page.evaluate((act) => {")
-        lines.extend(_js_indented(_EGO_CLICK_TEXT_JS))
-        lines.append("  }, ACTION);")
-        lines.append("  if (!markRes.ok) {")
-        lines.append("    result = markRes;")
-        lines.append("  } else {")
-        lines.append('    await page.click(\'css=[data-rv6-btn="1"]\', { timeout: ACTION.timeout });')
-        lines.append("    await new Promise((r) => setTimeout(r, 400));")
-        lines.append("    result = { ok: true, clicked: markRes.text, url: await page.url() };")
-        lines.append("  }")
-    elif kind == "clickDialogButton":
-        lines.append("  const markDlg = await page.evaluate((btnText) => {")
-        lines.append("    document.querySelectorAll('[data-rv6-dlgbtn]').forEach((el) => el.removeAttribute('data-rv6-dlgbtn'));")
-        lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
-        lines.append("    const boxes = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).filter(isVis);")
-        lines.append("    const box = boxes[boxes.length - 1];")
-        lines.append("    if (!box) return { ok: false, error: 'DIALOG_NOT_FOUND' };")
-        lines.append("    const want = String(btnText || '').trim();")
-        lines.append("    const btns = Array.from(box.querySelectorAll('button')).filter(isVis);")
-        lines.append("    const btn = btns.find((b) => String(b.innerText || b.textContent || '').trim() === want) || (want === '确认' ? btns.find((b) => /^(确定|确认|是)/.test(String(b.innerText || '').trim())) : null);")
-        lines.append("    if (!btn) return { ok: false, error: 'DIALOG_BUTTON_NOT_FOUND: ' + want, buttons: btns.map((b) => String(b.innerText || '').trim()) };")
-        lines.append("    window.__rv6DlgToasts = [];")
-        lines.append("    window.__rv6DlgObserver && window.__rv6DlgObserver.disconnect();")
-        lines.append("    window.__rv6DlgObserver = new MutationObserver(() => {")
-        lines.append("      for (const el of Array.from(document.querySelectorAll('.el-message'))) {")
-        lines.append("        const t = String(el.innerText || el.textContent || '').trim();")
-        lines.append("        if (t && !window.__rv6DlgToasts.some((x) => x.text === t)) window.__rv6DlgToasts.push({ text: t, className: String(el.className || '') });")
-        lines.append("      }")
-        lines.append("    });")
-        lines.append("    window.__rv6DlgObserver.observe(document.body, { childList: true, subtree: true, characterData: true });")
-        lines.append("    btn.setAttribute('data-rv6-dlgbtn', '1');")
-        lines.append("    return { ok: true, marked: true, buttonText: String(btn.innerText || '').trim() };")
-        lines.append("  }, ACTION.buttonText);")
-        lines.append("  if (!markDlg.ok) {")
-        lines.append("    result = markDlg;")
-        lines.append("  } else {")
-        lines.append('    await page.click(\'css=[data-rv6-dlgbtn="1"]\', { timeout: ACTION.timeout });')
-        lines.append("    await new Promise((r) => setTimeout(r, 1800));")
-        lines.append("    const afterDlg = await page.evaluate(() => {")
-        lines.append("      if (window.__rv6DlgObserver) window.__rv6DlgObserver.disconnect();")
-        lines.append("      const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
-        lines.append("      const msgs = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((el) => ({ text: String(el.innerText || '').trim(), className: String(el.className || '') }));")
-        lines.append("      for (const m of msgs) { if (!(window.__rv6DlgToasts || []).some((x) => x.text === m.text)) (window.__rv6DlgToasts = window.__rv6DlgToasts || []).push(m); }")
-        lines.append("      const details = window.__rv6DlgToasts || [];")
-        lines.append("      const stillOpen = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).some(isVis);")
-        lines.append("      return { ok: true, toasts: details.map((x) => x.text), toastDetails: details, dialogStillOpen: stillOpen };")
-        lines.append("    });")
-        lines.append("    result = { ...markDlg, ...afterDlg };")
-        lines.append("  }")
-    elif kind == "setVar":
-        lines.append("  result = { ok: true, handledInPython: true };")
-    elif kind == "fillDateRange":
-        lines.append("  const drPrep = await page.evaluate((act) => {")
-        lines.append("    document.querySelectorAll('[data-rv6-dr]').forEach((el) => el.removeAttribute('data-rv6-dr'));")
-        lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
-        lines.append("    const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\\s+/g, '').trim();")
-        lines.append("    const scope = document.querySelector('.query-search') || document;")
-        lines.append("    const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));")
-        lines.append("    const hit = items.find((it) => { const l = it.querySelector('label'); return l && clean(l.innerText || l.textContent) === clean(act.label); });")
-        lines.append("    if (!hit) return { ok: false, error: 'QUERY_FIELD_NOT_FOUND: ' + act.label };")
-        lines.append("    const inputs = Array.from(hit.querySelectorAll('input')).filter(isVis);")
-        lines.append("    if (inputs.length < 2) return { ok: false, error: 'DATE_RANGE_INPUTS_NOT_FOUND' };")
-        lines.append("    inputs[0].setAttribute('data-rv6-dr', '0');")
-        lines.append("    inputs[1].setAttribute('data-rv6-dr', '1');")
-        lines.append("    return { ok: true };")
-        lines.append("  }, ACTION);")
-        lines.append("  if (!drPrep.ok) {")
-        lines.append("    result = drPrep;")
-        lines.append("  } else {")
-        lines.append('    await page.click(\'css=[data-rv6-dr="0"]\', { timeout: ACTION.timeout }).catch(() => null);')
-        lines.append('    await page.fill(\'css=[data-rv6-dr="0"]\', ACTION.value[0], { timeout: ACTION.timeout });')
-        lines.append('    await page.fill(\'css=[data-rv6-dr="1"]\', ACTION.value[1], { timeout: ACTION.timeout });')
-        lines.append('    await page.keyboard.press("Enter");')
-        lines.append("    await new Promise((r) => setTimeout(r, 400));")
-        lines.append('    await page.keyboard.press("Escape").catch(() => null);')
-        lines.append("    await new Promise((r) => setTimeout(r, 200));")
-        lines.append("    result = { ok: true, value: ACTION.value };")
-        lines.append("  }")
-    elif kind == "clickRowButton":
-        lines.append(
-            "  result = await page.evaluate(async (act) => {"
-        )
-        lines.extend(_js_indented(_EGO_CLICK_ROW_BUTTON_JS))
-        lines.append("  }, ACTION);")
-    elif kind == "extract":
-        lines.append(
-            "  result = await page.evaluate((act) => {"
-        )
-        lines.extend(_js_indented(_EGO_EXTRACT_JS))
-        lines.append("  }, ACTION);")
-    elif kind == "apiRequest":
-        lines.append(
-            "  result = await page.evaluate(async (act) => {"
-        )
-        lines.extend(_js_indented(_EGO_API_REQUEST_JS))
-        lines.append("  }, ACTION);")
-    else:
-        raise PlanValidationError(f"不支持的浏览器动作: {kind}")
+            lines.append("  result = { ok: true, matched: 1 };")
+        elif kind == "fillQueryField":
+            lines.append(
+                "  result = await page.evaluate(async (act) => {"
+            )
+            lines.extend(_js_indented(_EGO_FILL_QUERY_FIELD_JS))
+            lines.append("  }, ACTION);")
+        elif kind == "selectQueryOption":
+            lines.extend(_ego_select_option_lines("ACTION", "ACTION.timeout"))
+        elif kind == "clickText":
+            lines.append("  const markRes = await page.evaluate((act) => {")
+            lines.extend(_js_indented(_EGO_CLICK_TEXT_JS))
+            lines.append("  }, ACTION);")
+            lines.append("  if (!markRes.ok) {")
+            lines.append("    result = markRes;")
+            lines.append("  } else {")
+            lines.append('    await page.click(\'css=[data-rv6-btn="1"]\', { timeout: ACTION.timeout });')
+            lines.append("    await new Promise((r) => setTimeout(r, 400));")
+            lines.append("    result = { ok: true, clicked: markRes.text, url: await page.url() };")
+            lines.append("  }")
+        elif kind == "clickDialogButton":
+            lines.append("  const markDlg = await page.evaluate((btnText) => {")
+            lines.append("    document.querySelectorAll('[data-rv6-dlgbtn]').forEach((el) => el.removeAttribute('data-rv6-dlgbtn'));")
+            lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+            lines.append("    const boxes = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).filter(isVis);")
+            lines.append("    const box = boxes[boxes.length - 1];")
+            lines.append("    if (!box) return { ok: false, error: 'DIALOG_NOT_FOUND' };")
+            lines.append("    const want = String(btnText || '').trim();")
+            lines.append("    const btns = Array.from(box.querySelectorAll('button')).filter(isVis);")
+            lines.append("    const btn = btns.find((b) => String(b.innerText || b.textContent || '').trim() === want) || (want === '确认' ? btns.find((b) => /^(确定|确认|是)/.test(String(b.innerText || '').trim())) : null);")
+            lines.append("    if (!btn) return { ok: false, error: 'DIALOG_BUTTON_NOT_FOUND: ' + want, buttons: btns.map((b) => String(b.innerText || '').trim()) };")
+            lines.append("    window.__rv6DlgToasts = [];")
+            lines.append("    window.__rv6DlgObserver && window.__rv6DlgObserver.disconnect();")
+            lines.append("    window.__rv6DlgObserver = new MutationObserver(() => {")
+            lines.append("      for (const el of Array.from(document.querySelectorAll('.el-message'))) {")
+            lines.append("        const t = String(el.innerText || el.textContent || '').trim();")
+            lines.append("        if (t && !window.__rv6DlgToasts.some((x) => x.text === t)) window.__rv6DlgToasts.push({ text: t, className: String(el.className || '') });")
+            lines.append("      }")
+            lines.append("    });")
+            lines.append("    window.__rv6DlgObserver.observe(document.body, { childList: true, subtree: true, characterData: true });")
+            lines.append("    btn.setAttribute('data-rv6-dlgbtn', '1');")
+            lines.append("    return { ok: true, marked: true, buttonText: String(btn.innerText || '').trim() };")
+            lines.append("  }, ACTION.buttonText);")
+            lines.append("  if (!markDlg.ok) {")
+            lines.append("    result = markDlg;")
+            lines.append("  } else {")
+            lines.append('    await page.click(\'css=[data-rv6-dlgbtn="1"]\', { timeout: ACTION.timeout });')
+            lines.append("    await new Promise((r) => setTimeout(r, 1800));")
+            lines.append("    const afterDlg = await page.evaluate(() => {")
+            lines.append("      if (window.__rv6DlgObserver) window.__rv6DlgObserver.disconnect();")
+            lines.append("      const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+            lines.append("      const msgs = Array.from(document.querySelectorAll('.el-message')).filter(isVis).map((el) => ({ text: String(el.innerText || '').trim(), className: String(el.className || '') }));")
+            lines.append("      for (const m of msgs) { if (!(window.__rv6DlgToasts || []).some((x) => x.text === m.text)) (window.__rv6DlgToasts = window.__rv6DlgToasts || []).push(m); }")
+            lines.append("      const details = window.__rv6DlgToasts || [];")
+            lines.append("      const stillOpen = Array.from(document.querySelectorAll('.el-message-box, .el-dialog')).some(isVis);")
+            lines.append("      return { ok: true, toasts: details.map((x) => x.text), toastDetails: details, dialogStillOpen: stillOpen };")
+            lines.append("    });")
+            lines.append("    result = { ...markDlg, ...afterDlg };")
+            lines.append("  }")
+        elif kind == "setVar":
+            lines.append("  result = { ok: true, handledInPython: true };")
+        elif kind == "fillDateRange":
+            lines.append("  const drPrep = await page.evaluate((act) => {")
+            lines.append("    document.querySelectorAll('[data-rv6-dr]').forEach((el) => el.removeAttribute('data-rv6-dr'));")
+            lines.append("    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };")
+            lines.append("    const clean = (s) => String(s || '').replace(/[：:]/g, '').replace(/\\s+/g, '').trim();")
+            lines.append("    const scope = document.querySelector('.query-search') || document;")
+            lines.append("    const items = Array.from(scope.querySelectorAll('.info, .el-form-item')).filter(isVis).filter((el) => !el.closest('.btn-box'));")
+            lines.append("    const hit = items.find((it) => { const l = it.querySelector('label'); return l && clean(l.innerText || l.textContent) === clean(act.label); });")
+            lines.append("    if (!hit) return { ok: false, error: 'QUERY_FIELD_NOT_FOUND: ' + act.label };")
+            lines.append("    const inputs = Array.from(hit.querySelectorAll('input')).filter(isVis);")
+            lines.append("    if (inputs.length < 2) return { ok: false, error: 'DATE_RANGE_INPUTS_NOT_FOUND' };")
+            lines.append("    inputs[0].setAttribute('data-rv6-dr', '0');")
+            lines.append("    inputs[1].setAttribute('data-rv6-dr', '1');")
+            lines.append("    return { ok: true };")
+            lines.append("  }, ACTION);")
+            lines.append("  if (!drPrep.ok) {")
+            lines.append("    result = drPrep;")
+            lines.append("  } else {")
+            lines.append('    await page.click(\'css=[data-rv6-dr="0"]\', { timeout: ACTION.timeout }).catch(() => null);')
+            lines.append('    await page.fill(\'css=[data-rv6-dr="0"]\', ACTION.value[0], { timeout: ACTION.timeout });')
+            lines.append('    await page.fill(\'css=[data-rv6-dr="1"]\', ACTION.value[1], { timeout: ACTION.timeout });')
+            lines.append('    await page.keyboard.press("Enter");')
+            lines.append("    await new Promise((r) => setTimeout(r, 400));")
+            lines.append('    await page.keyboard.press("Escape").catch(() => null);')
+            lines.append("    await new Promise((r) => setTimeout(r, 200));")
+            lines.append("    result = { ok: true, value: ACTION.value };")
+            lines.append("  }")
+        elif kind == "clickRowButton":
+            lines.append(
+                "  result = await page.evaluate(async (act) => {"
+            )
+            lines.extend(_js_indented(_EGO_CLICK_ROW_BUTTON_JS))
+            lines.append("  }, ACTION);")
+        elif kind == "extract":
+            lines.append(
+                "  result = await page.evaluate((act) => {"
+            )
+            lines.extend(_js_indented(_EGO_EXTRACT_JS))
+            lines.append("  }, ACTION);")
+        elif kind == "apiRequest":
+            lines.append(
+                "  result = await page.evaluate(async (act) => {"
+            )
+            lines.extend(_js_indented(_EGO_API_REQUEST_JS))
+            lines.append(
+                f"  }}, {{ ...ACTION, authToken: ACTION.authToken || APP_AUTH_TOKEN, webOrigin: {web_origin_json} }});"
+            )
+        else:
+            raise PlanValidationError(f"不支持的浏览器动作: {kind}")
     lines.extend(
         [
             "} catch (error) {",
@@ -3776,6 +3914,9 @@ class EgoBrowserCommandAdapter(BrowserCommandAdapter):
                 action,
                 timeout_ms=context.timeout_ms,
                 profile_id=self.profile_id,
+                app_origin=context.app_origin,
+                web_origin=context.web_origin,
+                app_auth_token=context.auth_token,
             )
             completed = self._run_ego_script(
                 script,
@@ -3804,11 +3945,13 @@ class EgoBrowserCommandAdapter(BrowserCommandAdapter):
                 timeout_seconds=timeout_seconds,
                 input_text=json.dumps(request_payload, ensure_ascii=False),
             )
-        return _parse_marker_response(
-            completed.stdout or "",
-            completed.stderr or "",
-            completed.returncode,
-        )
+        secret = str(context.auth_token or "")
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if secret:
+            stdout = stdout.replace(secret, "[REDACTED]")
+            stderr = stderr.replace(secret, "[REDACTED]")
+        return _parse_marker_response(stdout, stderr, completed.returncode)
 
 
 def _terminate_process_tree(process: subprocess.Popen[Any]) -> None:
@@ -4798,6 +4941,7 @@ def _execute_case(
     if browser_actions:
         case_dir.mkdir(parents=True, exist_ok=True)
         screenshot_dir.mkdir(parents=True, exist_ok=True)
+        case_on_app_page = _is_mobile_document(document_path)
         for step, raw_action in enumerate(browser_actions, 1):
             remaining_ms = int((case_deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
@@ -4813,12 +4957,19 @@ def _execute_case(
                 screenshot_path.parent.mkdir(parents=True, exist_ok=True)
                 screenshot_path.unlink(missing_ok=True)
             try:
+                doc_default_origin = (
+                    "app"
+                    if str(raw_action.get("origin") or "").strip().lower() not in {"web", "app"}
+                    and _is_mobile_document(document_path)
+                    else ""
+                )
                 normalized = normalize_browser_action(
                     raw_action,
                     environment=environment,
                     variables=variables,
                     timeout_ms=min(remaining_ms, 60000),
                     screenshot_path=screenshot_path,
+                    default_origin=doc_default_origin or "web",
                 )
             except TemplateResolutionError as exc:
                 logs["browser"].append({"step": step, "skipped": True, "error": str(exc), "rawType": kind})
@@ -4841,6 +4992,17 @@ def _execute_case(
                 timeout_ms=max(2000, min(remaining_ms, 90000)),
                 evidence_dir=case_dir,
                 screenshot_path=screenshot_path,
+                app_origin=environment.app_origin,
+                    web_origin=environment.web_origin,
+                auth_token=(
+                        ensure_auth()[0]
+                        if (
+                            kind == "goto"
+                            and is_app_page_url(normalized.get("url"), environment.app_origin)
+                        )
+                        or (kind == "apiRequest" and case_on_app_page)
+                    else ""
+                ),
             )
             screenshot_logical_path = ""
             log_action = normalized
@@ -4931,6 +5093,11 @@ def _execute_case(
                 continue
             response = dict(response)
             output_text = response.pop("_output", None)
+            if kind == "goto" and response.get("ok") is not False:
+                case_on_app_page = is_app_page_url(
+                    response.get("url") or normalized.get("url"),
+                    environment.app_origin,
+                )
             if output_text:
                 logs["browser"].append({"step": step, "output": str(output_text)})
             response_for_log = response

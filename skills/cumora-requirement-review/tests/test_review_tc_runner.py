@@ -3179,6 +3179,301 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             self.assertFalse(process_alive(child_pid))
 
 
+class MobileEmulationAndSessionTests(unittest.TestCase):
+    def test_is_app_page_url_boundaries(self) -> None:
+        app_origin = "https://apptest.irecircle.com/mobile/#"
+        self.assertTrue(
+            tc_runner.is_app_page_url(
+                "https://apptest.irecircle.com/mobile/#/pages/workbench/index",
+                app_origin,
+            )
+        )
+        self.assertTrue(
+            tc_runner.is_app_page_url("https://apptest.irecircle.com/mobile/", app_origin)
+        )
+        for url in (
+            "https://apptest.irecircle.com/mobilex/#/pages/workbench/index",
+            "https://apptest.irecircle.com/#/pages/workbench/index",
+            "https://test.irecircle.com/mobile/#/pages/workbench/index",
+            "",
+            None,
+        ):
+            self.assertFalse(tc_runner.is_app_page_url(url, app_origin), url)
+        self.assertFalse(
+            tc_runner.is_app_page_url("https://apptest.irecircle.com/mobile/#/a", "")
+        )
+
+    def test_normalize_goto_default_origin_app_and_explicit_web_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            env = tc_env_environment_with_mobile_base(Path(temp))
+            app_action = tc_runner.normalize_browser_action(
+                {"type": "goto", "path": "/pages/workbench/index"},
+                environment=env,
+                variables={},
+                timeout_ms=5000,
+                default_origin="app",
+            )
+            self.assertEqual(
+                app_action["url"],
+                "https://apptest.example.com/mobile/#/pages/workbench/index",
+            )
+            web_action = tc_runner.normalize_browser_action(
+                {"type": "goto", "path": "/pages/workbench/index", "origin": "web"},
+                environment=env,
+                variables={},
+                timeout_ms=5000,
+                default_origin="app",
+            )
+            self.assertEqual(
+                web_action["url"], "https://test.example.com/pages/workbench/index"
+            )
+            default_web = tc_runner.normalize_browser_action(
+                {"type": "goto", "path": "/warehouse"},
+                environment=env,
+                variables={},
+                timeout_ms=5000,
+            )
+            self.assertEqual(default_web["url"], "https://test.example.com/warehouse")
+
+    def test_mobile_ego_scripts_emulation_and_token_hygiene(self) -> None:
+        app_origin = "https://apptest.irecircle.com/mobile/#"
+        web_origin = "https://test.irecircle.com"
+        secret = "unit-test-app-token-secret"
+        app_script = tc_runner.build_ego_browser_script(
+            "sess",
+            {"type": "goto", "url": app_origin + "/pages/workbench/index", "timeout": 5000},
+            timeout_ms=5000,
+            profile_id="prof-1",
+            app_origin=app_origin,
+            web_origin=web_origin,
+            app_auth_token=secret,
+        )
+        self.assertIn("Emulation.setDeviceMetricsOverride", app_script)
+        self.assertIn("mobile: true", app_script)
+        self.assertIn("Emulation.setTouchEmulationEnabled", app_script)
+        self.assertIn("Emulation.setUserAgentOverride", app_script)
+        self.assertIn("localStorage.setItem('token'", app_script)
+        self.assertIn("Page.reload", app_script)
+        self.assertEqual(app_script.count("const APP_PREFIX ="), 1)
+        self.assertIn(secret, app_script)
+
+        other_actions = [
+            {"type": "goto", "url": web_origin + "/warehouse", "timeout": 5000},
+            {"type": "click", "target": ".save", "timeout": 5000},
+            {"type": "fill", "target": "input", "value": "x", "timeout": 5000},
+            {
+                "type": "assertText",
+                "target": "body",
+                "contains": "ok",
+                "timeout": 5000,
+            },
+            {
+                "type": "apiRequest",
+                "method": "POST",
+                "path": "/api/warehouse/list",
+                "timeout": 5000,
+            },
+            {"type": "clickText", "text": "新增", "timeout": 5000},
+        ]
+        scripts = [app_script]
+        for action in other_actions:
+            script = tc_runner.build_ego_browser_script(
+                "sess",
+                action,
+                timeout_ms=5000,
+                profile_id="prof-1",
+                app_origin=app_origin,
+                web_origin=web_origin,
+                app_auth_token="",
+            )
+            self.assertNotIn(secret, script)
+            self.assertEqual(script.count("const APP_PREFIX ="), 1)
+            self.assertIn("Emulation.setDeviceMetricsOverride", script)
+            scripts.append(script)
+        self.assertIn("uni-button", scripts[-1])
+        self.assertIn(".u-button", scripts[-1])
+        self.assertIn("webOrigin", scripts[-2])
+
+        context = tc_runner.BrowserActionContext(
+            session="sess",
+            run_id=RUN_ID,
+            case_id="TC-001",
+            step=1,
+            timeout_ms=5000,
+            evidence_dir=Path("C:/temp/evidence"),
+            auth_token=secret,
+        )
+        self.assertNotIn(secret, repr(context))
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        for index, script in enumerate(scripts):
+            completed = subprocess.run(
+                [node, "--input-type=module", "--check"],
+                input=script,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"script[{index}] invalid: {completed.stderr[:400]}",
+            )
+
+    def test_execute_case_mobile_and_web_token_scope(self) -> None:
+        class _RecordingAdapter:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def execute(self, action, context):
+                self.calls.append((action, context))
+                if action["type"] == "assertText":
+                    return {"ok": True, "actual": "创建成功"}
+                if action["type"] == "goto":
+                    return {"ok": True, "url": action["url"]}
+                return {"ok": True, "status": 200, "body": {"success": True}}
+
+        mobile_doc = "docs/mobile_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mobile_actions = [
+                {"type": "goto", "path": "/pages/workbench/index"},
+                {"type": "apiRequest", "method": "GET", "path": "/api/warehouse/detail", "query": {"id": "1"}},
+                {"type": "goto", "path": "/warehouse", "origin": "web"},
+                {"type": "apiRequest", "method": "GET", "path": "/api/warehouse/detail", "query": {"id": "2"}},
+                {"type": "assertText", "target": "body", "contains": "创建成功"},
+            ]
+            _, run_dir, plan, manifest, _, base_env = build_case_fixture(
+                root, [{"id": "TC-001", "title": "移动端工作台可见"}], {"TC-001": {"browser": mobile_actions}}
+            )
+            env = tc_env_environment_with_mobile_base(root, base_env)
+            mobile_case = dict(plan["cases"][0])
+            mobile_case["documentPath"] = mobile_doc
+            adapter = _RecordingAdapter()
+            auth_calls = []
+
+            def _auth():
+                auth_calls.append(1)
+                return ("fake-mobile-auth-token", {})
+
+            payload, _ = tc_runner._execute_case(
+                mobile_case,
+                manifest=manifest,
+                environment=env,
+                capability_set=tc_runner.normalize_capability_set(make_capabilities()),
+                adapter=adapter,
+                ensure_auth=_auth,
+                api_request_fn=lambda *args, **kwargs: {"json": {"success": True}},
+                db_query_runner=lambda *args, **kwargs: [],
+                evidence_root=run_dir / "evidence" / "tc" / RUN_ID,
+                run_id=RUN_ID,
+                object_prefix=f"RV6-{RUN_ID}-",
+                session=f"rv6-{RUN_ID}",
+                doc_id="d01",
+                timeout_seconds=30,
+                secret_pool=["fake-mobile-auth-token"],
+                request_timeout_seconds=10,
+            )
+            self.assertEqual(payload["status"], "passed", payload.get("note"))
+            self.assertEqual(len(adapter.calls), 5)
+            self.assertEqual(
+                adapter.calls[0][0]["url"],
+                "https://apptest.example.com/mobile/#/pages/workbench/index",
+            )
+            self.assertEqual(adapter.calls[0][1].auth_token, "fake-mobile-auth-token")
+            self.assertEqual(adapter.calls[1][1].auth_token, "fake-mobile-auth-token")
+            self.assertEqual(adapter.calls[2][0]["url"], "https://test.example.com/warehouse")
+            self.assertEqual(adapter.calls[2][1].auth_token, "")
+            self.assertEqual(adapter.calls[3][1].auth_token, "")
+            self.assertEqual(len(auth_calls), 2)
+            self.assertNotIn("fake-mobile-auth-token", json.dumps(payload, ensure_ascii=False))
+
+            web_case = dict(plan["cases"][0])
+            auth_before_web = len(auth_calls)
+            web_case["documentPath"] = DOC_PATH
+            web_case["browser"] = [
+                {"type": "goto", "path": "/warehouse"},
+                {"type": "assertText", "target": "body", "contains": "创建成功"},
+            ]
+            web_adapter = _RecordingAdapter()
+            tc_runner._execute_case(
+                web_case,
+                manifest=manifest,
+                environment=env,
+                capability_set=tc_runner.normalize_capability_set(make_capabilities()),
+                adapter=web_adapter,
+                ensure_auth=_auth,
+                api_request_fn=lambda *args, **kwargs: {"json": {"success": True}},
+                db_query_runner=lambda *args, **kwargs: [],
+                evidence_root=run_dir / "evidence" / "tc" / RUN_ID,
+                run_id=RUN_ID,
+                object_prefix=f"RV6-{RUN_ID}-",
+                session=f"rv6-{RUN_ID}",
+                doc_id="d01",
+                timeout_seconds=30,
+                secret_pool=["fake-mobile-auth-token"],
+                request_timeout_seconds=10,
+            )
+            self.assertEqual(len(web_adapter.calls), 2)
+            self.assertTrue(all(ctx.auth_token == "" for _, ctx in web_adapter.calls))
+            self.assertEqual(len(auth_calls), auth_before_web)
+
+    def test_ego_adapter_redacts_token_on_script_failure(self) -> None:
+        adapter = tc_runner.EgoBrowserCommandAdapter(["ego-browser"], profile_id="prof-1")
+        secret = "token-in-stderr-should-redact"
+        captured = {}
+
+        def _fake_run(script: str, *, timeout_seconds: float):
+            captured["script"] = script
+            return subprocess.CompletedProcess(
+                ["ego-browser"],
+                1,
+                "",
+                f'const APP_AUTH_TOKEN = "{secret}";\nSyntaxError: bad',
+            )
+
+        context = tc_runner.BrowserActionContext(
+            session="sess",
+            run_id=RUN_ID,
+            case_id="TC-001",
+            step=1,
+            timeout_ms=5000,
+            evidence_dir=Path("C:/temp/evidence"),
+            app_origin="https://apptest.irecircle.com/mobile/#",
+            web_origin="https://test.irecircle.com",
+            auth_token=secret,
+        )
+        with mock.patch.object(adapter, "_run_ego_script", side_effect=_fake_run):
+            with self.assertRaises(tc_runner.BrowserActionError) as raised:
+                adapter.execute({"type": "click", "target": ".btn"}, context)
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertIn("[REDACTED]", str(raised.exception))
+        self.assertIn("setTouchEmulationEnabled", captured["script"])
+        api_script = tc_runner.build_ego_browser_script(
+            "sess",
+            {"type": "apiRequest", "method": "POST", "path": "/api/test"},
+            timeout_ms=5000,
+            profile_id="prof-1",
+            app_origin="https://apptest.irecircle.com/mobile/#",
+            web_origin="https://test.irecircle.com",
+        )
+        self.assertIn("https://test.irecircle.com", api_script)
+
+
+def tc_env_environment_with_mobile_base(
+    root: Path, base_env: tc_env.TcEnvironment | None = None
+) -> tc_env.TcEnvironment:
+    from dataclasses import replace
+
+    env = base_env if base_env is not None else make_environment(root)
+    return replace(env, app_origin="https://apptest.example.com/mobile/#")
+
+
 if __name__ == "__main__":
     unittest.main()
 

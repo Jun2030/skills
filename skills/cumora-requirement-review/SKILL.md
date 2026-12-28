@@ -229,6 +229,13 @@ TC 环境地址规则（由执行器强制，不需要改 `config/v1_*.yml`）�
 - `v1app` 仅在本次涉及 `docs/mobile*` 移动端文档或动作含 `origin:"app"` 时强校验；Web 端运行时 `v1app` 非法只记 warning 并将 `appOrigin` 置空，不阻断 Web TC。
 - `discover-api` 若环境地址不合法记 `BLOCKED` 且消息以 `TC_ENV_INVALID：` 开头；环境通过但能力扫描异常记 `TC_API_DISCOVERY_FAILED：...`。看到 `TC_ENV_INVALID` 不要重试扫描或绕过校验，应反馈环境配置问题。
 
+### 移动端 TC 设备仿真与 App 会话（执行器自动完成，无需 Nova 手工切模拟器）
+
+- **自动切换移动端仿真**：`goto` 到 `app_origin` 对应路径前缀（如 `https://apptest.irecircle.com/mobile/...`）的地址时，执行器会在 ego Chromium 页面内通过 CDP 自动开启移动端设备仿真：`390×844` 视口、`deviceScaleFactor: 3`、`mobile: true`、触屏模拟（`setTouchEmulationEnabled` / `setEmitTouchEventsForMouse`）和 Android Mobile UA。后续非 `goto` 动作也会按当前页面 URL 判断是否处于 App 域并维持/恢复对应仿真；回到 Web 地址自动恢复 `1600×900` 桌面仿真。这不是另开外部手机模拟器软件，而是浏览器内的设备仿真渲染模式。
+- **移动端文档默认路由**：`documentPath` 属于 `docs/mobile*` 的用例，其未显式声明 `origin` 的 `goto` 相对 `path` 默认按 `origin: "app"` 拼到 `v1app.base_url`（例如 `path: "/pages/workbench/index"` 拼为 `https://apptest.irecircle.com/mobile/#/pages/workbench/index`）；显式写 `origin: "web"` 可覆盖回 Web。
+- **App 端登录态复用 Web 会话**：进入 App 页面时，执行器自动复用当前专用 profile 已完成 UI 登录、且已切到目标企业 `company_name` 的 Web token，按 uni-app 格式写入 App 域 `localStorage['token']`（`{"token": ..., "loginType": "password"}`），随后通过 CDP `Page.reload`（不支持时回退整页重导航）强制刷新，使 uni-app Pinia `authStore` 重新 hydrate，并清理旧的 `authRedirect` 缓存避免跳转偏移。**不单独调 App 密码登录、不调 `changeTenant`**：避免连续错误锁号，也避免后端 `changeTenant` 因未回传 `clientType` 把 token 归类为 `pc` 而把 Web PC 会话踢下线。token 只通过内部浏览器脚本传递并纳入脱敏，不写入 `tc-result.json`、日志或证据文件。
+- **App 页面交互兼容**：`clickText` 除原生 `button` / `.el-button` 外，同时支持 uni-app / uView 按钮（`uni-button`、`u-button`、`up-button`、`.u-button`），并识别 `.u-button--disabled`；`apiRequest` 若在当前页面位于 App 域执行，会自动回退使用当前登录 token 并把相对接口路径指向测试后端 `web_origin`。
+
 ### 7. 合并问题并组装报告数据
 
 Nova 合并四个角色的输出：

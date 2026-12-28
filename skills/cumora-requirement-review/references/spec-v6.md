@@ -540,6 +540,11 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
   - 按需强校验 `v1app`：仅当本次涉及移动端文档（`docs/mobile*` 下的阶段四文档）或计划/动作含 `origin: "app"` 时（`require_app=True`），`v1app.base_url` 非法或未配置才阻断；非 app 端若 `v1app.base_url` 非空但非法，仅记录 `environment_warnings` 并将 `app_origin` 置空，不阻断 Web TC。
   - `doctor` 对 TC 环境校验失败仍只记 `warnings`（不阻断核心审查），但 `checks.tc_environment` 明确给出 `blockingForTc: true`（`v1web` 失败）或 `blockingForAppTc: true`（仅 `v1app` 影响 app 端）；Nova 在 `doctor` 看到 `blockingForTc=true` 时必须提前告知用户「执行 TC 将被 BLOCKED，可修复配置或显式 `--no-tc`」，不得等到 `discover-api` 才被动发现。
   - `discover-api` 的错误码区分根因：环境地址/凭据/测试库前置校验失败记 `TC_ENV_INVALID：...`；环境通过后的接口能力扫描异常记 `TC_API_DISCOVERY_FAILED：<异常类型>: ...`。
+- **移动端设备仿真与 App 会话适配（执行器内建）**：
+  - `goto` 到 `v1app.base_url` 对应 origin + path 前缀（如 `https://apptest.irecircle.com/mobile/...`）时，自动在 ego Chromium 页内通过 CDP `Emulation.setDeviceMetricsOverride`（`390×844`、`deviceScaleFactor: 3`、`mobile: true`）、`setTouchEmulationEnabled`、`setEmitTouchEventsForMouse` 与 Android Mobile UA 开启移动端设备仿真；其他动作按当前 `page.url()` 判定是否维持移动仿真，回到非 App URL 自动恢复桌面仿真（`1600×900`、`mobile: false`、桌面 UA、关闭触屏模拟）。
+  - `documentPath` 位于 `docs/mobile*` 下的用例，未显式声明 `origin` 的 `goto` 相对路径默认 `default_origin="app"`（拼到 `v1app.base_url`），显式 `origin: "web"` 优先覆盖。
+  - App 页面登录态复用当前专用 profile 已 UI 登录并已切到目标 `company_name` 的 token，写入 App 域 `localStorage['token'] = JSON.stringify({ token, loginType: 'password' })` 并删除 `authRedirect`，再经 `Page.reload`（失败回退 `about:blank` 后重导航）使 Pinia `authStore.hydrate()` 重新读取；落点仍在登录页/启动页时再兜底注入一次。不额外调用 App 密码登录或 `changeTenant`（防锁号、防 `clientType` 归一为 `pc` 导致 Web 会话被互踢）。token 仅在 `BrowserActionContext.auth_token`（`repr=False`）与内部脚本间传递，适配器对 stdout/stderr 中的 token 统一替换为 `[REDACTED]`。
+  - `clickText` 选择器覆盖 `button, .el-button, uni-button, u-button, up-button, .u-button`；`apiRequest` 在 App 域页面执行时回退使用会话 token，并将相对 `/api/...` 路径指向测试环境 `web_origin`。
 - 计划按文档顺序覆盖全部用例，不按 P0 / P1 必要性筛选。
 - Nova 只编写 `<run-dir>/tc-actions.json`（格式见 `references/schemas/tc-actions.schema.json`），每条用例必须填写与阶段四文档一致的 `documentPath`，由 `prepare-tc-plan` 按 `(documentPath, id)` 与阶段四文档合并生成 `tc-plan.json`；计划固定文档来源、用例顺序、步骤摘要与源摘要，执行阶段不得临时改写。
 - 每个阶段四用例必须且只能出现一次。无法可靠映射为允许动作的用例保留在计划中并填写 `blockedReason`，不得删除、合并、改写预期或退化为另写独立脚本。
