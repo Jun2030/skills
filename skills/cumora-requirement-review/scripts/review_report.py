@@ -183,16 +183,14 @@ V6_TC_CASE_KEYS = {
 TC_SCREENSHOT_REL_PATTERN = re.compile(r"^TC-evidence/[^/\\]+/[^/\\]+\.png$")
 
 
-def _tc_screenshot_count_and_duration_text(case: dict[str, Any]) -> str:
+def _tc_screenshot_label_text(case: dict[str, Any]) -> str:
     shots = case.get("screenshots")
     if isinstance(shots, list):
         count = len(shots)
     else:
         match = re.search(r"(\d+)\s*张截图", str(case.get("evidence") or ""))
         count = int(match.group(1)) if match else 0
-    label = f"{count} 张截图" if count > 0 else "无截图"
-    duration = str(case.get("duration") or "").strip()
-    return f"{label} · {duration}" if duration else label
+    return f"{count} 张截图" if count > 0 else "无截图"
 
 
 def _is_int(value: Any) -> bool:
@@ -3171,15 +3169,6 @@ def _tc_document_short_name(document_path: Any) -> str:
     return name or base or raw or "未标注文档"
 
 
-def _tc_has_cross_document_duplicate_ids(cases: list[dict[str, Any]]) -> bool:
-    docs_by_id: dict[str, set[str]] = {}
-    for case in cases:
-        docs_by_id.setdefault(str(case.get("id") or ""), set()).add(
-            str(case.get("documentPath") or "")
-        )
-    return any(len(docs) > 1 for docs in docs_by_id.values())
-
-
 def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     lines = ["## 04 TC 真实执行", ""]
     execution = data["execution"]["tc"]
@@ -3214,17 +3203,8 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     ]
     extra = [item for item in extra if item]
     tc_cases = tc["cases"]
-    has_doc_column = _tc_has_cross_document_duplicate_ids(tc_cases)
-    tc_header = (
-        "| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |"
-        if has_doc_column
-        else "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |"
-    )
-    tc_divider = (
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-        if has_doc_column
-        else "| --- | --- | --- | --- | --- | --- | --- | --- |"
-    )
+    tc_header = "| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |"
+    tc_divider = "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     lines.extend(
         [
             "### 执行范围与结果",
@@ -3270,18 +3250,14 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
         note = case.get("note") or default_notes[status]
         row_cells = [
             _table_cell(case["id"]),
-            *(
-                [_table_cell(_tc_document_short_name(case.get("documentPath")))]
-                if has_doc_column
-                else []
-            ),
+            _table_cell(_tc_document_short_name(case.get("documentPath"))),
             _table_cell(" / ".join(case["requirements"])),
             _table_cell(case["priority"]),
             _table_cell(f"{case['title']}；{note}"),
             _table_cell(_tc_case_owner_label(case, meta)),
             _table_cell(case["data"]),
             status_label[status],
-            _table_cell(_tc_screenshot_count_and_duration_text(case)),
+            _table_cell(_tc_screenshot_label_text(case)),
         ]
         lines.append("| " + " | ".join(row_cells) + " |")
     lines.append("")

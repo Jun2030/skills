@@ -1630,9 +1630,7 @@ class RenderingAndRunnerTests(unittest.TestCase):
         bad_sum["utData"]["aggregate"]["lineCovered"] = 999
         self.assertTrue(report.validate_report_data(bad_sum))
 
-    def test_markdown_tc_detail_adds_document_column_only_for_cross_document_duplicates(
-        self,
-    ) -> None:
+    def test_markdown_tc_detail_always_shows_document_column(self) -> None:
         self.assertEqual(
             report._tc_document_short_name(
                 "docs/a/4184-4189-4190-阶段四-测试用例文档.md"
@@ -1644,10 +1642,14 @@ class RenderingAndRunnerTests(unittest.TestCase):
         base, _ = make_completed_report()
         original = report.render_markdown(base)
         self.assertIn(
-            "| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
+            "| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |",
             original,
         )
-        self.assertNotIn("归属文档", original)
+        tc_lines = [line for line in original.splitlines() if line.startswith("| TC-")]
+        self.assertTrue(tc_lines)
+        for line in tc_lines:
+            self.assertIn("| 4187 |", line, line)
+            self.assertEqual(10, line.count("|"), line)
 
         second_doc = "docs/web_ai/仓储管理/复核/4201-阶段四-测试用例文档.md"
         duplicated = copy.deepcopy(base)
@@ -1680,18 +1682,81 @@ class RenderingAndRunnerTests(unittest.TestCase):
             markdown,
         )
 
-    def test_html_template_supports_full_document_column_for_duplicate_ids(
-        self,
-    ) -> None:
+    def test_html_template_always_shows_document_column_without_h_scroll(self) -> None:
         data, _ = make_completed_report()
         html = report.render_html(data)
         self.assertIn("function tcDocShortNameV6", html)
-        self.assertIn("function tcDuplicateIdSetV6", html)
-        self.assertIn('tc-cases-table${hasDocColumn ? \' has-doc-col\' : \'\'}', html)
+        self.assertNotIn("tcDuplicateIdSetV6", html)
+        self.assertIn('<table class="data-table tc-cases-table">', html)
         self.assertIn("<th>归属文档</th>", html)
-        self.assertIn('hasDocColumn ? `<td><span class="tc-doc-name"', html)
-        self.assertNotIn("duplicateIds.has(item.id)", html)
-        self.assertIn(".tc-cases-table.has-doc-col{min-width:1160px}", html)
+        self.assertIn('<div class="tc-doc-name" data-tc-tip-title="归属文档"', html)
+        self.assertIn(
+            ".data-table.tc-cases-table{width:100%;min-width:0;max-width:100%;table-layout:fixed}",
+            html,
+        )
+        self.assertNotIn(".tc-cases-table.has-doc-col{min-width:", html)
+        widths = []
+        for cls in ("case", "doc", "req", "priority", "title", "owner", "data", "status", "evidence"):
+            marker = f".tc-cases-table .col-{cls}{{width:"
+            self.assertIn(marker, html)
+            widths.append(float(html.split(marker, 1)[1].split("%}", 1)[0]))
+        self.assertAlmostEqual(100.0, sum(widths), places=6)
+
+    def test_tc_evidence_column_and_dialog_follow_compact_demo(self) -> None:
+        data, _ = make_completed_report()
+        data["execution"]["tc"].update({"requested": True, "status": "COMPLETED"})
+        tc = data["tcData"]
+        tc.update({"passed": 1, "failed": 0, "blocked": 1, "notRun": 0})
+        tc["cases"] = [
+                {
+                    "id": "TC-001",
+                    "documentPath": "docs/4184-阶段四-测试用例文档.md",
+                    "requirements": ["4184"],
+                    "priority": "P0",
+                    "title": "验证库位数量上限",
+                    "data": "库位编码=A-01",
+                    "owner": "张三",
+                    "status": "passed",
+                    "note": "符合预期",
+                    "duration": "10s",
+                    "evidence": "1 张截图",
+                    "screenshots": ["TC-evidence/TC-001/step-01.png"],
+                },
+                {
+                    "id": "TC-002",
+                    "documentPath": "docs/4184-阶段四-测试用例文档.md",
+                    "requirements": ["4184"],
+                    "priority": "P1",
+                    "title": "未截图用例",
+                    "data": "无",
+                    "owner": "张三",
+                    "status": "blocked",
+                    "note": "前置不满足",
+                    "duration": "12s",
+                    "evidence": "无截图",
+                    "screenshots": [],
+                },
+        ]
+        markdown = report.render_markdown(data)
+        tc_rows = [
+            line for line in markdown.splitlines() if line.startswith("| TC-00")
+        ]
+        self.assertEqual(2, len(tc_rows))
+        self.assertTrue(tc_rows[0].endswith("| 1 张截图 |"), tc_rows[0])
+        self.assertTrue(tc_rows[1].endswith("| 无截图 |"), tc_rows[1])
+        self.assertNotIn("10s", tc_rows[0])
+
+        html = report.render_html(data, data_dir_name="4184-20261225-data")
+        rows_fn = html.split("function renderCaseRowsV6(){", 1)[1].split(
+            "function tcNoteLabelV6", 1
+        )[0]
+        self.assertNotIn(' title="', rows_fn)
+        self.assertIn('data-tc-tip-title="', rows_fn)
+        self.assertIn('data-tc-open-shot="1"', html)
+        self.assertIn("dlg.id = 'tcDetailDialog'", html.replace('"', "'"))
+        self.assertIn("执行状态 / 耗时", html)
+        self.assertIn("isTcCellTruncatedV6", html)
+        self.assertIn('const TC_DATA_DIR_NAME = "4184-20261225-data";', html)
 
     def test_html_injects_report_data_after_css_and_js_assets(self) -> None:
         data, _ = make_completed_report()

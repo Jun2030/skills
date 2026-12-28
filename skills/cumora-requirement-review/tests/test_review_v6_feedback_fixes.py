@@ -983,8 +983,8 @@ class PublishFeedbackTests(unittest.TestCase):
             html_text = (
                 run_dir / "rendered" / f"{pub['html_path'].split('/')[-1]}"
             ).read_text(encoding="utf-8")
-            self.assertIn('data-tc-shot-idx=', html_text)
-            self.assertIn("tcShotDialog", html_text)
+            self.assertIn('data-tc-open-shot', html_text)
+            self.assertIn("tcDetailDialog", html_text)
             self.assertIn("TC_DATA_DIR_NAME", html_text)
             self.assertIn("20261224-200000-data", html_text)
 

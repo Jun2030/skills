@@ -145,13 +145,13 @@
 
 ### 用例执行明细
 
-| 用例 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
+| 用例 | 归属文档 | 需求 | 优先级 | 场景与结果说明 | 负责人 | 测试数据 | 状态 | 证据 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 {{#each tc_cases}}
-| {{id}} | {{requirements_joined}} | {{priority}} | {{title}}；{{result_note}} | {{owner_label}} | {{data}} | {{status_label}} | {{evidence}} · {{duration}} |
+| {{id}} | {{document_short_name}} | {{requirements_joined}} | {{priority}} | {{title}}；{{result_note}} | {{owner_label}} | {{data}} | {{status_label}} | {{evidence_label}} |
 {{/each}}
 
-> 仅当同一 `TC-NNN` 出现在多份阶段四文档时，在“用例”后增加“归属文档”列，并整列填充每条用例的文档短名；不存在跨文档重名时保持 8 列。
+> “归属文档”为常驻列，固定放在“用例”后，整列填充各用例的文档短名（`documentPath` basename 去掉 `.md` 与 `-阶段四-测试用例文档` 后缀）；HTML 与 Markdown 固定 9 列一致。“证据”列只写 `N 张截图` 或 `无截图`，不拼耗时；耗时仅在 HTML 详情弹窗中展示。
 
 > 当 `execution.tc.status` 为 `SKIPPED_BY_USER`、`PARTIAL`、`FAILED` 或 `BLOCKED` 时，本节只展示状态、请求来源、原因、进度与已保留证据摘要（如有），不生成通过率、空图或伪造明细。阶段四规范不合格时保留 `DOC_SCHEMA_INVALID` 与具体错误，且只阻断 TC。
 

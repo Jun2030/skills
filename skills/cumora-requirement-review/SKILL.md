@@ -256,7 +256,7 @@ python scripts\review_runner.py validate --run <run-dir> --json
 - 为 UT 计算 `scopeKey`，扫描本次 `sekeuitest` 快照内已发布报告的 `*-data/report-data.json`，在同一 `scopeKey` 的历史记录中计算基线（首次 v6 执行）与上次（最近一次 v6 执行）；无同范围数据时对应项置空。
 - 已请求但缺少结果文件时写 `BLOCKED`，未请求时强制 `SKIPPED_BY_USER` 且数据为 `null`。
 - 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。UT 为 `PARTIAL` / `FAILED` 且 `ut-result.json` 带 `moduleOutcomes` 时，一并写入 `execution.ut.moduleOutcomes` 并在报告中显示参考明细表。
-- TC 校验计划用例数、明细汇总、`(documentPath, id)` 唯一性、`directWrites=0`、对象数量关系和证据字段；跨文档重名时报告“用例执行明细”增加“归属文档”整列，无重名时不显示该列。
+- TC 校验计划用例数、明细汇总、`(documentPath, id)` 唯一性、`directWrites=0`、对象数量关系和证据字段；报告“用例执行明细”在 HTML 与 Markdown 中均固定 9 列，常驻包含“归属文档”整列（文档短名）。
 
 最终写入唯一 `<run-dir>/report-data.json`。`validate` 必须 `ok=true`；任何字段、词表、统计、范围、敏感信息或禁用字段校验失败都不得渲染或发布。
 
@@ -290,7 +290,7 @@ python scripts\review_runner.py publish --run <run-dir> --yes --config review.co
   <requirement_key>-<YYYYMMDD-HHmmss>-data/TC-evidence/<TC编号或dNN-TC编号>/<截图文件>.png
 ```
 
-HTML 明细“证据”列只展示可点击的 `N 张截图` 链接（无截图时显示“无截图”）与耗时，点击后在报告内弹窗查看对应截图（支持多图切换），不展示日志入口与日志份数。截图文件写入同次 `-data/TC-evidence/` 并通过相对路径引用；跨文档用例重号时目录名使用 `d01-TC-001` 区分。`evidence-summary.json`、`.log`、`.xml`、覆盖率原文、`tc-plan.json` 与原始 `evidence/` 只保留在本地 run 目录，绝不写入 `sekeuitest` 或推入文档仓库。文档仓库 `.data/` 与 `.staging/` 必须保持在 `.gitignore` 中，不得追踪。
+HTML 与 Markdown 明细固定为 9 列（用例、归属文档、需求、优先级、场景与结果说明、负责人、测试数据、状态、证据），“归属文档”常驻显示文档短名并允许换行；HTML 表格列宽按容器 100% 分配、不出现横向滚动条。“证据”列居中显示 `N 张截图` 按钮（无截图时显示“无截图”），不展示耗时与日志（Markdown 对应列同步只写截图数）；点击按钮或整行打开用例详情弹窗，图片通过相对路径加载，下方展示执行状态与耗时、需求、负责人、归属文档、结果说明与测试数据说明，支持多图缩略图与左右键切换、上一条/下一条用例切换，被截断的长文本悬停时显示报告主题色浮窗（不使用原生 `title`）。截图文件写入同次 `-data/TC-evidence/` 并通过相对路径引用；跨文档用例重号时目录名使用 `d01-TC-001` 区分。`evidence-summary.json`、`.log`、`.xml`、覆盖率原文、`tc-plan.json` 与原始 `evidence/` 只保留在本地 run 目录，绝不写入 `sekeuitest` 或推入文档仓库。文档仓库 `.data/` 与 `.staging/` 必须保持在 `.gitignore` 中，不得追踪。
 
 提交信息为 `docs(review): #0000 add <YYYYMMDD-HHmmss>`（用占位 `#0000` 满足文档仓 `commit-msg` hook，且不绑定单一需求号），推送被拒时基于最新远端重放最多 2 次，禁止 force push、禁止改动开发者主工作区、不创建 `index.md`、不把 Markdown 或 manifest 放进 `-data/`。推送后核验远端 commit 与全部已发布文件存在。若用户明确要求不提交，跳过 `publish --yes`（最多 `--dry-run`）。
 
