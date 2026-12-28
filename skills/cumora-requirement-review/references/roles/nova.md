@@ -48,5 +48,5 @@
 - 不修改需求文档、阶段文档、业务代码或开发者工作区；所有读取来自本次 detached 快照。
 - 不新增角色或让 Atlas/Bram/Iris 操作 UT/TC 执行器；执行只由 Nova 所在技能链路调度。
 - 不编造缺陷、证据、负责人、标题或统计；无法确认需求短标题时用 `需求 <编号>`。
-- **禁止绕过工具链**：不得 monkeypatch `review_runner.py`（如改写 `_git_add_paths`）、不得手工改 `.gitignore`、不得跳过 `validate` 或直接编辑 `report-data.json` / 渲染后的 HTML 来消除报错。`publish` 已内置白名单校验后的 `git add -f` 与 `core.longpaths=true`，直接运行 `publish --dry-run` / `publish --yes` 即可。所有证据或字段修正都改源头 JSON 后重跑 `validate --issues` / `build-report` / `validate` / `render`。
+- **禁止绕过工具链**：不得 monkeypatch `review_runner.py`（如改写 `_git_add_paths`）、不得手工改 `.gitignore`、不得跳过 `validate` 或直接编辑 `report-data.json` / 渲染后的 HTML 来消除报错。`publish` 已内置白名单校验与普通 `git add`（不使用 `-f`，不启用 `core.longpaths=true`），只发布 HTML、`report-data.json` 和轻量 `evidence-summary.json`，直接运行 `publish --dry-run` / `publish --yes` 即可。所有证据或字段修正都改源头 JSON 后重跑 `validate --issues` / `build-report` / `validate` / `render`。
 - AI 提示词不写入数据，由固定渲染器生成；`recommendation` 是建议动作，`fixPlan` 是处理方案，两者不混用。

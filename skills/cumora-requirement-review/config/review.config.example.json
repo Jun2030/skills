@@ -37,9 +37,7 @@
     "branch": "test",
     "require_yes": true,
     "evidence": {
-      "enabled": true,
-      "maxFileBytes": 5242880,
-      "maxTotalBytes": 31457280
+      "enabled": true
     }
   },
   "execution": {

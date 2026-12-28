@@ -28,7 +28,7 @@
 | `scripts/review_api_caps.py` | 业务 API 自动发现与失败关闭的造数能力准入 |
 | `scripts/review_tc_env.py` | 测试环境配置、只读断言与凭据脱敏 |
 | `scripts/review_tc_runner.py` | 隔离 `ego-browser` profile、UI 登录与 TC 计划执行 |
-| `scripts/review_evidence.py` | 执行证据有界复制与脱敏 |
+| `scripts/review_evidence.py` | 执行证据脱敏与轻量汇总 JSON 构建（仅发布 `evidence-summary.json`） |
 | `scripts/review_common.py` | Git 远端核验、只读快照、front-matter、配置等基础函数 |
 | `scripts/review_report.py` | 数据校验、统计计算、固定 HTML/Markdown 渲染 |
 | `scripts/install.ps1` | 安装/更新到 Cumora Agent home |

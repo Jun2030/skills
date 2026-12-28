@@ -22,3 +22,7 @@ __pycache__/
 artifacts/
 outputs/
 .archify/
+
+# Local runtime configuration and credentials
+skills/cumora-requirement-review/config/tc-credentials.json
+skills/cumora-requirement-review/review.config.json

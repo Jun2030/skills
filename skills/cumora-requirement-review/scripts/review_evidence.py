@@ -937,3 +937,236 @@ def iter_text_evidence(root: Path) -> Iterable[Path]:
     for path in _relative_files(root):
         if path.name == "evidence-index.json" or _is_probably_text(path):
             yield path
+
+
+LIGHTWEIGHT_LOG_SUMMARY_BYTES = 2048
+LIGHTWEIGHT_TOTAL_MAX_BYTES = 2 * 1024 * 1024
+_COMMAND_SUMMARY_KEYS = (
+    "target",
+    "repository",
+    "module",
+    "command",
+    "exitCode",
+    "timedOut",
+    "elapsedSeconds",
+    "dependencyResolution",
+    "coverageStrategy",
+    "junitParseError",
+)
+
+
+def _read_json_object_for_summary(
+    path: Path,
+    *,
+    extra_secrets: Sequence[str],
+) -> dict[str, Any] | None:
+    if not path.is_file() or _is_link_like(path):
+        return None
+    try:
+        if path.stat().st_size > LIGHTWEIGHT_TOTAL_MAX_BYTES:
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    return redact_sensitive_value(value, extra_secrets=extra_secrets)
+
+
+def _log_digest_for_summary(
+    path: Path,
+    *,
+    extra_secrets: Sequence[str],
+    max_bytes: int = LIGHTWEIGHT_LOG_SUMMARY_BYTES,
+) -> str:
+    if not path.is_file() or _is_link_like(path):
+        return ""
+    text_format = _detect_text_format(path)
+    if text_format is None:
+        return ""
+    try:
+        source_size = path.stat().st_size
+        rendered, _ = _render_text_file(
+            path,
+            text_format=text_format,
+            source_size=source_size,
+            max_bytes=max_bytes,
+            extra_secrets=extra_secrets,
+        )
+    except OSError:
+        return ""
+    return rendered.decode("utf-8", errors="replace")
+
+
+def _summarize_ut_evidence(
+    ut_root: Path,
+    *,
+    extra_secrets: Sequence[str],
+) -> dict[str, Any]:
+    modules: list[dict[str, Any]] = []
+    if not ut_root.is_dir() or _is_link_like(ut_root):
+        return {"moduleCount": 0, "modules": modules}
+    for entry in sorted(ut_root.iterdir(), key=lambda item: item.name):
+        if (
+            not entry.is_dir()
+            or _is_link_like(entry)
+            or entry.name.startswith(".")
+        ):
+            continue
+        item: dict[str, Any] = {"module": entry.name}
+        summary = _read_json_object_for_summary(
+            entry / "summary.json",
+            extra_secrets=extra_secrets,
+        )
+        if summary is not None:
+            item["summary"] = summary
+        command = _read_json_object_for_summary(
+            entry / "command.json",
+            extra_secrets=extra_secrets,
+        )
+        if command is not None:
+            item["command"] = {
+                key: command[key]
+                for key in _COMMAND_SUMMARY_KEYS
+                if key in command
+            }
+        reference = _read_json_object_for_summary(
+            entry / "reference" / "summary.json",
+            extra_secrets=extra_secrets,
+        )
+        if reference is not None:
+            item["referenceSummary"] = reference
+        log_digest = _log_digest_for_summary(
+            entry / "run.log",
+            extra_secrets=extra_secrets,
+        )
+        if log_digest:
+            item["runLogDigest"] = log_digest
+        modules.append(item)
+    return {"moduleCount": len(modules), "modules": modules}
+
+
+def _summarize_tc_evidence(
+    tc_root: Path,
+    *,
+    extra_secrets: Sequence[str],
+) -> dict[str, Any] | None:
+    if not tc_root.is_dir() or _is_link_like(tc_root):
+        return None
+    cases: list[dict[str, Any]] = []
+    for doc_dir in sorted(tc_root.iterdir(), key=lambda item: item.name):
+        if (
+            not doc_dir.is_dir()
+            or _is_link_like(doc_dir)
+            or doc_dir.name.startswith(".")
+        ):
+            continue
+        for case_dir in sorted(doc_dir.iterdir(), key=lambda item: item.name):
+            if not case_dir.is_dir() or _is_link_like(case_dir):
+                continue
+            screenshots = [
+                path
+                for path in case_dir.rglob("*")
+                if path.is_file() and path.parent.name == "screenshots"
+            ]
+            api_entries = _read_log_entries_quiet(case_dir / "api.log")
+            item: dict[str, Any] = {
+                "case": f"{doc_dir.name}/{case_dir.name}",
+                "screenshots": len(screenshots),
+                "hasBrowserLog": (case_dir / "browser.log").is_file(),
+                "apiEntries": len(api_entries),
+                "dbLog": (case_dir / "db.log").is_file(),
+            }
+            assertion_count = sum(
+                1 for entry in api_entries if entry.get("stage") == "assertion"
+            )
+            item["apiAssertions"] = assertion_count
+            cases.append(item)
+    result: dict[str, Any] = {
+        "caseCount": len(cases),
+        "cases": cases,
+    }
+    cleanup_digest = _log_digest_for_summary(
+        tc_root / "cleanup-warnings.log",
+        extra_secrets=extra_secrets,
+    )
+    if cleanup_digest:
+        result["cleanupWarningsDigest"] = cleanup_digest
+    return result
+
+
+def _read_log_entries_quiet(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file() or _is_link_like(path):
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return entries
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    value = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict):
+                    entries.append(value)
+    except OSError:
+        return []
+    return entries
+
+
+def build_lightweight_evidence_summary(
+    *,
+    run_dir: Path,
+    run_id: str,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build a small JSON-only evidence summary for publishing.
+
+    Raw XML, coverage JSON, `.staging`, screenshots, and full logs stay in the
+    local run directory and are never copied into the report repository.
+    """
+
+    evidence_root = run_dir / "evidence"
+    ut_summary = _summarize_ut_evidence(
+        evidence_root / "ut" / run_id,
+        extra_secrets=extra_secrets,
+    )
+    tc_summary = _summarize_tc_evidence(
+        evidence_root / "tc" / run_id,
+        extra_secrets=extra_secrets,
+    )
+    payload: dict[str, Any] = {
+        "schemaVersion": "6.0",
+        "kind": "lightweight-evidence-summary",
+        "runId": run_id,
+        "policy": "summary-json-only",
+        "omitted": [
+            "junit-and-coverage-xml",
+            "coverage-json",
+            ".staging",
+            "screenshots",
+            "full-logs",
+        ],
+        "ut": ut_summary,
+    }
+    if tc_summary is not None:
+        payload["tc"] = tc_summary
+
+    while (
+        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        > LIGHTWEIGHT_TOTAL_MAX_BYTES
+    ):
+        shrunk = False
+        for module in payload.get("ut", {}).get("modules") or []:
+            digest = module.get("runLogDigest")
+            if isinstance(digest, str) and len(digest) > 200:
+                module["runLogDigest"] = digest[: len(digest) // 2]
+                shrunk = True
+        if not shrunk:
+            break
+    payload = redact_sensitive_value(payload, extra_secrets=extra_secrets)
+    return payload

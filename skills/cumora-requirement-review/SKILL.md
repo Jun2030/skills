@@ -66,7 +66,7 @@ python scripts\review_runner.py doctor --config review.config.json --no-tc --jso
 - `temp_root`、`timezone`（默认 `Asia/Shanghai`）；
 - `sekeuitest{path,branch,report_root,cumora_folder}`：文档与报告仓库；
 - `repos[]`：业务代码仓库及 `branch`，默认四个 recircle 仓库；`sekeuitest` 由 `sekeuitest` 块配置，不作为业务提交来源；
-- `publish.branch`、`publish.require_yes`、`publish.evidence`（默认开启并发布脱敏限流后的执行证据，`maxFileBytes` / `maxTotalBytes` 控制单文件与总量上限，`enabled=false` 可关闭）；
+- `publish.branch`、`publish.require_yes`、`publish.evidence`（默认开启并发布轻量汇总 JSON `evidence-summary.json`，`enabled=false` 可关闭；不发布 XML、覆盖率 JSON、`.staging` 或截图）；
 - `execution.ut`：默认执行、行与分支覆盖率口径；
 - `execution.tc`：默认执行、`ego-browser`、sekeuitest 环境 profile、可选 `browserProfileId`（留空时自动创建并清理本次专用 profile）、阶段四规范路径、仅 API 造数、保留测试对象、执行全部用例、只读测试库配置路径；
 - `agents[]`：Nova/Atlas/Bram/Iris 的 model 与 `prompt_version="v6"`。
@@ -282,16 +282,14 @@ python scripts\review_runner.py publish --run <run-dir> --yes --config review.co
 <report_root>/<端或跨端>/<模块或跨模块>/
   <requirement_key>-<YYYYMMDD-HHmmss>-审查报告.html
   <requirement_key>-<YYYYMMDD-HHmmss>-data/report-data.json
-  .data/evidence/
-    ...
-    evidence-index-<run-id>.json
+  <requirement_key>-<YYYYMMDD-HHmmss>-data/evidence-summary.json（有执行证据且证据发布开启时）
 ```
 
-执行证据发布默认开启（`publish.evidence.enabled=true`），存在证据时写入 `.data/evidence/`；证据按类型脱敏与限流（文本脱敏、二进制按大小上限处理），单文件与总量上限由 `publish.evidence.maxFileBytes`（默认 5 MiB）和 `publish.evidence.maxTotalBytes`（默认 30 MiB）控制，跳过与截断记录在 `evidence-index-<run-id>.json`。可通过 `publish.evidence.enabled=false` 显式关闭证据发布。
+证据发布默认开启（`publish.evidence.enabled=true`），但只发布轻量汇总 JSON `<...>-data/evidence-summary.json`（各 UT 模块 `summary.json`、命令与退出码摘要、参考覆盖率摘要、日志首尾短摘要及 TC 用例日志计数）；JUnit XML、覆盖率 JSON/XML、`.staging`、截图与完整 `run.log` 只保留在本地 `<run-dir>/evidence/` 供发布前溯源校验，绝不写入 `.data/` 或推入文档仓库。设置 `publish.evidence.enabled=false` 时仅发布 HTML 与 `-data/report-data.json`。文档仓库 `.data/` 与 `.staging/` 必须保持在 `.gitignore` 中，不得追踪。
 
-提交信息为 `docs(review): add <YYYYMMDD-HHmmss>`（不含需求号），推送被拒时基于最新远端重放最多 2 次，禁止 force push、禁止改动开发者主工作区、不创建 `index.md`、不把 Markdown 或 manifest 放进 `-data/`。推送后核验远端 commit 与全部已发布文件存在。若用户明确要求不提交，跳过 `publish --yes`（最多 `--dry-run`）。
+提交信息为 `docs(review): #0000 add <YYYYMMDD-HHmmss>`（用占位 `#0000` 满足文档仓 `commit-msg` hook，且不绑定单一需求号），推送被拒时基于最新远端重放最多 2 次，禁止 force push、禁止改动开发者主工作区、不创建 `index.md`、不把 Markdown 或 manifest 放进 `-data/`。推送后核验远端 commit 与全部已发布文件存在。若用户明确要求不提交，跳过 `publish --yes`（最多 `--dry-run`）。
 
-`publish` 在暂存前已严格核对所有路径都属于 `<report_root>/` 下的本次目标文件，随后自动执行带 `-c core.longpaths=true` 的 `git add -f`（支持被 `.gitignore` 忽略的 `*.json` / `*.xml` 证据文件以及 Windows 超长路径），无需也不允许 Agent 临时 monkeypatch `_git_add_paths`、手工改 `.gitignore` 或手工 `git add`。`manifest.publish` 会如实记录 `forcedAdd: true`、`forceAddReason` 与 `longPaths: true`；发布失败（`publish_pending`）同样保留这些字段和 `error` 摘要供排查。
+`publish` 在暂存前严格核对所有路径都属于 `<report_root>/` 下的本次目标文件，随后统一执行普通 `git add -- <paths>`（不使用 `-f`，不覆盖 `.gitignore`，不启用 `core.longpaths=true`），并复核暂存清单不包含 `.data/`、`.staging/` 或 `*.xml`。`manifest.publish` 记录 `forcedAdd: false`、`longPaths: false` 及轻量汇总证据元信息；发布失败（`publish_pending`）同样记录 `error` 摘要供排查。Agent 不得 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手工执行 `git add` 绕过发布校验。
 
 ### 10. 更新 Cumora 当前主 Markdown 并清理
 

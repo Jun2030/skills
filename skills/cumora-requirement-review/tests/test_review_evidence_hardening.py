@@ -347,6 +347,55 @@ class EvidenceHardeningTests(unittest.TestCase):
             finally:
                 self._remove_directory_link(linked_destination)
 
+    def test_lightweight_summary_skips_raw_artifacts_and_redacts(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir = root / "run"
+            run_id = "20261228-100000-abcdef0"
+            ut_dir = run_dir / "evidence" / "ut" / run_id / "svc"
+            ut_dir.mkdir(parents=True)
+            (ut_dir / "summary.json").write_text(
+                json.dumps({"target": "svc", "password": "topsecret99"}),
+                encoding="utf-8",
+            )
+            (ut_dir / "command.json").write_text(
+                json.dumps({"command": ["mvn"], "exitCode": 1, "extraField": "x"}),
+                encoding="utf-8",
+            )
+            (ut_dir / "TEST-svc.xml").write_text("<testsuite/>", encoding="utf-8")
+            (ut_dir / "coverage-final.json").write_text("{}", encoding="utf-8")
+            staging = run_dir / "evidence" / "ut" / run_id / ".staging" / "svc" / "r0"
+            staging.mkdir(parents=True)
+            (staging / "TEST-long.xml").write_text("<testsuite/>", encoding="utf-8")
+
+            tc_case = run_dir / "evidence" / "tc" / run_id / "d01" / "TC-001"
+            (tc_case / "screenshots").mkdir(parents=True)
+            (tc_case / "screenshots" / "s1.png").write_bytes(b"\x89PNG")
+            (tc_case / "browser.log").write_text('{"action":"click"}\n', encoding="utf-8")
+            (tc_case / "api.log").write_text(
+                '{"stage":"assertion"}\n{"stage":"fixture"}\n',
+                encoding="utf-8",
+            )
+
+            payload = evidence.build_lightweight_evidence_summary(
+                run_dir=run_dir,
+                run_id=run_id,
+                extra_secrets=("topsecret99",),
+            )
+            encoded = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn("topsecret99", encoded)
+            self.assertNotIn("coverage-final.json", encoded)
+            self.assertEqual(payload["ut"]["moduleCount"], 1)
+            module = payload["ut"]["modules"][0]
+            self.assertEqual(module["module"], "svc")
+            self.assertNotIn("extraField", module["command"])
+            self.assertEqual(payload["tc"]["caseCount"], 1)
+            case = payload["tc"]["cases"][0]
+            self.assertEqual(case["screenshots"], 1)
+            self.assertTrue(case["hasBrowserLog"])
+            self.assertEqual(case["apiEntries"], 2)
+            self.assertEqual(case["apiAssertions"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

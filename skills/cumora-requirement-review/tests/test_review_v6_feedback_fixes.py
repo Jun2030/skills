@@ -598,14 +598,14 @@ def _make_web_target(base: Path) -> review_ut.UtTarget:
 
 
 class PublishFeedbackTests(unittest.TestCase):
-    def test_git_add_force_stages_gitignored_evidence_and_respects_scope(self) -> None:
+    def test_git_add_respects_ignore_rules_and_whitelist(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "publish"
             repo.mkdir()
 
             def git(*args: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["git", "-C", str(repo), "-c", "core.longpaths=true", *args],
+                    ["git", "-C", str(repo), *args],
                     capture_output=True,
                     text=True,
                     check=True,
@@ -614,56 +614,42 @@ class PublishFeedbackTests(unittest.TestCase):
             git("init")
             git("config", "user.name", "Test User")
             git("config", "user.email", "test@example.invalid")
-            (repo / ".gitignore").write_text("*.json\n*.xml\n", encoding="utf-8")
+            (repo / ".gitignore").write_text(
+                "*.json\n*.xml\n.data/\n.staging/\n"
+                "!docs/审查报告/**/report-data.json\n"
+                "!docs/审查报告/**/evidence-summary.json\n",
+                encoding="utf-8",
+            )
             git("add", ".gitignore")
             git("commit", "-m", "init")
 
-            evidence_dir = repo / "docs" / "审查报告" / "web_ai" / "m" / "r-data" / ".data" / "evidence"
-            evidence_dir.mkdir(parents=True)
-            rel_xml = (
-                "docs/审查报告/web_ai/m/r-data/.data/evidence/"
-                + ("long-segment-" * 10)
-                + "/TEST-case.xml"
-            )
+            rel_xml = "docs/审查报告/web_ai/m/r-data/TEST-case.xml"
             (repo / rel_xml).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel_xml).write_text("<testsuite/>", encoding="utf-8")
+            rel_dot_data = "docs/审查报告/web_ai/m/.data/evidence/summary.json"
+            (repo / rel_dot_data).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel_dot_data).write_text("{}", encoding="utf-8")
             rel_json = "docs/审查报告/web_ai/m/r-data/report-data.json"
             (repo / rel_json).write_text("{}", encoding="utf-8")
+            rel_summary = "docs/审查报告/web_ai/m/r-data/evidence-summary.json"
+            (repo / rel_summary).write_text("{}", encoding="utf-8")
             rel_html = "docs/审查报告/web_ai/m/r-审查报告.html"
             (repo / rel_html).write_text("<html/>", encoding="utf-8")
 
-            without_force = subprocess.run(
-                ["git", "-C", str(repo), "add", "--", rel_json],
+            rejected = subprocess.run(
+                ["git", "-C", str(repo), "add", "--", rel_xml, rel_dot_data],
                 capture_output=True,
                 text=True,
             )
-            self.assertNotEqual(without_force.returncode, 0)
+            self.assertNotEqual(rejected.returncode, 0)
 
-            runner._git_add_paths(
-                repo, [rel_html, rel_json, rel_xml], force=True
-            )
+            runner._git_add_paths(repo, [rel_html, rel_json, rel_summary])
             staged = common.git_paths(
                 repo, "diff", "--cached", "--name-only", "-z"
             )
-            self.assertEqual(staged, sorted([rel_html, rel_json, rel_xml]))
-            self.assertTrue(
-                all(path.startswith("docs/审查报告/") for path in staged)
-            )
+            self.assertEqual(staged, sorted([rel_html, rel_json, rel_summary]))
 
-            outside = "docs/_meta/evidence.json"
-            (repo / "docs" / "_meta").mkdir(parents=True, exist_ok=True)
-            (repo / outside).write_text("{}", encoding="utf-8")
-            runner._git_add_paths(repo, [outside], force=True)
-            staged_after = common.git_paths(
-                repo, "diff", "--cached", "--name-only", "-z"
-            )
-            self.assertIn(outside, staged_after)
-            # Caller scope assertion rejects anything outside report root.
-            self.assertFalse(
-                all(p.startswith("docs/审查报告/") for p in staged_after)
-            )
-
-    def test_publish_no_push_end_to_end_with_gitignored_evidence(self) -> None:
+    def test_publish_no_push_end_to_end_publishes_only_summary_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             remote = root / "remote.git"
@@ -683,7 +669,12 @@ class PublishFeedbackTests(unittest.TestCase):
                 ["git", "-C", str(seed), "config", "user.email", "t@t.invalid"],
             ):
                 subprocess.run(cmd, check=True, capture_output=True)
-            (seed / ".gitignore").write_text("*.json\n*.xml\n", encoding="utf-8")
+            (seed / ".gitignore").write_text(
+                "*.json\n*.xml\n.data/\n.staging/\n"
+                "!docs/审查报告/**/report-data.json\n"
+                "!docs/审查报告/**/evidence-summary.json\n",
+                encoding="utf-8",
+            )
             (seed / "README.md").write_text("seed", encoding="utf-8")
             subprocess.run(
                 ["git", "-C", str(seed), "add", ".gitignore", "README.md"],
@@ -886,9 +877,12 @@ class PublishFeedbackTests(unittest.TestCase):
             )
             pub = m_after["publish"]
             self.assertEqual(pub["status"], "local_only")
-            self.assertTrue(pub["forcedAdd"])
-            self.assertTrue(pub["longPaths"])
+            self.assertFalse(pub["forcedAdd"])
+            self.assertFalse(pub["longPaths"])
+            self.assertEqual(pub["commit_message"], "docs(review): #0000 add 20261224-200000")
             self.assertTrue(pub["worktree_cleaned"])
+            self.assertEqual(pub["evidence"]["mode"], "lightweight_summary")
+            self.assertEqual(pub["evidence"]["utModuleCount"], 1)
             added = subprocess.run(
                 [
                     "git",
@@ -896,8 +890,6 @@ class PublishFeedbackTests(unittest.TestCase):
                     str(seke_local),
                     "-c",
                     "core.quotepath=false",
-                    "-c",
-                    "core.longpaths=true",
                     "diff-tree",
                     "--no-commit-id",
                     "--name-only",
@@ -916,8 +908,11 @@ class PublishFeedbackTests(unittest.TestCase):
                 any(p.endswith("report-data.json") for p in added), added
             )
             self.assertTrue(
-                any("evidence-index-" in p for p in added), added
+                any(p.endswith("evidence-summary.json") for p in added), added
             )
+            self.assertEqual(len(added), 3, added)
+            self.assertFalse(any(".data/" in p or ".staging/" in p for p in added), added)
+            self.assertFalse(any(p.endswith(".xml") for p in added), added)
 
 
 class EvidenceFeedbackTests(unittest.TestCase):

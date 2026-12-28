@@ -760,20 +760,21 @@ HTML 与 Markdown 顺序固定：
   <requirement_key>-<YYYYMMDD-HHmmss>-审查报告.html
   <requirement_key>-<YYYYMMDD-HHmmss>-data/
     report-data.json
+    evidence-summary.json（可选，仅有执行证据且证据发布开启时写入）
 ```
 
 - 时间戳使用 `Asia/Shanghai` 的本地时间，精确到秒。
-- HTML 文件放在上述目录；同次渲染的最终数据放在同级、同时间戳的 `-data/` 目录中，目录只保留 `report-data.json`，不重复存 HTML、Markdown、旧版数据或过程日志。
+- HTML 文件放在上述目录；同次渲染的最终数据放在同级、同时间戳的 `-data/` 目录中，目录只保留 `report-data.json` 与可选的轻量证据汇总 `evidence-summary.json`，不重复存 HTML、Markdown、旧版数据、原始 XML 或过程日志。
 - 同一需求集合多次审查按时间戳保留历史 HTML 与数据目录；不覆盖其他需求集合、其他端或模块的报告。
 - 数据文件名固定为 `report-data.json`，其内容注入 HTML 与 Markdown 模板时不得改写业务含义。
 - 同一渲染过程在 run 目录生成 `<requirement_key>-审查报告.md`，供更新 Cumora 当前主文档；Markdown 不进入报告仓库的 `-data/` 目录。
 
 ### 9.9 发布与历史
 
-- **HTML、数据与证据**：提交到文档仓库的 `test` 分支。发布前重新核验远端，基于最新 `origin/test` 创建独立发布 worktree 将本次产物写入；只允许改动 `docs/审查报告/`，不更动需求文档、业务代码或他人报告。远端前进时基于最新树重放，最多重试 2 次，禁止 force push、禁止改动开发者主工作区。提交信息不包含需求号，例如 `docs(review): add <YYYYMMDD-HHmmss>`。
-- **执行证据**：默认发布（`publish.evidence.enabled=true`），存在证据时从 `<run-dir>/evidence/` 收集到报告目录的 `.data/evidence/`；文本按敏感信息规则脱敏，二进制按大小上限处理。单文件与总量分别受 `publish.evidence.maxFileBytes`（默认 5 MiB）与 `publish.evidence.maxTotalBytes`（默认 30 MiB）限制，超限内容按既定策略截断或跳过。
-- **证据索引**：写入 `.data/evidence/evidence-index-<run-id>.json`，记录限制值、`included`（路径、字节数、SHA-256、`redacted`、`truncated`）与 `skipped`（路径、原因、原大小）。设置 `publish.evidence.enabled=false` 时仅发布 HTML 与 `-data/report-data.json`。
-- **Git 暂存与 Windows 长路径**：`publish` 只把通过范围校验（严格位于 `<report_root>/` 内）的目标 HTML、`report-data.json` 与证据文件加入暂存清单，随后统一调用 `git -C <worktree> -c core.longpaths=true add -f -- <paths>`（自动分批、按 UTF-16 字符数控制命令长度），自动绕过文档仓库 `.gitignore` 对 `*.json` / `*.xml` 证据文件的忽略规则，并支持超过 `MAX_PATH` 的嵌套证据路径；`git diff --cached` 使用 `core.longpaths=true` 复核暂存路径必须等于预期清单。`manifest.publish` 在 `local_only` / `published` / `publish_pending` 三种结果中均记录 `forcedAdd: true`、`forceAddReason` 与 `longPaths: true`。Agent 不得自行 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手改 HTML / `report-data.json` 绕过发布校验。
+- **HTML、数据与证据**：提交到文档仓库的 `test` 分支。发布前重新核验远端，基于最新 `origin/test` 创建独立发布 worktree 将本次产物写入；只允许改动 `docs/审查报告/`，不更动需求文档、业务代码、他人报告或已有 `.data` 历史清理状态。远端前进时基于最新树重放，最多重试 2 次，禁止 force push、禁止改动开发者主工作区。提交信息使用 `docs(review): #0000 add <YYYYMMDD-HHmmss>`（用占位 ID `#0000` 通过文档仓 `commit-msg` hook，不绑定具体需求号）。
+- **执行证据（轻量汇总）**：默认开启（`publish.evidence.enabled=true`），但只向 `<...>-data/evidence-summary.json` 写入轻量汇总 JSON：包含 UT 各模块 `summary.json`、白名单字段内的 `command.json` 摘要（命令、退出码、超时、耗时）、参考覆盖率摘要、脱敏后的 `run.log` 首尾短摘要（默认 ≤ 2 KiB），以及 TC 用例维度的截图数、浏览器/接口/DB 日志计数与 API 断言条目数；内容全部脱敏并归一化本机绝对路径，总量上限 2 MiB。JUnit XML、覆盖率 JSON/XML、`.staging`、截图和完整日志只保留在本地 `<run-dir>/evidence/` 用于发布前溯源校验，绝不写入 `.data/` 或进入 Git。设置 `publish.evidence.enabled=false` 时仅发布 HTML 与 `-data/report-data.json`。
+- **不发布 `.data` 目录**：文档仓库只保留审查报告 HTML、`-data/report-data.json` 和可选的 `-data/evidence-summary.json`。文档仓库 `.gitignore` 必须忽略 `.data/` 与 `.staging/`，并为 `docs/审查报告/**/report-data.json` 和 `docs/审查报告/**/evidence-summary.json` 提供 `!` 白名单；`publish` 不创建、不删除、不恢复 `.data/` 下任何文件。
+- **Git 暂存与普通路径**：`publish` 只把通过范围校验（严格位于 `<report_root>/` 内）的目标 HTML、`report-data.json` 与可选 `evidence-summary.json` 加入暂存清单，随后统一调用普通 `git -C <worktree> add -- <paths>`（自动分批、按 UTF-16 字符数控制命令长度），不使用 `-f`、不设置 `core.longpaths=true`；`git diff --cached` 复核暂存路径必须等于预期清单且不包含 `.data/`、`.staging/` 或 `*.xml`。`manifest.publish` 在 `local_only` / `published` / `publish_pending` 三种结果中均记录 `forcedAdd: false` 与 `longPaths: false`，成功时 `manifest.publish.evidence` 记录轻量汇总的路径、字节数与模块/用例计数。Agent 不得自行 monkeypatch `_git_add_paths`、修改 `.gitignore` 或手改 HTML / `report-data.json` 绕过发布校验。
 - **Markdown**：由固定 Markdown 模板用同一份 `report-data.json` 渲染，发布到 Cumora 云文档。同一 `requirement_key` 只维护一份当前主文档，文件名 `<requirement_key>-审查报告.md`；新一次审查更新覆盖为最近一次结果，不在 Cumora 建时间戳历史。历史以文档仓库中带时间戳的 HTML 与数据目录为准。
 - **完成判定**：HTML 推送后核对远端提交与全部应发布文件存在，再完成 Cumora 文档创建或更新并核对写入结果。任一步失败都不向触发人声称已完整发布，应明确说明成功部分与失败原因；失败时保留本次生成产物，不写虚假链接。
 - **历史口径**：已发布的 `-data/report-data.json` 是 UT “基线 / 上次”的权威历史来源；不维护第二套历史数据库。同一需求集合、同一次 run 不重复计入历史；发布失败不得记为已完成历史，对比只使用远端核验成功的历史报告。
@@ -879,5 +880,5 @@ HTML 与 Markdown 顺序固定：
 - [ ] HTML 与 Markdown 由固定模板、同一份数据生成；没有手改版式、模块顺序、文案或 AI 自行增加结论。
 - [ ] 问题详情保留“建议动作”；AI 提示词以问题类型对应开头，仅包含“现状问题 / 处理方案 / 验收标准”，HTML 可展开并一键复制完整内容，Markdown 用代码块展示相同提示词。
 - [ ] 报告固定包含 `01 审查概览`、`02 评审问题`、`03 UT 覆盖率`、`04 TC 真实执行`、`05 评审范围`；未执行或失败状态符合 §9.6，不产生 `0%`、空图或伪造明细。
-- [ ] HTML、数据与按策略保留的证据位于 `<report_root>/<端或跨端>/<模块或跨模块>/` 规定路径；`-data/` 只含 `report-data.json`，证据索引与限制记录完整。
+- [ ] HTML、数据与轻量证据汇总位于 `<report_root>/<端或跨端>/<模块或跨模块>/` 规定路径；`-data/` 只含 `report-data.json` 与可选 `evidence-summary.json`，不发布 `.data/`、`.staging/`、XML、覆盖率原文或截图。
 - [ ] HTML 已在独立发布 worktree 中推送并核验，Markdown 已更新同一需求集合的 Cumora 主文档；任一步失败均如实反馈，未伪造成功或链接。

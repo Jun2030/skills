@@ -625,68 +625,76 @@ class PublishSafetyTests(unittest.TestCase):
                     render_info,
                 )
 
-    def test_evidence_publish_preserves_previous_run_files_and_indices(self) -> None:
+    def test_evidence_summary_publish_writes_only_lightweight_json(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             run_dir = root / "run"
             publish_root = root / "publish"
-            evidence_rel = "docs/审查报告/端/模块/.data/evidence"
-            config = {
-                "publish": {
-                    "evidence": {
-                        "enabled": True,
-                        "maxFileBytes": 4096,
-                        "maxTotalBytes": 16384,
+            summary_rel = (
+                f"docs/审查报告/端/模块/1-{RUN_ID}-data/evidence-summary.json"
+            )
+            run_id = "20261222-163654-aaaaaaa"
+            module_dir = run_dir / "evidence" / "ut" / run_id / "module"
+            staging_dir = (
+                run_dir / "evidence" / "ut" / run_id / ".staging" / "m-1" / "r0"
+            )
+            staging_dir.mkdir(parents=True)
+            (staging_dir / "TEST-staged.xml").write_text(
+                "<testsuite/>", encoding="utf-8"
+            )
+            module_dir.mkdir(parents=True, exist_ok=True)
+            (module_dir / "TEST-report.xml").write_text(
+                "<testsuite/>", encoding="utf-8"
+            )
+            (module_dir / "summary.json").write_text(
+                json.dumps({"target": "module", "tests": {"total": 3, "passed": 3, "failed": 0, "skipped": 0}}),
+                encoding="utf-8",
+            )
+            (module_dir / "command.json").write_text(
+                json.dumps(
+                    {
+                        "command": ["mvn", "test", "-Ddb.password=topsecret"],
+                        "exitCode": 0,
+                        "timedOut": False,
+                        "elapsedSeconds": 1.25,
+                        "internalNote": "should not leak",
                     }
-                }
-            }
-            first_run = "20261222-163654-aaaaaaa"
-            second_run = "20261222-170000-bbbbbbb"
-            first = run_dir / "evidence" / "ut" / first_run / "module" / "run.log"
-            first.parent.mkdir(parents=True)
-            first.write_text("first run", encoding="utf-8")
-            summary1, staged1 = runner._stage_publish_evidence(
-                run_dir=run_dir,
-                run_id=first_run,
-                publish_root=publish_root,
-                evidence_rel_root=evidence_rel,
-                config=config,
-                extra_secrets=(),
-            )
-            second = run_dir / "evidence" / "ut" / second_run / "module" / "run.log"
-            second.parent.mkdir(parents=True)
-            second.write_text("second run", encoding="utf-8")
-            summary2, staged2 = runner._stage_publish_evidence(
-                run_dir=run_dir,
-                run_id=second_run,
-                publish_root=publish_root,
-                evidence_rel_root=evidence_rel,
-                config=config,
-                extra_secrets=(),
-            )
-            evidence_root = publish_root / evidence_rel
-            self.assertEqual(
-                (evidence_root / "ut" / first_run / "module" / "run.log").read_text(
-                    encoding="utf-8"
                 ),
-                "first run",
+                encoding="utf-8",
             )
-            self.assertEqual(
-                (evidence_root / "ut" / second_run / "module" / "run.log").read_text(
-                    encoding="utf-8"
-                ),
-                "second run",
+            (module_dir / "run.log").write_text(
+                "token=supersecret123\n" + ("x" * 5000) + "\nBUILD SUCCESS\n",
+                encoding="utf-8",
             )
-            self.assertNotEqual(summary1["index"], summary2["index"])
-            self.assertTrue((publish_root / summary1["index"]).is_file())
-            self.assertTrue((publish_root / summary2["index"]).is_file())
-            self.assertEqual(len(staged1), 2)
-            self.assertEqual(len(staged2), 3)
+            summary, size = runner._stage_publish_evidence_summary(
+                run_dir=run_dir,
+                run_id=run_id,
+                publish_root=publish_root,
+                summary_rel_path=summary_rel,
+                extra_secrets=("topsecret", "supersecret123"),
+            )
+            out_files = [
+                p.relative_to(publish_root).as_posix()
+                for p in publish_root.rglob("*")
+                if p.is_file()
+            ]
+            self.assertEqual(out_files, [summary_rel])
+            self.assertFalse((publish_root / "docs" / "审查报告" / "端" / "模块" / ".data").exists())
+            raw_text = (publish_root / summary_rel).read_text(encoding="utf-8")
+            self.assertNotIn("topsecret", raw_text)
+            self.assertNotIn("supersecret123", raw_text)
+            self.assertLess(size, 8192)
+            self.assertEqual(summary["ut"]["moduleCount"], 1)
+            module_entry = summary["ut"]["modules"][0]
+            self.assertEqual(module_entry["summary"]["tests"]["total"], 3)
+            self.assertEqual(module_entry["command"]["exitCode"], 0)
+            self.assertNotIn("internalNote", module_entry["command"])
+            self.assertIn("BUILD SUCCESS", module_entry["runLogDigest"])
 
     def test_git_add_paths_batches_long_staging_commands(self) -> None:
         repo = Path("C:/synthetic/publish")
         paths = [
-            f"docs/审查报告/端/模块/.data/evidence/ut/{RUN_ID}/item-{index:04d}-"
+            f"docs/审查报告/端/模块/report-{index:04d}-"
             + ("x" * 120)
             for index in range(260)
         ]
@@ -703,27 +711,11 @@ class PublishSafetyTests(unittest.TestCase):
         for args in calls:
             self.assertEqual(args[:2], ["git", "-C"])
             self.assertEqual(Path(args[2]), repo)
-            self.assertEqual(args[3:6], ["-c", "core.longpaths=true", "add"])
-            self.assertEqual(args[6:7], ["--"])
-            batch = args[7:]
+            self.assertEqual(args[3:5], ["add", "--"])
+            batch = args[5:]
             self.assertNotIn("-f", args[:7])
+            self.assertNotIn("core.longpaths=true", args)
             self.assertLessEqual(sum(len(item) + 4 for item in batch), 12000)
-
-        calls.clear()
-        with patch.object(runner, "run", side_effect=fake_run):
-            runner._git_add_paths(repo, paths, force=True)
-
-        self.assertGreater(len(calls), 1)
-        flattened: list[str] = []
-        for args in calls:
-            self.assertEqual(args[:2], ["git", "-C"])
-            self.assertEqual(Path(args[2]), repo)
-            self.assertEqual(args[3:6], ["-c", "core.longpaths=true", "add"])
-            self.assertEqual(args[6:8], ["-f", "--"])
-            batch = args[8:]
-            self.assertLessEqual(sum(len(item) + 4 for item in batch), 12000)
-            flattened.extend(batch)
-        self.assertEqual(flattened, paths)
 
     def test_git_add_paths_preserves_failure_details(self) -> None:
         failed = subprocess.CompletedProcess(["git"], 128, "", "index locked")

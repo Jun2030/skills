@@ -60,8 +60,8 @@ from review_common import (
     write_text,
 )
 from review_evidence import (
+    build_lightweight_evidence_summary,
     collect_configured_secrets,
-    prepare_evidence_tree,
     redact_sensitive_text,
     redact_sensitive_value,
 )
@@ -3885,19 +3885,20 @@ def _evidence_manifest_record(
     summary: dict[str, Any],
     *,
     rel_dir: str,
+    data_dir_name: str,
+    published_bytes: int,
 ) -> dict[str, Any]:
-    return {
-        "root": f"{rel_dir}/.data/evidence",
-        "index": summary.get(
-            "index",
-            f"{rel_dir}/.data/evidence/evidence-index.json",
-        ),
-        "includedCount": summary["includedCount"],
-        "skippedCount": summary["skippedCount"],
-        "publishedBytes": summary["publishedBytes"],
-        "limits": summary["limits"],
-        "skipped": summary["skipped"],
+    ut_info = summary.get("ut") if isinstance(summary.get("ut"), dict) else {}
+    tc_info = summary.get("tc") if isinstance(summary.get("tc"), dict) else None
+    record: dict[str, Any] = {
+        "mode": "lightweight_summary",
+        "path": f"{rel_dir}/{data_dir_name}/evidence-summary.json",
+        "publishedBytes": published_bytes,
+        "utModuleCount": int(ut_info.get("moduleCount") or 0),
     }
+    if tc_info is not None:
+        record["tcCaseCount"] = int(tc_info.get("caseCount") or 0)
+    return record
 
 
 def _safe_path_component(value: Any, label: str) -> str:
@@ -4007,66 +4008,32 @@ def _verify_rendered_content(
         )
 
 
-def _stage_publish_evidence(
+def _stage_publish_evidence_summary(
     *,
     run_dir: Path,
     run_id: str,
     publish_root: Path,
-    evidence_rel_root: str,
-    config: dict[str, Any],
+    summary_rel_path: str,
     extra_secrets: Sequence[str],
-) -> tuple[dict[str, Any], list[str]]:
-    stage_root = run_dir / "rendered" / f".evidence-stage-{run_id}"
-    if stage_root.exists():
-        shutil.rmtree(stage_root)
-    try:
-        summary = prepare_evidence_tree(
-            run_dir=run_dir,
-            destination_root=stage_root,
-            config=config,
-            extra_secrets=extra_secrets,
-        )
-        destination_root = publish_root / evidence_rel_root
-        destination_root.mkdir(parents=True, exist_ok=True)
-        staged: list[str] = []
-        for relative_raw in summary.get("files") or []:
-            relative = Path(str(relative_raw))
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ReviewError(f"unsafe evidence path: {relative_raw}")
-            source = _path_within(stage_root / relative, stage_root, label="evidence source")
-            destination = _path_within(
-                destination_root / relative,
-                destination_root,
-                label="evidence destination",
-            )
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
-            staged.append(f"{evidence_rel_root}/{relative.as_posix()}")
-        index_name = f"evidence-index-{run_id}.json"
-        index_source = _path_within(
-            stage_root / "evidence-index.json",
-            stage_root,
-            label="evidence index source",
-        )
-        index_destination = _path_within(
-            destination_root / index_name,
-            destination_root,
-            label="evidence index destination",
-        )
-        shutil.copyfile(index_source, index_destination)
-        staged.append(f"{evidence_rel_root}/{index_name}")
-        summary["index"] = f"{evidence_rel_root}/{index_name}"
-        return summary, sorted(staged)
-    finally:
-        if stage_root.exists():
-            shutil.rmtree(stage_root)
+) -> tuple[dict[str, Any], int]:
+    summary = build_lightweight_evidence_summary(
+        run_dir=run_dir,
+        run_id=run_id,
+        extra_secrets=extra_secrets,
+    )
+    destination = _path_within(
+        publish_root / summary_rel_path,
+        publish_root,
+        label="evidence summary destination",
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    write_json(destination, summary)
+    return summary, destination.stat().st_size
 
 
 def _git_add_paths(
     repo: Path,
     paths: Sequence[str],
-    *,
-    force: bool = False,
 ) -> None:
     budget = 12000
     batch: list[str] = []
@@ -4075,9 +4042,7 @@ def _git_add_paths(
     def flush() -> None:
         if not batch:
             return
-        command = ["git", "-C", repo, "-c", "core.longpaths=true", "add"]
-        if force:
-            command.append("-f")
+        command = ["git", "-C", repo, "add"]
         command.extend(["--", *batch])
         add = run(
             command,
@@ -4167,7 +4132,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     rel_dir = f"{report_root}/{end_bucket}/{module_bucket}"
     rel_html = f"{rel_dir}/{html_name}"
     rel_data = f"{rel_dir}/{data_dir_name}/report-data.json"
-    message = f"docs(review): add {timestamp}"
+    message = f"docs(review): #0000 add {timestamp}"
     for requirement in data["meta"]["requirements"]:
         if re.search(requirement_regex(str(requirement["id"])), message):
             raise ReviewError("commit message must not contain requirement numbers")
@@ -4196,7 +4161,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         raise ReviewError("publish worktree must be inside the run worktree root")
     evidence_enabled = _publish_evidence_enabled(config)
     evidence_file_count, evidence_source_bytes = _evidence_source_stats(run_dir)
-    evidence_rel_root = f"{rel_dir}/.data/evidence"
+    rel_evidence_summary = f"{rel_dir}/{data_dir_name}/evidence-summary.json"
     plan = {
         "run_id": manifest.get("run_id"),
         "requirement_key": req_key,
@@ -4204,16 +4169,21 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "branch": branch,
         "html_path": rel_html,
         "data_path": rel_data,
+        "evidence_summary_path": (
+            rel_evidence_summary
+            if evidence_enabled and evidence_file_count
+            else None
+        ),
         "commit_message": message,
-        "forcedAdd": True,
-        "forceAddReason": "publish allowlist is scope-verified before staging and may include gitignored *.json/*.xml evidence",
-        "longPaths": True,
+        "forcedAdd": False,
+        "longPaths": False,
         "push": not args.no_push,
         "retry_limit": 2,
         "worktree": str(publish_root),
         "evidence": {
             "enabled": evidence_enabled,
-            "root": evidence_rel_root,
+            "mode": "lightweight_summary",
+            "path": rel_evidence_summary,
             "sourceFiles": evidence_file_count,
             "sourceBytes": evidence_source_bytes,
         },
@@ -4251,41 +4221,41 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
             shutil.copyfile(data_file, dest_data)
             evidence_summary: dict[str, Any] | None = None
             evidence_staged: list[str] = []
+            evidence_summary_bytes = 0
             if evidence_enabled and evidence_file_count:
-                evidence_summary, evidence_staged = _stage_publish_evidence(
-                    run_dir=run_dir,
-                    run_id=run_id,
-                    publish_root=publish_root,
-                    evidence_rel_root=evidence_rel_root,
-                    config=config,
-                    extra_secrets=extra_secrets,
+                evidence_summary, evidence_summary_bytes = (
+                    _stage_publish_evidence_summary(
+                        run_dir=run_dir,
+                        run_id=run_id,
+                        publish_root=publish_root,
+                        summary_rel_path=rel_evidence_summary,
+                        extra_secrets=extra_secrets,
+                    )
                 )
+                evidence_staged = [rel_evidence_summary]
             add_paths = [rel_html, rel_data, *evidence_staged]
-            _git_add_paths(publish_root, add_paths, force=True)
+            _git_add_paths(publish_root, add_paths)
             staged_paths = git_paths(
                 publish_root, "diff", "--cached", "--name-only", "-z"
             )
             allowed_prefix = report_root + "/"
             expected_staged = sorted([rel_html, rel_data, *evidence_staged])
+            forbidden_staged = [
+                path
+                for path in staged_paths
+                if ".data/" in f"/{path}" or "/.staging/" in f"/{path}" or path.endswith(".xml")
+            ]
             if (
                 staged_paths != expected_staged
                 or any(not path.startswith(allowed_prefix) for path in staged_paths)
+                or forbidden_staged
             ):
                 raise ReviewError(
                     "staged paths violate publish scope: "
                     + ", ".join(staged_paths or ["<empty>"])
                 )
             commit = run(
-                [
-                    "git",
-                    "-C",
-                    publish_root,
-                    "-c",
-                    "core.longpaths=true",
-                    "commit",
-                    "-m",
-                    message,
-                ],
+                ["git", "-C", publish_root, "commit", "-m", message],
                 check=False,
             )
             if commit.returncode != 0:
@@ -4303,11 +4273,15 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     "commit_message": message,
                     "html_path": rel_html,
                     "data_path": rel_data,
-                    "forcedAdd": True,
-                    "forceAddReason": plan["forceAddReason"],
-                    "longPaths": True,
+                    "forcedAdd": False,
+                    "longPaths": False,
                     "evidence": (
-                        _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
+                        _evidence_manifest_record(
+                            evidence_summary,
+                            rel_dir=rel_dir,
+                            data_dir_name=data_dir_name,
+                            published_bytes=evidence_summary_bytes,
+                        )
                         if evidence_summary
                         else None
                     ),
@@ -4357,11 +4331,15 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 "commit_message": message,
                 "html_path": rel_html,
                 "data_path": rel_data,
-                "forcedAdd": True,
-                "forceAddReason": plan["forceAddReason"],
-                "longPaths": True,
+                "forcedAdd": False,
+                "longPaths": False,
                 "evidence": (
-                    _evidence_manifest_record(evidence_summary, rel_dir=rel_dir)
+                    _evidence_manifest_record(
+                        evidence_summary,
+                        rel_dir=rel_dir,
+                        data_dir_name=data_dir_name,
+                        published_bytes=evidence_summary_bytes,
+                    )
                     if evidence_summary
                     else None
                 ),
@@ -4402,9 +4380,8 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "commit_message": message,
         "html_path": rel_html,
         "data_path": rel_data,
-        "forcedAdd": True,
-        "forceAddReason": plan["forceAddReason"],
-        "longPaths": True,
+        "forcedAdd": False,
+        "longPaths": False,
         "pushed": False,
         "verified": False,
         "attempts": attempts_used,
