@@ -1297,6 +1297,7 @@ DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+AUTO_FINAL_SCREENSHOT_TIMEOUT_MS = 10000
 
 
 def _app_origin_match_js(app_origin: str, indent: str = "  ") -> list[str]:
@@ -5445,12 +5446,18 @@ def _execute_case(
         case_dir.mkdir(parents=True, exist_ok=True)
         screenshot_dir.mkdir(parents=True, exist_ok=True)
         case_on_app_page = _is_mobile_document(document_path)
+        screenshots_taken = 0
+        has_goto_action = False
+        goto_succeeded = False
+        page_action_succeeded = False
         for step, raw_action in enumerate(browser_actions, 1):
             remaining_ms = int((case_deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
                 action_errors.append(f"CASE_TIMEOUT: 浏览器步骤超过 {timeout_seconds}s 上限")
                 break
             kind = _canonical_action_type(raw_action.get("type") or raw_action.get("action"))
+            if kind == "goto":
+                has_goto_action = True
             screenshot_path = (
                 screenshot_dir / f"{case_id}-{step:02d}.png"
                 if kind == "screenshot"
@@ -5600,10 +5607,13 @@ def _execute_case(
             response = dict(response)
             output_text = response.pop("_output", None)
             if kind == "goto" and response.get("ok") is not False:
+                goto_succeeded = True
                 case_on_app_page = is_app_page_url(
                     response.get("url") or normalized.get("url"),
                     environment.app_origin,
                 )
+            elif kind != "apiRequest" and response.get("ok") is not False:
+                page_action_succeeded = True
             if output_text:
                 logs["browser"].append({"step": step, "output": str(output_text)})
             response_for_log = response
@@ -5638,6 +5648,7 @@ def _execute_case(
                     action_errors.append(str(response.get("error") or "SCREENSHOT_MISSING: 截图未生成文件"))
                     continue
                 stats.screenshots += 1
+                screenshots_taken += 1
             elif kind == "snapshot":
                 snapshot_text = str(response.get("snapshot") or response.get("text") or "")
                 snapshot_dir = case_dir / "snapshots"
@@ -5770,6 +5781,108 @@ def _execute_case(
                     stats.blocker_chain.append({"stage": "browser_apiRequest", "step": step, "method": req_method, "path": create_path, "error": msg_err})
             elif response.get("ok") is False:
                 action_errors.append(f"{kind}: {response.get('error') or '动作执行失败'}")
+        page_ready_for_final_shot = goto_succeeded if has_goto_action else page_action_succeeded
+        if screenshots_taken == 0 and page_ready_for_final_shot:
+            final_shot_path = screenshot_dir / f"{case_id}-auto-final.png"
+            final_shot_path.unlink(missing_ok=True)
+            auto_step = len(browser_actions) + 1
+            auto_logical_path = (
+                f".data/evidence/tc/{run_id}/{doc_id}/{case_id}/screenshots/"
+                f"{final_shot_path.name}"
+            )
+            try:
+                auto_action = normalize_browser_action(
+                    {"type": "screenshot", "fullPage": False},
+                    environment=environment,
+                    variables=variables,
+                    timeout_ms=AUTO_FINAL_SCREENSHOT_TIMEOUT_MS,
+                    screenshot_path=final_shot_path,
+                    default_origin="app" if _is_mobile_document(document_path) else "web",
+                )
+                auto_log_action = dict(auto_action)
+                auto_log_action["path"] = auto_logical_path
+                auto_context = BrowserActionContext(
+                    session=action_session,
+                    run_id=run_id,
+                    case_id=case_id,
+                    step=auto_step,
+                    timeout_ms=AUTO_FINAL_SCREENSHOT_TIMEOUT_MS,
+                    evidence_dir=case_dir,
+                    screenshot_path=final_shot_path,
+                    app_origin=environment.app_origin,
+                    web_origin=environment.web_origin,
+                    auth_token="",
+                )
+                auto_response = adapter.execute(auto_action, auto_context)
+                if not isinstance(auto_response, dict):
+                    auto_response = {"ok": False, "error": "invalid adapter response"}
+                auto_response = dict(auto_response)
+                auto_output = auto_response.pop("_output", None)
+                auto_ok = (
+                    auto_response.get("ok") is not False
+                    and _screenshot_from_response(auto_response, final_shot_path)
+                )
+                if auto_ok:
+                    stats.screenshots += 1
+                    resolved_final = final_shot_path.resolve()
+                    auto_variants = sorted(
+                        {
+                            str(final_shot_path),
+                            final_shot_path.as_posix(),
+                            str(resolved_final),
+                            resolved_final.as_posix(),
+                        },
+                        key=len,
+                        reverse=True,
+                    )
+                    auto_response_for_log = _replace_text_values(
+                        auto_response,
+                        [
+                            (variant, auto_logical_path)
+                            for variant in auto_variants
+                            if variant
+                        ],
+                    )
+                    auto_entry: dict[str, Any] = {
+                        "step": auto_step,
+                        "auto": True,
+                        "action": auto_log_action,
+                        "response": auto_response_for_log,
+                    }
+                    if auto_output:
+                        auto_entry["output"] = str(auto_output)
+                    logs["browser"].append(auto_entry)
+                else:
+                    final_shot_path.unlink(missing_ok=True)
+                    logs["browser"].append(
+                        {
+                            "step": auto_step,
+                            "auto": True,
+                            "action": auto_log_action,
+                            "response": {
+                                "ok": False,
+                                "error": "AUTO_FINAL_SCREENSHOT_FAILED: "
+                                + str(auto_response.get("error") or "截图未生成文件"),
+                            },
+                        }
+                    )
+            except Exception as exc:
+                final_shot_path.unlink(missing_ok=True)
+                logs["browser"].append(
+                    {
+                        "step": auto_step,
+                        "auto": True,
+                        "action": {
+                            "type": "screenshot",
+                            "fullPage": False,
+                            "path": auto_logical_path,
+                        },
+                        "response": {
+                            "ok": False,
+                            "error": f"AUTO_FINAL_SCREENSHOT_FAILED: {type(exc).__name__}: {exc}",
+                        },
+                    }
+                )
         logs["browser"].append({"browser": "completed", "steps": len(browser_actions)})
     elif prereq_errors and browser_actions:
         logs["browser"].append(

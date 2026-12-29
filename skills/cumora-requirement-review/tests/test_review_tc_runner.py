@@ -283,6 +283,9 @@ def make_fake_browser(
                 "if kind == 'click' and action.get('target') == '#browser-error':",
                 "    print('TC_RUNNER_RESULT ' + json.dumps({'ok': False, 'error': '按钮不可点击'}))",
                 "    raise SystemExit(0)",
+                "if kind == 'clickText' and action.get('text') == '不存在的按钮':",
+                "    print('TC_RUNNER_RESULT ' + json.dumps({'ok': False, 'error': 'BUTTON_NOT_FOUND: 不存在的按钮'}, ensure_ascii=False))",
+                "    raise SystemExit(0)",
                 "if kind == 'click' and action.get('target') == '#crash-process':",
                 "    raise SystemExit(3)",
                 "result = {'ok': True}",
@@ -1006,7 +1009,7 @@ class ExecuteTcPlanTests(unittest.TestCase):
             self.assertEqual(data["failed"], 1)
             self.assertEqual(data["blocked"], 0)
             self.assertEqual(data["totalCases"], 2)
-            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["screenshots"], 2)
             self.assertEqual(data["browserLogs"], 2)
             self.assertEqual(data["readOnlyAssertions"], 2)
             self.assertEqual(data["cases"][0]["status"], "passed")
@@ -1019,10 +1022,107 @@ class ExecuteTcPlanTests(unittest.TestCase):
                     / "tc"
                     / RUN_ID
                     / "d01"
+                    / "TC-001"
+                    / "screenshots"
+                    / "TC-001-auto-final.png"
+                ).is_file()
+            )
+            self.assertTrue(
+                (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "d01"
                     / "TC-002"
                     / "screenshots"
                     / "TC-002-01.png"
                 ).is_file()
+            )
+
+    def test_auto_final_screenshot_for_passed_failed_and_browser_blocked_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cases = [
+                {"id": "TC-001", "title": "通过用例"},
+                {"id": "TC-002", "title": "失败用例", "priority": "P1"},
+                {"id": "TC-003", "title": "浏览器动作阻塞用例", "priority": "P1"},
+                {"id": "TC-004", "title": "未执行阻塞用例", "priority": "P2"},
+            ]
+            actions = {
+                "TC-001": {
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
+                    "dataSummary": "无造数",
+                },
+                "TC-002": {
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse"},
+                        {"type": "assertText", "text": "不存在的文案"},
+                    ],
+                    "dataSummary": "无造数",
+                },
+                "TC-003": {
+                    "browser": [
+                        {"type": "goto", "path": "/warehouse"},
+                        {"type": "clickText", "text": "不存在的按钮"},
+                        {"type": "assertText", "text": "创建成功"},
+                    ],
+                    "dataSummary": "无造数",
+                },
+                "TC-004": {
+                    "blockedReason": "缺少可造数接口",
+                    "browser": [],
+                    "dataSummary": "无造数",
+                },
+            }
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                root, cases, actions
+            )
+            result = tc_runner.execute_tc_plan(
+                run_dir,
+                manifest,
+                plan,
+                make_capabilities(),
+                environment,
+                browser_command=make_fake_browser(root),
+            )
+            self.assertEqual(result["status"], "COMPLETED")
+            data = result["data"]
+            assert_tc_schema(self, data)
+            self.assertEqual(data["passed"], 1)
+            self.assertEqual(data["failed"], 1)
+            self.assertEqual(data["blocked"], 2)
+            self.assertEqual(data["screenshots"], 3)
+            self.assertEqual(data["browserLogs"], 3)
+            by_id = {item["id"]: item for item in data["cases"]}
+            expected_status = {"TC-001": "passed", "TC-002": "failed", "TC-003": "blocked"}
+            for case_id, status in expected_status.items():
+                self.assertEqual(by_id[case_id]["status"], status)
+                self.assertEqual(by_id[case_id]["evidence"], "1 张截图")
+                self.assertEqual(
+                    by_id[case_id]["screenshots"],
+                    [f"TC-evidence/{case_id}/{case_id}-auto-final.png"],
+                )
+                shot = (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "d01"
+                    / case_id
+                    / "screenshots"
+                    / f"{case_id}-auto-final.png"
+                )
+                self.assertTrue(shot.is_file(), case_id)
+                self.assertGreater(shot.stat().st_size, 0)
+            self.assertEqual(by_id["TC-004"]["status"], "blocked")
+            self.assertEqual(by_id["TC-004"]["evidence"], "无执行证据")
+            self.assertEqual(by_id["TC-004"]["screenshots"], [])
+            self.assertFalse(
+                (run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-004").exists()
             )
 
     def test_blocked_reason_case_does_not_run_browser(self) -> None:
@@ -1412,7 +1512,7 @@ class PlanValidationTests(unittest.TestCase):
             self.assertEqual(data["retainedObjects"], 2)
             self.assertEqual(data["directWrites"], 0)
             self.assertEqual(data["readOnlyAssertions"], 3)
-            self.assertEqual(data["screenshots"], 1)
+            self.assertEqual(data["screenshots"], 2)
             self.assertEqual(data["browserLogs"], 2)
             self.assertEqual(
                 [(item["id"], item["status"]) for item in data["cases"]],
@@ -1433,6 +1533,18 @@ class PlanValidationTests(unittest.TestCase):
                     / "TC-001"
                     / "screenshots"
                     / "TC-001-02.png"
+                ).is_file()
+            )
+            self.assertTrue(
+                (
+                    run_dir
+                    / "evidence"
+                    / "tc"
+                    / RUN_ID
+                    / "d01"
+                    / "TC-003"
+                    / "screenshots"
+                    / "TC-003-auto-final.png"
                 ).is_file()
             )
             tc1_dir = run_dir / "evidence" / "tc" / RUN_ID / "d01" / "TC-001"
@@ -2651,7 +2763,7 @@ class EgoLifecycleAndFixtureSafetyTests(unittest.TestCase):
             self.assertEqual(runtime.login_profile_id, "profile-explicit")
             self.assertEqual(
                 runtime.events,
-                ["probe", "login", "action", "session-finish"],
+                ["probe", "login", "action", "action", "session-finish"],
             )
             self.assertEqual([item["id"] for item in runtime.profiles], ["profile-explicit"])
 
@@ -3405,6 +3517,60 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
                 f"script[{index}] invalid: {completed.stderr[:400]}",
             )
 
+    def test_mobile_screenshot_script_applies_emulation_before_capture(self) -> None:
+        app_origin = "https://apptest.irecircle.com/mobile/#"
+        web_origin = "https://test.irecircle.com"
+        script = tc_runner.build_ego_browser_script(
+            "sess",
+            {
+                "type": "screenshot",
+                "path": "C:/temp/shots/TC-001-auto-final.png",
+                "fullPage": False,
+            },
+            timeout_ms=10000,
+            profile_id="prof-1",
+            app_origin=app_origin,
+            web_origin=web_origin,
+            app_auth_token="",
+        )
+        self.assertIn("isAppPage(String(await page.url() || ''))", script)
+        self.assertIn(json.dumps(tc_runner.MOBILE_VIEWPORT), script)
+        self.assertIn(
+            "mobile: true, screenWidth: 390, screenHeight: 844",
+            script,
+        )
+        self.assertIn(json.dumps(tc_runner.MOBILE_USER_AGENT), script)
+        capture_index = script.index("await page.screenshot(")
+        self.assertLess(
+            script.index("Emulation.setDeviceMetricsOverride"),
+            capture_index,
+        )
+        self.assertLess(
+            script.index("Emulation.setTouchEmulationEnabled"),
+            capture_index,
+        )
+        self.assertLess(
+            script.index("Emulation.setEmitTouchEventsForMouse"),
+            capture_index,
+        )
+        self.assertLess(
+            script.index("Emulation.setUserAgentOverride"),
+            capture_index,
+        )
+        node = shutil.which("node")
+        if node:
+            completed = subprocess.run(
+                [node, "--input-type=module", "--check"],
+                input=script,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr[:400])
+
     def test_execute_case_mobile_and_web_token_scope(self) -> None:
         class _RecordingAdapter:
             def __init__(self) -> None:
@@ -3416,6 +3582,11 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
                     return {"ok": True, "actual": "创建成功"}
                 if action["type"] == "goto":
                     return {"ok": True, "url": action["url"]}
+                if action["type"] == "screenshot":
+                    shot = Path(action["path"])
+                    shot.parent.mkdir(parents=True, exist_ok=True)
+                    shot.write_bytes(b"\x89PNG\r\n\x1a\nauto-final")
+                    return {"ok": True, "path": str(shot)}
                 return {"ok": True, "status": 200, "body": {"success": True}}
 
         mobile_doc = "docs/mobile_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"
@@ -3460,7 +3631,7 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
                 request_timeout_seconds=10,
             )
             self.assertEqual(payload["status"], "passed", payload.get("note"))
-            self.assertEqual(len(adapter.calls), 5)
+            self.assertEqual(len(adapter.calls), 6)
             self.assertEqual(
                 adapter.calls[0][0]["url"],
                 "https://apptest.example.com/mobile/#/pages/workbench/index",
@@ -3470,6 +3641,16 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
             self.assertEqual(adapter.calls[2][0]["url"], "https://test.example.com/warehouse")
             self.assertEqual(adapter.calls[2][1].auth_token, "")
             self.assertEqual(adapter.calls[3][1].auth_token, "")
+            auto_action, auto_context = adapter.calls[5]
+            self.assertEqual(auto_action["type"], "screenshot")
+            self.assertTrue(auto_action["path"].endswith("TC-001-auto-final.png"))
+            self.assertEqual(auto_context.auth_token, "")
+            self.assertEqual(auto_context.app_origin, env.app_origin)
+            self.assertEqual(payload["evidence"], "1 张截图")
+            self.assertEqual(
+                payload["screenshots"],
+                ["TC-evidence/TC-001/TC-001-auto-final.png"],
+            )
             self.assertEqual(len(auth_calls), 2)
             self.assertNotIn("fake-mobile-auth-token", json.dumps(payload, ensure_ascii=False))
 
@@ -3481,7 +3662,7 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
                 {"type": "assertText", "target": "body", "contains": "创建成功"},
             ]
             web_adapter = _RecordingAdapter()
-            tc_runner._execute_case(
+            web_payload, _ = tc_runner._execute_case(
                 web_case,
                 manifest=manifest,
                 environment=env,
@@ -3499,8 +3680,15 @@ class MobileEmulationAndSessionTests(unittest.TestCase):
                 secret_pool=["fake-mobile-auth-token"],
                 request_timeout_seconds=10,
             )
-            self.assertEqual(len(web_adapter.calls), 2)
+            self.assertEqual(len(web_adapter.calls), 3)
+            self.assertEqual(web_adapter.calls[2][0]["type"], "screenshot")
+            self.assertTrue(web_adapter.calls[2][0]["path"].endswith("TC-001-auto-final.png"))
+            self.assertEqual(web_adapter.calls[2][1].web_origin, env.web_origin)
             self.assertTrue(all(ctx.auth_token == "" for _, ctx in web_adapter.calls))
+            self.assertEqual(
+                web_payload["screenshots"],
+                ["TC-evidence/TC-001/TC-001-auto-final.png"],
+            )
             self.assertEqual(len(auth_calls), auth_before_web)
 
     def test_ego_adapter_redacts_token_on_script_failure(self) -> None:
