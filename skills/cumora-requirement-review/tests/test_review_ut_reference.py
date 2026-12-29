@@ -244,6 +244,8 @@ class ReferenceCoverageExecutionTests(unittest.TestCase):
             summary = json.loads((evidence_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["failureCategory"], "COVERAGE_REPORT_MISSING")
             self.assertEqual(summary["tests"]["failed"], 1)
+            self.assertEqual(summary["failures"], "1 项失败：bad")
+            self.assertEqual(ctx.exception.failures, "1 项失败：bad")
             self.assertEqual(summary["referenceActual"]["lineCovered"], 1)
             self.assertEqual(summary["referenceActual"]["lineTotal"], 2)
             self.assertEqual(summary["referenceActual"]["lineRate"], 50.0)
@@ -496,6 +498,17 @@ class ReferenceCoverageExecutionTests(unittest.TestCase):
         self.assertIn("覆盖率报告未生成", md_text)
         self.assertIn("17.8%（89164/502201）*", md_text)
         self.assertIn("67.2%（5919/8812）*", md_text)
+        self.assertIn("单测失败 68 项：68 项失败", md_text)
+        self.assertIn("未完成模块 1 个", md_text)
+
+        with_detail = copy.deepcopy(partial)
+        with_detail["execution"]["ut"]["moduleOutcomes"][0]["failures"] = (
+            "68 项失败：caseA、caseB 等"
+        )
+        _, md_detail = report.validate_and_render_report(
+            with_detail, manifest=manifest
+        )
+        self.assertIn("单测失败 68 项：68 项失败：caseA、caseB 等", md_detail)
 
         completed_with_ref = copy.deepcopy(partial)
         completed_with_ref["execution"]["ut"]["status"] = "PARTIAL"
@@ -541,6 +554,35 @@ class ReferenceCoverageExecutionTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(runner._validate_extension_provenance(run_dir, manifest, report_data), [])
+
+    def test_run_ut_execution_keeps_failed_module_failures_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, run_dir = _make_web_fixture(Path(tmp))
+            error = ut.UtExecutionError(
+                "单测已完整执行 3 项（通过 2 项、失败 1 项）；未生成覆盖率报告",
+                category="COVERAGE_REPORT_MISSING",
+                evidence_path="",
+                tests={"total": 3, "passed": 2, "failed": 1, "duration": "00:01"},
+                failures="1 项失败：bad",
+            )
+            with (
+                mock.patch.object(ut, "_prepare_targets", return_value=[target]),
+                mock.patch.object(ut, "_source_repo_path_for", return_value=None),
+                mock.patch.object(ut, "_execute_target", side_effect=error),
+            ):
+                result = ut.run_ut_execution(
+                    run_dir,
+                    {"run_id": "run-fail", "timezone": "Asia/Shanghai"},
+                    {},
+                    timeout=30,
+                )
+            self.assertEqual(result["status"], "FAILED")
+            outcome = result["moduleOutcomes"][0]
+            self.assertEqual(
+                outcome["tests"],
+                {"total": 3, "passed": 2, "failed": 1, "duration": "00:01"},
+            )
+            self.assertEqual(outcome["failures"], "1 项失败：bad")
 
 
 if __name__ == "__main__":

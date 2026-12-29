@@ -3110,13 +3110,12 @@ def _markdown_module_outcomes_table(execution: dict[str, Any]) -> list[str]:
             )
             + " |"
         )
-        if is_completed:
-            note = str(item.get("failures") or "").strip()
-            if note:
-                failure_notes.append(note)
-            elif tests and int(tests.get("failed") or 0) > 0:
-                failure_notes.append(f"{tests.get('failed')} 项失败")
-        else:
+        note = str(item.get("failures") or "").strip()
+        if note:
+            failure_notes.append(note)
+        elif tests and int(tests.get("failed") or 0) > 0:
+            failure_notes.append(f"{tests.get('failed')} 项失败")
+        if not is_completed:
             message = re.sub(r"\s+", " ", str(item.get("message") or "")).strip()
             unfinished_notes.append(
                 f"{name}（{status_label}）" + (f"：{message}" if message else "")

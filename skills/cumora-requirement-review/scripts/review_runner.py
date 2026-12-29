@@ -767,6 +767,7 @@ def _persist_extension_result(
             sanitized.get("progress"),
             run_id=evidence_run_id,
             message=str(sanitized.get("message") or ""),
+            module_outcomes=sanitized.get("moduleOutcomes"),
         )
         if (
             isinstance(evidence, dict)
@@ -818,6 +819,7 @@ def _partial_evidence_summary(
     *,
     run_id: str,
     message: str = "",
+    module_outcomes: Any = None,
 ) -> dict[str, Any] | None:
     data = data if isinstance(data, dict) else {}
     progress = progress if isinstance(progress, dict) else {}
@@ -835,7 +837,29 @@ def _partial_evidence_summary(
     evidence_path = ""
     if kind == "ut":
         modules = data.get("modules") if isinstance(data.get("modules"), list) else []
-        if not modules:
+        records: list[dict[str, Any]] = []
+        if isinstance(module_outcomes, list):
+            for outcome in module_outcomes:
+                if not isinstance(outcome, dict):
+                    continue
+                tests = (
+                    outcome.get("tests")
+                    if isinstance(outcome.get("tests"), dict)
+                    else None
+                )
+                evidence_ref = str(outcome.get("evidencePath") or "").strip()
+                if tests is None and not evidence_ref:
+                    continue
+                records.append(tests or {})
+        if not records:
+            records = [
+                module.get("tests")
+                if isinstance(module.get("tests"), dict)
+                else {}
+                for module in modules
+                if isinstance(module, dict)
+            ]
+        if not records:
             if total <= 0 or not message.strip():
                 return None
             summary = (
@@ -843,16 +867,15 @@ def _partial_evidence_summary(
                 "已保留失败摘要与已生成的执行证据（如有）。"
             )
         else:
-            tests_total = 0
-            tests_failed = 0
-            for module in modules:
-                tests = module.get("tests") if isinstance(module, dict) else None
-                tests = tests if isinstance(tests, dict) else {}
-                tests_total += nonnegative_int(tests.get("total"))
-                tests_failed += nonnegative_int(tests.get("failed"))
+            tests_total = sum(
+                nonnegative_int(tests.get("total")) for tests in records
+            )
+            tests_failed = sum(
+                nonnegative_int(tests.get("failed")) for tests in records
+            )
             summary = (
                 f"已完成 {max(0, min(completed, total))}/{max(0, total)} 个模块；"
-                f"已保留 {len(modules)} 份模块执行记录、{tests_total} 项单测结果"
+                f"已保留 {len(records)} 份模块执行记录、{tests_total} 项单测结果"
                 f"（{tests_failed} 项失败）。"
             )
         if re.fullmatch(r"[A-Za-z0-9._-]+", run_id) and run_id not in {".", ".."}:
@@ -3186,6 +3209,7 @@ def _prepare_extension_inputs(
                 result.get("progress"),
                 run_id=evidence_run_id,
                 message=str(result.get("message") or ""),
+                module_outcomes=result.get("moduleOutcomes"),
             )
             if (
                 isinstance(evidence, dict)
@@ -3831,6 +3855,12 @@ def _validate_extension_provenance(
                                 errors.append(
                                     f"execution.ut.moduleOutcomes[{index}].tests.{key}: does not match evidence summary.json"
                                 )
+                    summary_failures = summary.get("failures")
+                    if isinstance(summary_failures, str) and summary_failures:
+                        if item.get("failures") != summary_failures:
+                            errors.append(
+                                f"execution.ut.moduleOutcomes[{index}].failures: does not match evidence summary.json"
+                            )
                     summary_ref_actual = summary.get("referenceActual")
                     if summary_ref_actual is not None or item.get("referenceActual") is not None:
                         if summary_ref_actual != item.get("referenceActual"):

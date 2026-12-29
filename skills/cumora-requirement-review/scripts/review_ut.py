@@ -57,11 +57,13 @@ class UtExecutionError(RuntimeError):
         category: str = "COMMAND_FAILED",
         evidence_path: str = "",
         tests: Mapping[str, Any] | None = None,
+        failures: str = "",
     ) -> None:
         super().__init__(message)
         self.category = category
         self.evidence_path = evidence_path
         self.tests = dict(tests) if tests else None
+        self.failures = failures
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,23 @@ def _duration_text(seconds: float) -> str:
     if total >= 3600:
         return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
     return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _failed_tests_note(tests: Mapping[str, Any]) -> str:
+    failed = int(tests.get("failed") or 0)
+    if failed <= 0:
+        return ""
+    names = [
+        str(name).split("#", 1)[-1]
+        for name in (tests.get("failed_names") or [])
+    ][:5]
+    if not names:
+        return f"{failed} 项失败"
+    return (
+        f"{failed} 项失败："
+        + "、".join(names)
+        + (" 等" if failed > len(names) else "")
+    )
 
 
 def _safe_name(value: str) -> str:
@@ -2007,6 +2026,7 @@ def _execute_target(
             message: str,
             reports: Sequence[Path] = (),
         ) -> str:
+            failure_note = _failed_tests_note(tests)
             summary_payload: dict[str, Any] = {
                 "target": target.name,
                 "status": status,
@@ -2027,6 +2047,8 @@ def _execute_target(
                 summary_payload["referenceChanged"] = reference_changed_payload
             if reference_tests_consistent is not None:
                 summary_payload["referenceFailedTestsMatchOriginal"] = reference_tests_consistent
+            if failure_note:
+                summary_payload["failures"] = failure_note
             evidence_path, evidence_dir = _copy_evidence(
                 run_dir=run_dir,
                 run_id=run_id,
@@ -2117,6 +2139,7 @@ def _classify_and_finish_target(
     reference_note: str,
     reference_tests_consistent: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    failure_note = _failed_tests_note(tests)
     excerpt = _extract_failure_excerpt(stdout, stderr)
     junit_parse_error = str(command_record.get("junitParseError") or "")
     ref_sentence = _reference_summary_sentence(
@@ -2225,18 +2248,10 @@ def _classify_and_finish_target(
             category=category,
             evidence_path=evidence_path,
             tests=failure_test_counts(),
+            failures=failure_note,
         ) from exc
     test_seconds = max(0, int(round(float(tests["seconds"] or elapsed))))
-    failures = ""
-    if tests["failed"]:
-        names = [
-            name.split("#", 1)[-1] for name in tests["failed_names"][:5]
-        ]
-        failures = (
-            f"{tests['failed']} 项失败："
-            + "、".join(names)
-            + (" 等" if tests["failed"] > len(names) else "")
-        )
+    failures = failure_note
     evidence_path, _ = _copy_evidence(
         run_dir=run_dir,
         run_id=run_id,
@@ -2418,6 +2433,12 @@ def run_ut_execution(
             }
             if reference_actual_value is not None:
                 outcome_item["referenceActual"] = reference_actual_value
+            if (
+                isinstance(exc, UtExecutionError)
+                and exc.failures
+                and outcome_item.get("tests")
+            ):
+                outcome_item["failures"] = exc.failures
             outcomes.append(outcome_item)
             continue
         completed += 1
@@ -2459,6 +2480,8 @@ def run_ut_execution(
             }
             if "referenceActual" in outcome:
                 item["referenceActual"] = outcome["referenceActual"]
+            if outcome.get("failures"):
+                item["failures"] = outcome["failures"]
             compact_outcomes.append(item)
         return redact_sensitive_value(
             {

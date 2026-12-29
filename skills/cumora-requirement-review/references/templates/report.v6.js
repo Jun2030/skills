@@ -576,11 +576,10 @@ function renderModuleOutcomesTableV6(extension){
     const testsTotal = tests ? Number(tests.total || 0) : null;
     const testsFailed = tests ? Number(tests.failed || 0) : null;
     const testsPassed = tests ? Math.max(0, testsTotal - testsFailed) : null;
-    if (isCompleted) {
-      const note = String(item.failures || '').trim();
-      if (note) failureNotes.push(note);
-      else if (tests && testsFailed > 0) failureNotes.push(`${testsFailed} 项失败`);
-    } else {
+    const note = String(item.failures || '').trim();
+    if (note) failureNotes.push(note);
+    else if (tests && testsFailed > 0) failureNotes.push(`${testsFailed} 项失败`);
+    if (!isCompleted) {
       const message = String(item.message || '').replace(/\s+/g, ' ').trim();
       unfinishedNotes.push(`${item.name || '—'}（${statusLabel}）${message ? `：${message}` : ''}`);
     }

@@ -355,6 +355,58 @@ class ExtensionResultHardeningTests(unittest.TestCase):
                 f".data/evidence/ut/{RUN_ID}/",
             )
 
+    def test_persist_partial_ut_result_counts_failed_module_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, manifest = self._manifest(Path(raw))
+            (run_dir / "evidence" / "ut" / RUN_ID).mkdir(parents=True)
+            result = {
+                "status": "PARTIAL",
+                "message": "svc-b coverage missing",
+                "progress": {"completed": 1, "total": 2},
+                "data": {
+                    "aggregate": {"testsTotal": 4, "testsFailed": 1},
+                    "modules": [
+                        {
+                            "name": "svc-a",
+                            "tests": {"total": 4, "passed": 3, "failed": 1},
+                            "evidencePath": f".data/evidence/ut/{RUN_ID}/svc-a/",
+                        }
+                    ],
+                    "errors": ["svc-b: COVERAGE_REPORT_MISSING"],
+                },
+                "moduleOutcomes": [
+                    {
+                        "name": "svc-a",
+                        "status": "COMPLETED",
+                        "category": "COMPLETED",
+                        "evidencePath": f".data/evidence/ut/{RUN_ID}/svc-a/",
+                        "tests": {"total": 4, "passed": 3, "failed": 1, "duration": "00:04"},
+                        "message": "",
+                    },
+                    {
+                        "name": "svc-b",
+                        "status": "FAILED",
+                        "category": "COVERAGE_REPORT_MISSING",
+                        "evidencePath": f".data/evidence/ut/{RUN_ID}/svc-b/",
+                        "tests": {"total": 3, "passed": 2, "failed": 1, "duration": "00:01"},
+                        "message": "未生成覆盖率报告",
+                        "failures": "1 项失败：bad",
+                    },
+                ],
+            }
+            path = runner._persist_extension_result(run_dir, manifest, "ut", result)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["evidence"]["summary"],
+                "已完成 1/2 个模块；已保留 2 份模块执行记录、7 项单测结果（2 项失败）。",
+            )
+            self.assertEqual(
+                manifest["execution"]["ut"]["evidence"], saved["evidence"]
+            )
+            self.assertEqual(
+                saved["moduleOutcomes"][1]["failures"], "1 项失败：bad"
+            )
+
 
 class CleanupSafetyTests(unittest.TestCase):
     def test_cleanup_rejects_missing_temp_root_before_touching_paths(self) -> None:
