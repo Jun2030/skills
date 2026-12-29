@@ -483,29 +483,10 @@ def load_tc_environment(
     payload = _load_yaml(config_path)
     web = payload.get("v1web") if isinstance(payload.get("v1web"), dict) else {}
     app = payload.get("v1app") if isinstance(payload.get("v1app"), dict) else {}
-    web_origin = _normalize_test_origin(
-        web.get("base_url"),
-        label=f"{profile}.v1web.base_url",
-        required=True,
-    )
-    app_raw = str(app.get("base_url") or "").strip()
-    app_origin = ""
-    env_warnings: list[str] = []
-    if app_raw:
-        try:
-            app_origin = _normalize_test_base_url(
-                app_raw,
-                label=f"{profile}.v1app.base_url",
-                required=require_app,
-            )
-        except TcEnvironmentError as exc:
-            if require_app:
-                raise
-            env_warnings.append(f"v1app.base_url 未启用（本次非 app 端不阻断）：{exc}")
-    elif require_app:
-        raise TcEnvironmentError(
-            f"拒绝执行：{profile}.v1app.base_url 未配置，app 端 TC 无法执行。"
-        )
+    web_base_value = web.get("base_url")
+    app_base_value = app.get("base_url")
+    web_label = f"{profile}.v1web.base_url"
+    app_label = f"{profile}.v1app.base_url"
     api = payload.get("api") if isinstance(payload.get("api"), dict) else {}
     api_base = str(
         api.get("base_url")
@@ -567,6 +548,19 @@ def load_tc_environment(
                 if isinstance(cred_payload.get("v1web"), dict)
                 else {}
             )
+            cred_web_base = str(cred_web.get("base_url") or "").strip()
+            if cred_web_base:
+                web_base_value = cred_web_base
+                web_label = f"{profile}.v1web.base_url（凭据文件）"
+            cred_app = (
+                cred_payload.get("v1app")
+                if isinstance(cred_payload.get("v1app"), dict)
+                else {}
+            )
+            cred_app_base = str(cred_app.get("base_url") or "").strip()
+            if cred_app_base:
+                app_base_value = cred_app_base
+                app_label = f"{profile}.v1app.base_url（凭据文件）"
             company_name = str(
                 cred_payload.get("company_name")
                 or cred_payload.get("companyName")
@@ -577,6 +571,29 @@ def load_tc_environment(
             if isinstance(cred_payload.get("transfer_task"), dict):
                 transfer_task.update(cred_payload["transfer_task"])
             additional_secrets.extend(_collect_config_secrets(cred_payload))
+    web_origin = _normalize_test_origin(
+        web_base_value,
+        label=web_label,
+        required=True,
+    )
+    app_raw = str(app_base_value or "").strip()
+    app_origin = ""
+    env_warnings: list[str] = []
+    if app_raw:
+        try:
+            app_origin = _normalize_test_base_url(
+                app_raw,
+                label=app_label,
+                required=require_app,
+            )
+        except TcEnvironmentError as exc:
+            if require_app:
+                raise
+            env_warnings.append(f"v1app.base_url 未启用（本次非 app 端不阻断）：{exc}")
+    elif require_app:
+        raise TcEnvironmentError(
+            f"拒绝执行：{profile}.v1app.base_url 未配置，app 端 TC 无法执行。"
+        )
     if not phone or not password:
         raise TcEnvironmentError("测试环境配置缺少 user 账号或凭据。")
     test_db = _load_test_db_config(test_db_path)

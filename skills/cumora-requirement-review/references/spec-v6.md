@@ -534,7 +534,7 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 
 - 阶段四文档通过准入后，Nova 将当前有效用例完整编译为声明式执行计划，保存至 run 目录。
 - **测试环境地址校验（安全边界不放宽）**：
-  - `v1web.base_url` 必须是通过白名单校验的测试环境纯 origin（如 `https://test.irecircle.com`），path 只能为空或 `/`、不得带 fragment/query；`pre.irecircle.com`、`skmom.irecircle.com` 等非测试域名继续拒绝。`load_tc_environment` 对 `v1web` 始终强制校验。
+  - `v1web.base_url` 必须是通过白名单校验的测试环境纯 origin（如 `https://test.irecircle.com`），path 只能为空或 `/`、不得带 fragment/query；`pre.irecircle.com`、`skmom.irecircle.com` 等非测试域名继续拒绝。`load_tc_environment` 对 `v1web` 始终强制校验。`execution.tc.credentialsFile` 中的 `v1web.base_url`、`v1app.base_url` 非空时覆盖 `v1_test.yml` 的对应值，覆盖后的最终地址仍须通过同样的白名单与路径校验（失败错误信息会标注来源为凭据文件）。
   - `v1app.base_url` 支持测试域名下的**安全 path 与 hash 路由前缀**（典型值 `https://apptest.irecircle.com/mobile/#`，规范化为末尾 `.../mobile/#`）。禁止查询串（`?`）、反斜杠、连续斜杠、`.`/`..`（含多层 URL 编码）路径穿越、凭据与非测试 host。
   - 拼接浏览器相对地址时使用 `join_test_base_url(base, path)`：Web 端为 `{webOrigin}/{path}`；App 端为 `{appBaseUrl}/{path}`，如 `https://apptest.irecircle.com/mobile/#/pages/workbench/index`，同时仍校验最终 URL 的 scheme/host/port 属于已允许的测试 origin，禁止协议相对地址、跨 origin、地址内嵌凭据或相对路径穿越。
   - 按需强校验 `v1app`：仅当本次涉及移动端文档（`docs/mobile*` 下的阶段四文档）或计划/动作含 `origin: "app"` 时（`require_app=True`），`v1app.base_url` 非法或未配置才阻断；非 app 端若 `v1app.base_url` 非空但非法，仅记录 `environment_warnings` 并将 `app_origin` 置空，不阻断 Web TC。
@@ -556,7 +556,7 @@ TC 执行前，Nova 在本次 `sekeuitest` 快照中定位目标需求的全部�
 - `N`、资源预算及计算依据、安全分类与原因、worker 会话名、用例到 worker 的分配与状态写入 `<run-dir>/logs/tc-workers.json` 并随命令输出返回；`tc-plan.json`、`tc-result.json` 与 `tcData.session` 契约保持不变，始终记录逻辑会话 `rv6-<run-id>`。运行中不自动缩容；单用例超时/限流/失败按既有语义处理。发生 worker 级 `BrowserUnavailableError` 时停止派发新用例，等待已启动用例结束，未执行用例记 `not_run`，总状态保持 `PARTIAL`（已有完成用例）或 `BLOCKED`（无完成用例）；`--retry-blocked` 的修正重试上限不变。
 - 登录只在专用 profile 的可见页面中执行一次；企业名称按 trim 后的完整名称精确匹配，不使用子串匹配，企业切换后与首页回读均须确认当前企业名称一致；完成登录及企业切换后导航到 `environment.home_url()`，再提取 token、当前菜单上下文与 `USER_INFO`，禁止另走独立 API 登录把同一账号踢下线。账号、密码等登录凭据仅由内部登录脚本读取，不注入模板变量、业务请求或证据；浏览器 cookie、`localStorage`、账号、密码、token 与菜单 token 均不得写入报告、命令记录或证据文件。
 - 同一 run 内 API 造数、只读 API 断言和浏览器页面复用该登录态；请求头按前端实际协议发送原始 `Authorization`，能取得当前页面菜单上下文（`X-Menu-Url` 与 `X-Menu-Token`）时同时发送；后端对该接口不强制菜单上下文时不因缺少菜单 token 直接记 `blocked`。
-- 登录凭据读取：优先读取 `execution.tc.credentialsFile`（默认技能根目录 `config/tc-credentials.json`，该文件必须被 `.gitignore` 忽略且不得提交、不得随发布外发），其中 `user.user_phone`（或 `user.phone`）、`user.password`、`v1web.company_name`（或顶层 `company_name`）非空时覆盖 `v1_test.yml` 中对应值；凭据文件中的密码/手机号与运行期 token 一并纳入脱敏池。`install.ps1 -Force` 更新技能时保留已有 `config/tc-credentials.json`。
+- 登录凭据读取：优先读取 `execution.tc.credentialsFile`（默认技能根目录 `config/tc-credentials.json`，该文件必须被 `.gitignore` 忽略且不得提交、不得随发布外发），其中 `user.user_phone`（或 `user.phone`）、`user.password`、`v1web.company_name`（或顶层 `company_name`）、`v1web.base_url`、`v1app.base_url` 非空时覆盖 `v1_test.yml` 中对应值；地址覆盖值同样经过 `_normalize_test_origin` / `_normalize_test_base_url` 安全校验，Web 与移动端共用同一账号（Web 登录地址为 `{v1web.base_url}/login`，移动端按 `v1app.base_url` 拼接相对路由）。凭据文件中的密码/手机号与运行期 token 一并纳入脱敏池。`install.ps1 -Force` 更新技能时保留已有 `config/tc-credentials.json`。
 - 每条用例至少保留：`TC-NNN`、`documentPath`、优先级、标题、需求、场景与结果说明、负责人（由需求负责人映射）、测试数据摘要、状态、耗时、证据摘要。
 - 按 `tc-plan.documents` 顺序为每份文档生成短标识 `d01`、`d02`…；浏览器执行会话、对象前缀、证据目录、截图数、只读断言次数与 API 能力数写入执行档案展示；内部契约保留 `browserLogs` 计数供溯源，不在报告界面展示浏览器日志份数。本地 run 原始截图、快照与日志位于 `<run-dir>/evidence/tc/<run-id>/<文档短标识>/<TC编号>/...`；对外报告的截图放入 `-data/TC-evidence/<用例目录名>/<文件名>.png`（无重号时用 `TC编号`，跨文档重号时用 `<文档短标识>-<TC编号>`），并在 `cases[].screenshots` 记录该相对路径。
 

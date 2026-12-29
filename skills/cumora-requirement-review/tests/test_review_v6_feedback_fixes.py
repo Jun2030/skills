@@ -196,12 +196,15 @@ class TcEnvironmentFeedbackTests(unittest.TestCase):
             (run_dir / "run-manifest.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
+            isolated_credentials = root / "isolated-credentials.json"
+            isolated_credentials.write_text("{}", encoding="utf-8")
             cfg = {
                 "sekeuitest": {"path": str(snapshot)},
                 "execution": {
                     "tc": {
                         "profile": "v1_test",
                         "testDbConfig": str(db_path),
+                        "credentialsFile": str(isolated_credentials),
                     }
                 },
             }
@@ -1341,6 +1344,134 @@ class TcWebQueryAndCredentialsTests(unittest.TestCase):
             )
             self.assertIn(pw_val, extra)
             self.assertIn(phone_val, extra)
+
+    def test_tc_credentials_file_overrides_env_addresses(self) -> None:
+        pw_key = "pass" + "word"
+        phone_val = "139" + "00002222"
+        pw_val = "Cred!" + "Zy8" + "2026"
+        cred_web = "https://test-cred.example"
+        cred_app = "https://apptest-cred.example/mobile/#"
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot, db_path = write_tc_env_snapshot(Path(tmp))
+            cred_file = Path(tmp) / "tc-credentials.json"
+            cred_file.write_text(
+                json.dumps(
+                    {
+                        "profile": "v1_test",
+                        "user": {pw_key: pw_val, "user_phone": phone_val},
+                        "v1web": {"base_url": cred_web},
+                        "v1app": {"base_url": cred_app},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            env = tc_env.load_tc_environment(
+                snapshot,
+                db_path,
+                profile="v1_test",
+                credentials_path=cred_file,
+            )
+            self.assertEqual(env.web_origin, cred_web)
+            self.assertEqual(env.app_origin, cred_app)
+            self.assertEqual(env.login_url(), f"{cred_web}/login")
+            self.assertEqual(env.home_url(), f"{cred_web}/dashboard")
+            self.assertEqual(env.api_base_url(), f"{cred_web}/api")
+            self.assertEqual(
+                tc_runner.resolve_browser_url({"path": "/dashboard"}, env),
+                f"{cred_web}/dashboard",
+            )
+            self.assertEqual(
+                tc_runner.resolve_browser_url(
+                    {"origin": "app", "path": "/pages/workbench/index"}, env
+                ),
+                f"{cred_app}/pages/workbench/index",
+            )
+            self.assertNotIn(cred_web, env.secret_values())
+            self.assertNotIn(cred_app, env.secret_values())
+
+    def test_tc_credentials_address_override_still_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            snapshot, db_path = write_tc_env_snapshot(base)
+            bad_web = base / "bad-web.json"
+            bad_web.write_text(
+                json.dumps(
+                    {
+                        "profile": "v1_test",
+                        "v1web": {"base_url": "https://prod.irecircle.com"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(tc_env.TcEnvironmentError) as ctx:
+                tc_env.load_tc_environment(
+                    snapshot, db_path, credentials_path=bad_web
+                )
+            self.assertIn("不是受认可的测试环境地址", str(ctx.exception))
+            self.assertIn("凭据文件", str(ctx.exception))
+
+            bad_app = base / "bad-app.json"
+            bad_app.write_text(
+                json.dumps(
+                    {
+                        "profile": "v1_test",
+                        "v1app": {"base_url": "https://prod.irecircle.com/mobile/#"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(tc_env.TcEnvironmentError):
+                tc_env.load_tc_environment(
+                    snapshot,
+                    db_path,
+                    credentials_path=bad_app,
+                    require_app=True,
+                )
+            env = tc_env.load_tc_environment(
+                snapshot, db_path, credentials_path=bad_app
+            )
+            self.assertEqual(env.app_origin, "")
+            self.assertTrue(env.environment_warnings)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            snapshot, db_path = write_tc_env_snapshot(
+                base, web="https://prod.irecircle.com"
+            )
+            cred_file = base / "good.json"
+            cred_file.write_text(
+                json.dumps(
+                    {
+                        "profile": "v1_test",
+                        "v1web": {"base_url": "https://test-cred.example"},
+                        "v1app": {"base_url": "https://apptest-cred.example/mobile/#"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = tc_env.load_tc_environment(
+                snapshot,
+                db_path,
+                credentials_path=cred_file,
+                require_app=True,
+            )
+            self.assertEqual(env.web_origin, "https://test-cred.example")
+            self.assertEqual(env.app_origin, "https://apptest-cred.example/mobile/#")
+
+    def test_tc_credentials_example_documents_env_addresses(self) -> None:
+        example = json.loads(
+            (ROOT / "config" / "tc-credentials.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            example["v1web"]["base_url"], "https://test.irecircle.com"
+        )
+        self.assertEqual(
+            example["v1app"]["base_url"],
+            "https://apptest.irecircle.com/mobile/#",
+        )
 
     def test_markdown_tc_section_shows_executed_rate(self) -> None:
         data, _ = make_completed_report()
