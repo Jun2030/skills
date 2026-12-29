@@ -759,6 +759,7 @@ HTML 与 Markdown 顺序固定：
 | `execution` | UT / TC 扩展执行状态，包含 `ut`、`tc` 两项；每项记录 `requested`、`requestSource`、`status`，并按需记录 `message`、`progress`、`evidence` |
 | `utData` | UT 主口径、整模块覆盖率、单测统计、模块明细、证据路径、`runId`、`scopeKey` 与 `comparison`；仅 `execution.ut.status=COMPLETED` 时为对象，否则为 `null` |
 | `tcData` | 阶段四文档、全部用例明细、通过率计数、API 造数与证据档案；仅 `execution.tc.status=COMPLETED` 时为对象，否则为 `null` |
+| `timings` | 可选，报告耗时（非负整数秒或 `null`）：`{totalSeconds, issuesSeconds, utSeconds, tcSeconds}`。`totalSeconds` 为 `run-manifest.created_at` 到报告生成时刻的端到端墙钟；`issuesSeconds` 为 `created_at` 到 `merged-issues.json` 最后写入时间；`utSeconds` 取 `utData.aggregate.duration`，未完成且存在 `execution.ut.moduleOutcomes` 时取各模块 `tests.duration` 合计；`tcSeconds` 为 `tcData.cases[].duration` 合计。只取最终保留结果，不累计历史重跑与中间等待；无数据时为 `null`。历史无该字段的报告仍视为结构有效，顶部“评审耗时”显示 `—` |
 
 `meta.reportTag`、`meta.footerNote` 仅用于预览或特殊展示的可选覆盖，正式报告不填写预览标记。所有路径使用仓库相对路径，不写本机绝对路径。Schema 约束与本节冲突时，字段类型和条件关系以 `references/schemas/report-data.schema.json` 为准。
 
@@ -770,6 +771,9 @@ HTML 与 Markdown 顺序固定：
 - 仓库范围 = `meta.repos` 中 `changed=true` 的仓库数 / 配置仓库总数；提交与文件按 §5.2 统计。
 - 每个需求的代码问题统计按该需求归属计算；跨需求问题在各涉及需求下均可见，但顶部总数只算一次。每个代码视角卡片显示该视角问题数、最高严重级别、严重度分布及占全部代码问题的百分比，由模板按 `issues` 计算。
 - 顶部元信息增加“执行组合”。第 4、5 张统计卡分别显示 `UT覆盖率` 与 `TC通过率`：已完成时显示“已完成”状态标记与对应指标；未执行时显示“用户选择未执行”及“未生成”；失败时显示对应状态与“未形成指标”。
+- 顶部元信息在“评审时间”后显示“评审耗时”，HTML 与 Markdown 均使用同一格式：`< 60 秒` 显示 `N 秒`，`60 秒 ≤ t < 3600 秒` 显示 `M 分 S 秒`，`≥ 3600 秒` 显示 `H 小时 M 分钟`（向下取整到分钟，不省略零，超过 24 小时仍按小时显示）；数字不补零，数字与单位之间留一个半角空格，先四舍五入到整秒再换算。顶部缺少总耗时时显示 `—`。
+- 三个章节的标题说明末尾追加该阶段耗时 `耗时：…`：HTML 追加在标题右侧说明 `<p>` 末尾；Markdown 中 `02 评审问题` 并入现有导语末尾、`03 UT 覆盖率` 在标题下紧跟独立一行 `耗时：…`、`04 TC 真实执行` 并入“阶段四文档全部用例由 ego-browser 真实执行；测试对象仅经业务 API 创建并保留。”句末。UT / TC 用户选择未执行时不追加；已请求但未完成时能取到耗时（UT 模块耗时合计、TC 已执行用例耗时合计）就追加，取不到不追加，不写 `0 秒` 或估算值。
+- 评审问题表格视图最多显示 10 行（表头吸顶），超过 10 行时表格区域内部纵向滚动；搜索、筛选或切换区域后按当前结果重新计算，≤10 行不滚动；打印时全部展开；卡片视图（含窄屏默认）始终全部显示、不滚动。Markdown 没有滚动容器，评审问题列表与“问题详情”仍全部输出、不截断。
 - 保留严重度分布与评审区域构成两张图；在其下方按请求和执行结果条件插入 `UT覆盖率`、`TC通过率` 可交互图表；未执行或未形成完整指标时不显示空图。
 
 ### 9.4 UT 覆盖率章节
@@ -873,6 +877,7 @@ HTML 与 Markdown 顺序固定：
 
 - `build-report` 读取 `manifest.execution`；已请求且存在 `<run-dir>/ut-result.json` / `tc-result.json` 时校验并归一化；已请求但缺少结果文件时记为 `BLOCKED`，不伪造指标；未请求时保持 `SKIPPED_BY_USER` 并忽略残留结果文件。
 - `build-report` 为 UT 计算 `scopeKey` 和历史 `comparison`，写入唯一 `report-data.json`。
+- `build-report` 同时根据 `run-manifest.created_at`、`merged-issues.json` 最后写入时间、报告生成时刻、`ut-result.json` / `tc-result.json` 计算并写入 `report-data.json` 的 `timings`（见 §9.2），不改动工作流步骤，也不要求手工填写耗时。
 - `validate --run`（不带 `--issues`）与 `render` 以 `report-data.json` 为唯一报告数据源，不得绕过契约、手改 `report-data.json` 或临时拼接 HTML / Markdown。
 - `validate` 支持三种互斥输入模式：
   - `validate --run <run-dir>`：读取并交叉核验 `<run-dir>/report-data.json`、manifest、`change-set.json`、`docs-index.json`、`ut-result.json` / `tc-result.json` 与证据目录（发布前权威校验）。

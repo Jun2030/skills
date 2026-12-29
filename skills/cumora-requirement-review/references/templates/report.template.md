@@ -7,6 +7,7 @@
 | --- | --- |
 | 端 / 模块 | {{scope_summary}} |
 | 评审时间 | {{review_time}} |
+| 评审耗时 | {{review_duration}} |
 | 覆盖范围 | {{document_count}} 份文档 · {{changed_repo_count}} 仓库 · {{commit_count}} 提交 · {{file_count}} 文件 |
 | 执行组合 | {{execution_combo}} |
 
@@ -53,7 +54,7 @@
 
 ## 02 评审问题
 
-统一列出文档与代码问题，按严重度从高到低分组；每个问题包含列表概览与完整详情。
+统一列出文档与代码问题，按严重度从高到低分组；每个问题包含列表概览与完整详情。{{issues_duration_suffix}}
 
 <!-- 以下按 P0 严重 → P1 较高 → P2 一般 → P3 建议 依次生成；级别内按需人工决策优先，再按编号排序 -->
 ### {{severity}} {{severity_name}}（{{severity_issue_count}} 项）
@@ -96,6 +97,8 @@
 
 ## 03 UT 覆盖率
 
+耗时：{{ut_duration_display}}
+
 ### 核心指标 · 需求变更
 
 | 指标 | 当前 | 较基线 | 较上次 | 覆盖明细 |
@@ -130,7 +133,7 @@
 
 ### 执行范围与结果
 
-阶段四文档全部用例由 `ego-browser` 真实执行；测试对象仅经业务 API 创建并保留。
+阶段四文档全部用例由 `ego-browser` 真实执行；测试对象仅经业务 API 创建并保留。{{tc_duration_suffix}}
 
 | 项目 | 结果 |
 | --- | --- |

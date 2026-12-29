@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -2656,6 +2657,232 @@ class ReportAuthenticityTests(unittest.TestCase):
                 ),
                 result["errors"],
             )
+
+
+class TimingAndIssueDensityTests(unittest.TestCase):
+    def test_duration_format_boundaries(self) -> None:
+        cases = [
+            (None, "—"),
+            (0, "0 秒"),
+            (42, "42 秒"),
+            (59, "59 秒"),
+            (60, "1 分 0 秒"),
+            (186, "3 分 6 秒"),
+            (3599, "59 分 59 秒"),
+            (3600, "1 小时 0 分钟"),
+            (3659, "1 小时 0 分钟"),
+            (7199, "1 小时 59 分钟"),
+            (90061, "25 小时 1 分钟"),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(report._chinese_duration_text(value), expected)
+
+    def test_timings_and_section_durations_render_in_markdown(self) -> None:
+        manifest, change_set, docs_index = build_inputs()
+        manifest["created_at"] = "2026-12-28T16:01:25+08:00"
+        execution = {
+            "ut": {"requested": True, "requestSource": "default", "status": "COMPLETED"},
+            "tc": {"requested": True, "requestSource": "default", "status": "COMPLETED"},
+        }
+        ut_data = make_ut_data(manifest, docs_index)
+        tc_data = make_tc_data()
+        tc_data["cases"][0]["duration"] = "6.4s"
+        tc_data["cases"][1]["duration"] = "01:07"
+        merged_at = datetime(2026, 12, 28, 17, 41, 12, tzinfo=timezone(timedelta(hours=8)))
+        data = report.build_report_data(
+            manifest,
+            change_set,
+            docs_index,
+            [],
+            "Asia/Shanghai",
+            "2026-12-29 10:29",
+            execution=execution,
+            ut_data=ut_data,
+            tc_data=tc_data,
+            merged_issues_mtime=merged_at.timestamp(),
+            review_finished_at="2026-12-29T10:29:12+08:00",
+        )
+        self.assertEqual(
+            data["timings"],
+            {
+                "totalSeconds": 66467,
+                "issuesSeconds": 5987,
+                "utSeconds": 60,
+                "tcSeconds": 73,
+            },
+        )
+        manifest["execution"] = copy.deepcopy(execution)
+        self.assertEqual(
+            report.validate_report_data(
+                data,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(data)
+        self.assertIn("| 评审耗时 | 18 小时 27 分钟 |", markdown)
+        self.assertIn(
+            "统一列出文档与代码问题，按严重度从高到低分组；每个问题包含列表概览与完整详情。耗时：1 小时 39 分钟",
+            markdown,
+        )
+        self.assertIn(
+            "## 03 UT 覆盖率\n\n耗时：1 分 0 秒\n\n### 核心指标 · 需求变更",
+            markdown,
+        )
+        self.assertIn(
+            "阶段四文档全部用例由 ego-browser 真实执行；测试对象仅经业务 API 创建并保留。耗时：1 分 13 秒",
+            markdown,
+        )
+        html = report.render_html(data)
+        self.assertIn("function chineseDurationText(seconds)", html)
+        self.assertIn("['评审耗时', chineseDurationText(timings.totalSeconds)]", html)
+        self.assertIn("issues-table-scroll", html)
+        self.assertIn("syncIssueTableHeight", html)
+        self.assertIn("applySectionDurationsV6", html)
+
+    def test_missing_stage_durations_are_omitted_without_zero_fill(self) -> None:
+        manifest, change_set, docs_index = build_inputs()
+        manifest["created_at"] = "2026-12-28T16:01:25+08:00"
+        execution = {
+            "ut": {"requested": False, "requestSource": "command:--no-ut", "status": "SKIPPED_BY_USER"},
+            "tc": {"requested": False, "requestSource": "command:--no-tc", "status": "SKIPPED_BY_USER"},
+        }
+        merged_at = datetime(2026, 12, 28, 16, 2, 5, tzinfo=timezone(timedelta(hours=8)))
+        data = report.build_report_data(
+            manifest,
+            change_set,
+            docs_index,
+            [],
+            "Asia/Shanghai",
+            "2026-12-28 16:03",
+            execution=execution,
+            ut_data=None,
+            tc_data=None,
+            merged_issues_mtime=merged_at.timestamp(),
+            review_finished_at="2026-12-28T16:03:00+08:00",
+        )
+        self.assertEqual(
+            data["timings"],
+            {
+                "totalSeconds": 95,
+                "issuesSeconds": 40,
+                "utSeconds": None,
+                "tcSeconds": None,
+            },
+        )
+        manifest["execution"] = copy.deepcopy(execution)
+        self.assertEqual(
+            report.validate_report_data(
+                data,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        markdown = report.render_markdown(data)
+        self.assertIn("| 评审耗时 | 1 分 35 秒 |", markdown)
+        self.assertIn("详情。耗时：40 秒", markdown)
+        self.assertNotIn("## 03 UT 覆盖率\n\n耗时：", markdown)
+        self.assertNotIn("保留。耗时：", markdown)
+
+        legacy = copy.deepcopy(data)
+        legacy.pop("timings")
+        self.assertEqual(
+            report.validate_report_data(
+                legacy,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        legacy_markdown = report.render_markdown(legacy)
+        self.assertIn("| 评审耗时 | — |", legacy_markdown)
+        self.assertNotIn("详情。耗时：", legacy_markdown)
+
+    def test_partial_ut_and_mixed_tc_durations_are_summed(self) -> None:
+        execution = {
+            "ut": {
+                "moduleOutcomes": [
+                    {
+                        "status": "COMPLETED",
+                        "tests": {"total": 10, "passed": 9, "failed": 1, "duration": "03:16"},
+                    },
+                    {
+                        "status": "FAILED",
+                        "tests": {"total": 119, "passed": 99, "failed": 20, "duration": "00:02"},
+                    },
+                ]
+            }
+        }
+        self.assertEqual(report._ut_timing_seconds(execution, None), 198)
+        self.assertEqual(report._chinese_duration_text(198), "3 分 18 秒")
+        self.assertIsNone(report._ut_timing_seconds({"ut": {}}, None))
+        self.assertEqual(report._tc_case_duration_seconds("6.4s"), 6.4)
+        self.assertEqual(report._tc_case_duration_seconds("01:07"), 67.0)
+        self.assertEqual(report._tc_case_duration_seconds("01:02:03"), 3723.0)
+        self.assertIsNone(report._tc_case_duration_seconds("—"))
+        self.assertEqual(
+            report._tc_timing_seconds(
+                {"cases": [{"duration": "6.4s"}, {"duration": "01:07"}]}
+            ),
+            73,
+        )
+        self.assertIsNone(report._tc_timing_seconds({"cases": []}))
+
+    def test_timings_validation_rejects_bad_shapes(self) -> None:
+        base, inputs = make_completed_report()
+        manifest, change_set, docs_index = inputs
+        self.assertIn("timings", base)
+        self.assertEqual(
+            report.validate_report_data(
+                base,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        legacy = copy.deepcopy(base)
+        legacy.pop("timings")
+        self.assertEqual(
+            report.validate_report_data(
+                legacy,
+                manifest=manifest,
+                change_set=change_set,
+                docs_index=docs_index,
+            ),
+            [],
+        )
+        candidates: list[tuple[object, str]] = []
+        negative = copy.deepcopy(base)
+        negative["timings"]["totalSeconds"] = -1
+        candidates.append((negative, "report-data.timings.totalSeconds"))
+        wrong_type = copy.deepcopy(base)
+        wrong_type["timings"]["utSeconds"] = "60"
+        candidates.append((wrong_type, "report-data.timings.utSeconds"))
+        missing_key = copy.deepcopy(base)
+        missing_key["timings"].pop("tcSeconds")
+        candidates.append((missing_key, "report-data.timings: missing fields"))
+        extra_key = copy.deepcopy(base)
+        extra_key["timings"]["extra"] = 1
+        candidates.append((extra_key, "report-data.timings: unexpected fields"))
+        not_object = copy.deepcopy(base)
+        not_object["timings"] = []
+        candidates.append((not_object, "report-data.timings: must be an object"))
+        for candidate, expected in candidates:
+            with self.subTest(expected=expected):
+                errors = report.validate_report_data(
+                    candidate,
+                    manifest=manifest,
+                    change_set=change_set,
+                    docs_index=docs_index,
+                )
+                self.assertTrue(any(expected in error for error in errors), errors)
 
 
 class SchemaFileTests(unittest.TestCase):

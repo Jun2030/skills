@@ -7,6 +7,7 @@ import json
 import math
 import re
 import zipfile
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -29,6 +30,7 @@ from review_common import (
     TEMPLATE_DIR,
     ReviewError,
     canonical_hash,
+    get_timezone,
     read_json,
     resolve_snapshot_relative_path,
 )
@@ -47,6 +49,8 @@ FIXED_TOP_KEYS = {
     "utData",
     "tcData",
 }
+OPTIONAL_TOP_KEYS = {"timings"}
+TIMING_KEYS = ("totalSeconds", "issuesSeconds", "utSeconds", "tcSeconds")
 FIXED_META_KEYS = {
     "requirementKey",
     "requirements",
@@ -268,6 +272,156 @@ def _duration_seconds(value: Any) -> int | None:
     if minutes >= 60 or seconds >= 60:
         return None
     return hours * 3600 + minutes * 60 + seconds
+
+
+def _round_half_up_seconds(value: float) -> int:
+    return max(0, int(math.floor(float(value) + 0.5)))
+
+
+def _tc_case_duration_seconds(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)s", text)
+    if match:
+        return float(match.group(1))
+    seconds = _duration_seconds(text)
+    return float(seconds) if seconds is not None else None
+
+
+def _parse_moment(value: Any, timezone_name: str) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=get_timezone(timezone_name))
+    return moment
+
+
+def _ut_timing_seconds(execution: dict[str, Any], ut_data: Any) -> int | None:
+    if isinstance(ut_data, dict):
+        aggregate = ut_data.get("aggregate")
+        if isinstance(aggregate, dict):
+            seconds = _duration_seconds(aggregate.get("duration"))
+            if seconds is not None:
+                return seconds
+    ut_execution = execution.get("ut") if isinstance(execution, dict) else None
+    outcomes = (
+        ut_execution.get("moduleOutcomes")
+        if isinstance(ut_execution, dict)
+        else None
+    )
+    if not isinstance(outcomes, list) or not outcomes:
+        return None
+    total = 0
+    has_tests = False
+    for item in outcomes:
+        if not isinstance(item, dict):
+            continue
+        tests = item.get("tests") if isinstance(item.get("tests"), dict) else None
+        if not tests:
+            continue
+        seconds = _duration_seconds(tests.get("duration"))
+        if seconds is None:
+            return None
+        has_tests = True
+        total += seconds
+    return total if has_tests else None
+
+
+def _tc_timing_seconds(tc_data: Any) -> int | None:
+    if not isinstance(tc_data, dict):
+        return None
+    cases = tc_data.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return None
+    total = 0.0
+    has_duration = False
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        seconds = _tc_case_duration_seconds(case.get("duration"))
+        if seconds is None:
+            continue
+        has_duration = True
+        total += seconds
+    return _round_half_up_seconds(total) if has_duration else None
+
+
+def _build_report_timings(
+    manifest: dict[str, Any],
+    execution: dict[str, Any],
+    ut_data: Any,
+    tc_data: Any,
+    *,
+    timezone_name: str,
+    review_time: str,
+    merged_issues_mtime: float | None,
+    review_finished_at: str | None,
+) -> dict[str, int | None]:
+    created = _parse_moment(
+        manifest.get("created_at") if isinstance(manifest, dict) else None,
+        timezone_name,
+    )
+    finished = _parse_moment(review_finished_at, timezone_name)
+    if finished is None:
+        try:
+            finished = datetime.strptime(review_time, "%Y-%m-%d %H:%M").replace(
+                tzinfo=get_timezone(timezone_name)
+            )
+        except (TypeError, ValueError):
+            finished = None
+    total_seconds = None
+    if created is not None and finished is not None:
+        total_seconds = _round_half_up_seconds((finished - created).total_seconds())
+    issues_seconds = None
+    if created is not None and merged_issues_mtime is not None:
+        try:
+            merged_at = datetime.fromtimestamp(
+                float(merged_issues_mtime), tz=timezone.utc
+            )
+        except (OverflowError, OSError, TypeError, ValueError):
+            merged_at = None
+        if merged_at is not None:
+            issues_seconds = _round_half_up_seconds(
+                (merged_at - created).total_seconds()
+            )
+    return {
+        "totalSeconds": total_seconds,
+        "issuesSeconds": issues_seconds,
+        "utSeconds": _ut_timing_seconds(execution, ut_data),
+        "tcSeconds": _tc_timing_seconds(tc_data),
+    }
+
+
+def _timing_seconds(data: dict[str, Any], key: str) -> int | None:
+    timings = data.get("timings")
+    if not isinstance(timings, dict):
+        return None
+    value = timings.get(key)
+    if _is_int(value) and value >= 0:
+        return value
+    return None
+
+
+def _chinese_duration_text(seconds: int | None) -> str:
+    if seconds is None:
+        return "—"
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total} 秒"
+    if total < 3600:
+        return f"{total // 60} 分 {total % 60} 秒"
+    return f"{total // 3600} 小时 {(total % 3600) // 60} 分钟"
+
+
+def _duration_suffix_text(seconds: int | None) -> str:
+    if seconds is None:
+        return ""
+    return f"耗时：{_chinese_duration_text(seconds)}"
 
 
 def _sort_requirements(values: Any) -> list[str]:
@@ -554,6 +708,8 @@ def build_report_data(
     execution: dict[str, Any] | None = None,
     ut_data: dict[str, Any] | None = None,
     tc_data: dict[str, Any] | None = None,
+    merged_issues_mtime: float | None = None,
+    review_finished_at: str | None = None,
 ) -> dict[str, Any]:
     requirements = [str(item) for item in manifest_requirements_local(manifest)]
     counter = {"doc": 0, "code": 0}
@@ -644,6 +800,16 @@ def build_report_data(
         ut_data = None
     if normalized_execution["tc"]["status"] != "COMPLETED":
         tc_data = None
+    timings = _build_report_timings(
+        manifest,
+        normalized_execution,
+        ut_data,
+        tc_data,
+        timezone_name=timezone_name,
+        review_time=review_time,
+        merged_issues_mtime=merged_issues_mtime,
+        review_finished_at=review_finished_at,
+    )
     return {
         "meta": meta,
         "documents": documents,
@@ -652,6 +818,7 @@ def build_report_data(
         "execution": normalized_execution,
         "utData": ut_data,
         "tcData": tc_data,
+        "timings": timings,
     }
 
 
@@ -2281,12 +2448,33 @@ def validate_report_data(
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["report-data: root must be an object"]
-    extra_top = sorted(set(data) - FIXED_TOP_KEYS)
+    extra_top = sorted(set(data) - FIXED_TOP_KEYS - OPTIONAL_TOP_KEYS)
     missing_top = sorted(FIXED_TOP_KEYS - set(data))
     if extra_top:
         errors.append(f"report-data: unexpected top-level fields: {', '.join(extra_top)}")
     if missing_top:
         errors.append(f"report-data: missing top-level fields: {', '.join(missing_top)}")
+    if "timings" in data:
+        timings = data.get("timings")
+        if not isinstance(timings, dict):
+            errors.append("report-data.timings: must be an object")
+        else:
+            extra_timings = sorted(set(timings) - set(TIMING_KEYS))
+            missing_timings = sorted(set(TIMING_KEYS) - set(timings))
+            if extra_timings:
+                errors.append(
+                    f"report-data.timings: unexpected fields: {', '.join(extra_timings)}"
+                )
+            if missing_timings:
+                errors.append(
+                    f"report-data.timings: missing fields: {', '.join(missing_timings)}"
+                )
+            for key in TIMING_KEYS:
+                value = timings.get(key)
+                if value is not None and (not _is_int(value) or value < 0):
+                    errors.append(
+                        f"report-data.timings.{key}: must be a non-negative integer or null"
+                    )
 
     meta = data.get("meta")
     if not isinstance(meta, dict):
@@ -3192,6 +3380,9 @@ def _markdown_extension_state(kind: str, execution: dict[str, Any]) -> list[str]
 
 def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
     lines = ["## 03 UT 覆盖率", ""]
+    ut_seconds = _timing_seconds(data, "utSeconds")
+    if ut_seconds is not None:
+        lines.extend([f"耗时：{_chinese_duration_text(ut_seconds)}", ""])
     execution = data["execution"]["ut"]
     ut = data.get("utData")
     if execution["status"] != "COMPLETED" or not isinstance(ut, dict):
@@ -3367,6 +3558,7 @@ def _markdown_tc_extra_details(cases: list[dict[str, Any]]) -> list[str]:
 
 def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     lines = ["## 04 TC 真实执行", ""]
+    tc_duration = _duration_suffix_text(_timing_seconds(data, "tcSeconds"))
     execution = data["execution"]["tc"]
     tc = data.get("tcData")
     if execution["status"] != "COMPLETED" or not isinstance(tc, dict):
@@ -3375,7 +3567,7 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
     if tc["totalCases"] == 0:
         lines.extend(
             [
-                "本次未发现可执行用例，状态：**已完成**。",
+                "本次未发现可执行用例，状态：**已完成**。" + tc_duration,
                 "",
                 f"阶段四文档 {tc['stage4Docs']} 份均通过规范校验，但用例数为 0；"
                 "本次不生成通过率、图表或明细。",
@@ -3405,7 +3597,8 @@ def _markdown_tc_section(data: dict[str, Any]) -> list[str]:
         [
             "### 执行范围与结果",
             "",
-            "阶段四文档全部用例由 ego-browser 真实执行；测试对象仅经业务 API 创建并保留。",
+            "阶段四文档全部用例由 ego-browser 真实执行；测试对象仅经业务 API 创建并保留。"
+            + tc_duration,
             "",
             "| 项目 | 结果 |",
             "| --- | --- |",
@@ -3525,6 +3718,9 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines.append(f"| 端 / 模块 | {_table_cell(render_scope_summary(data))} |")
     lines.append(f"| 评审时间 | {_table_cell(meta['reviewTime'])} |")
     lines.append(
+        f"| 评审耗时 | {_table_cell(_chinese_duration_text(_timing_seconds(data, 'totalSeconds')))} |"
+    )
+    lines.append(
         f"| 覆盖范围 | {total_doc_count} 份文档 · {changed_repos} 仓库 · "
         f"{meta['commits']} 提交 · {meta['files']} 文件 |"
     )
@@ -3638,7 +3834,10 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 02 评审问题")
     lines.append("")
-    lines.append("统一列出文档与代码问题，按严重度从高到低分组；每个问题包含列表概览与完整详情。")
+    lines.append(
+        "统一列出文档与代码问题，按严重度从高到低分组；每个问题包含列表概览与完整详情。"
+        + _duration_suffix_text(_timing_seconds(data, "issuesSeconds"))
+    )
     lines.append("")
 
     if not issues:

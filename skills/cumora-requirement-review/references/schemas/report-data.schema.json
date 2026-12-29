@@ -176,6 +176,25 @@
         { "type": "null" },
         { "$ref": "#/$defs/tcData" }
       ]
+    },
+    "timings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["totalSeconds", "issuesSeconds", "utSeconds", "tcSeconds"],
+      "properties": {
+        "totalSeconds": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "issuesSeconds": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "utSeconds": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "tcSeconds": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        }
+      }
     }
   },
   "allOf": [

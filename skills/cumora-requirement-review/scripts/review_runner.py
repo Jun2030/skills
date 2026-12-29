@@ -40,6 +40,7 @@ from review_common import (
     ls_remote_sha,
     manifest_requirements,
     normalize_requirements,
+    now_local,
     now_iso,
     parse_front_matter,
     read_json,
@@ -3974,7 +3975,14 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
         or getattr(args, "timezone", "")
         or "Asia/Shanghai"
     )
-    review_time = getattr(args, "review_time", None) or review_time_for_zone(timezone_name)
+    explicit_review_time = getattr(args, "review_time", None)
+    if explicit_review_time:
+        review_time = explicit_review_time
+        review_finished_at = None
+    else:
+        review_moment = now_local(timezone_name)
+        review_time = review_moment.strftime("%Y-%m-%d %H:%M")
+        review_finished_at = review_moment.isoformat(timespec="seconds")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", review_time):
         raise ReviewError("--review-time must match YYYY-MM-DD HH:mm")
     requirements = manifest_requirements(manifest)
@@ -4000,6 +4008,8 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
         execution=final_execution,
         ut_data=ut_data,
         tc_data=tc_data,
+        merged_issues_mtime=issues_path.stat().st_mtime,
+        review_finished_at=review_finished_at,
     )
     errors = _validate_report_with_run_context(
         run_dir,

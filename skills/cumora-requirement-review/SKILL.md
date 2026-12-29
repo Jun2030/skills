@@ -293,6 +293,8 @@ python scripts\review_runner.py validate --run <run-dir> --json
 
 最终写入唯一 `<run-dir>/report-data.json`。`validate` 必须 `ok=true`；任何字段、词表、统计、范围、敏感信息或禁用字段校验失败都不得渲染或发布。
 
+`build-report` 同时按 `manifest.created_at`、`merged-issues.json` 最后写入时间、报告生成时刻与 UT/TC 结果计算 `report-data.json` 的 `timings`（详见 spec §9.2），无需手工填写耗时。
+
 ### 8. 固定模板渲染
 
 ```powershell
@@ -306,6 +308,8 @@ python scripts\review_runner.py render --run <run-dir> --json
 - `<run-dir>/rendered/<requirement_key>-审查报告.md`（供发布到 Cumora 当前主文档）
 
 报告固定包含五块：`01 审查概览`、`02 评审问题`、`03 UT 覆盖率`、`04 TC 真实执行`、`05 评审范围`。既有严重度图、区域图、问题 explorer/详情和范围模块结构与交互保持不变。UT/TC 已请求时按状态显示指标或跳过/失败面板；未请求时明确显示“用户选择未执行”，不显示 `0%` 或空图。HTML 与 Markdown 不保存 AI 提示词正文，由渲染器按同一规则实时生成。
+
+顶部元信息在“评审时间”后显示“评审耗时”，`02 评审问题`、`03 UT 覆盖率`、`04 TC 真实执行` 的标题说明末尾附该阶段耗时（`耗时：…`，统一中文格式 `N 秒` / `M 分 S 秒` / `H 小时 M 分钟`；未执行或缺失不追加）。评审问题表格视图最多显示 10 行，超出在表格区域内部纵向滚动；卡片视图与 Markdown 仍全部展示。
 
 ### 9. 发布 HTML 与数据到文档仓库
 

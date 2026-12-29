@@ -1,7 +1,7 @@
 /* ===== V6 report additions ===== */
 .meta-ledger.v6-meta-cols{
   display:grid;
-  grid-template-columns:repeat(3,minmax(0,1fr));
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.35fr) minmax(0,.8fr);
   gap:14px 28px;
   align-items:start;
 }
@@ -462,6 +462,20 @@
 }
 .tc-table-scroll::-webkit-scrollbar{width:9px;height:9px}
 .tc-table-scroll::-webkit-scrollbar-thumb{border:2px solid var(--paper-raised);border-radius:999px;background:#b9c9c1}
+.issues-table-scroll{
+  overflow-x:auto;
+  overflow-y:auto;
+  scrollbar-gutter:stable;
+}
+.issues-table-scroll::-webkit-scrollbar{width:9px;height:9px}
+.issues-table-scroll::-webkit-scrollbar-thumb{border:2px solid var(--paper-raised);border-radius:999px;background:#b9c9c1}
+.issues-table-scroll thead th{
+  position:sticky;
+  top:0;
+  z-index:2;
+  background:var(--paper-tint);
+  border-bottom:1px solid var(--rule-strong);
+}
 .data-table.tc-cases-table{width:100%;min-width:0;max-width:100%;table-layout:fixed}
 .tc-cases-table thead th{
   position:sticky;
@@ -852,8 +866,10 @@ dialog.tc-detail-dialog::backdrop{background:rgba(11,28,23,.56);backdrop-filter:
 .v6-case-note.fail{color:var(--p0)}
 .v6-case-note.blocked{color:#45697f}
 @media print{
-  .tc-table-scroll{max-height:none!important;overflow:visible!important}
-  .tc-cases-table thead th{position:static}
+  .tc-table-scroll,
+  .issues-table-scroll{max-height:none!important;overflow:visible!important}
+  .tc-cases-table thead th,
+  .issues-table-scroll thead th{position:static}
   dialog.tc-detail-dialog,.tc-tip{display:none!important}
 }
 @media (max-width:860px){

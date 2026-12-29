@@ -182,6 +182,23 @@ function executionComboV6(scenario){
   if (scenario.tc.requested) parts.push('TC');
   return parts.join(' / ');
 }
+function sectionDurationSuffixV6(seconds){
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '';
+  return `耗时：${chineseDurationText(seconds)}`;
+}
+function applySectionDurationsV6(){
+  const timings = DATA.timings && typeof DATA.timings === 'object' ? DATA.timings : {};
+  [
+    ['issues', timings.issuesSeconds],
+    ['ut', timings.utSeconds],
+    ['tc', timings.tcSeconds]
+  ].forEach(([sectionId, seconds]) => {
+    const note = document.querySelector(`#${sectionId} .section-heading p`);
+    const suffix = sectionDurationSuffixV6(seconds);
+    if (!note || !suffix) return;
+    if (!note.textContent.includes(suffix)) note.textContent = `${note.textContent}${suffix}`;
+  });
+}
 function enhanceHeaderV6(scenario){
   const generatedTag = `V6 · ${executionComboV6(scenario)}`;
   DATA.meta.reportTag = DATA.meta.reportTag || generatedTag;
@@ -1126,6 +1143,7 @@ function renderTCV6(scenario){
 function renderAllV6(){
   const scenario = scenarioV6();
   enhanceHeaderV6(scenario);
+  applySectionDurationsV6();
   renderOverview();
   enhanceSummaryV6(scenario);
   renderExecutionChartsV6(scenario);
