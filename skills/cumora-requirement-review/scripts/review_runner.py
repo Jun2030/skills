@@ -2813,12 +2813,14 @@ def _load_extension_result(
         "path": str(path),
     }
     if kind == "ut" and status in {"PARTIAL", "FAILED"}:
+        result_data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         raw_outcomes = raw.get("moduleOutcomes")
         if isinstance(raw_outcomes, list) and raw_outcomes:
-            result["moduleOutcomes"] = raw_outcomes
+            result["moduleOutcomes"] = _enrich_ut_module_outcomes(
+                raw_outcomes, result_data
+            )
         else:
             derived: list[dict[str, Any]] = []
-            result_data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
             for module in result_data.get("modules") or []:
                 if not isinstance(module, dict):
                     continue
@@ -2834,10 +2836,47 @@ def _load_extension_result(
                     }
                 )
             if derived:
-                result["moduleOutcomes"] = derived
+                result["moduleOutcomes"] = _enrich_ut_module_outcomes(
+                    derived, result_data
+                )
     if result["status"] == "COMPLETED" and not isinstance(result["data"], dict):
         raise ReviewError(f"{kind} result status COMPLETED requires an object data payload")
     return result
+
+
+_UT_OUTCOME_DISPLAY_FIELDS = ("sublabel", "record", "changed", "failures")
+
+
+def _enrich_ut_module_outcomes(
+    outcomes: Any,
+    result_data: Any,
+) -> Any:
+    if not isinstance(outcomes, list):
+        return outcomes
+    modules = result_data.get("modules") if isinstance(result_data, dict) else None
+    by_name = {
+        str(module.get("name")): module
+        for module in (modules or [])
+        if isinstance(module, dict) and module.get("name")
+    }
+    enriched: list[Any] = []
+    for item in outcomes:
+        if not isinstance(item, dict):
+            enriched.append(item)
+            continue
+        copy_item = dict(item)
+        if copy_item.get("status") == "COMPLETED":
+            module = by_name.get(str(copy_item.get("name") or ""))
+            if isinstance(module, dict):
+                for key in _UT_OUTCOME_DISPLAY_FIELDS:
+                    if key in copy_item:
+                        continue
+                    value = module.get(key)
+                    if value is None or value == "" or value == []:
+                        continue
+                    copy_item[key] = value
+        enriched.append(copy_item)
+    return enriched
 
 
 def _ut_scope_key(
@@ -3756,6 +3795,14 @@ def _validate_extension_provenance(
                     ):
                         errors.append(
                             f"execution.ut.moduleOutcomes[{index}].actual: does not match evidence summary.json"
+                        )
+                    if (
+                        item.get("status") == "COMPLETED"
+                        and item.get("changed") is not None
+                        and summary.get("changed") != item.get("changed")
+                    ):
+                        errors.append(
+                            f"execution.ut.moduleOutcomes[{index}].changed: does not match evidence summary.json"
                         )
                     summary_tests = summary.get("tests") if isinstance(summary.get("tests"), dict) else {}
                     outcome_tests = item.get("tests") if isinstance(item.get("tests"), dict) else {}

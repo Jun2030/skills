@@ -477,6 +477,15 @@
                 ]
               },
               "message": { "type": "string" },
+              "sublabel": { "type": "string" },
+              "record": { "type": "string" },
+              "changed": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "$ref": "#/$defs/coverageCounts" }
+                ]
+              },
+              "failures": { "type": "string" },
               "referenceActual": {
                 "oneOf": [
                   { "type": "null" },

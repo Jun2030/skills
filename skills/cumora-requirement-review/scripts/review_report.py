@@ -2188,9 +2188,19 @@ def _validate_module_outcomes(
             continue
         allowed_keys = {"name", "status", "category", "evidencePath", "actual", "tests", "message"}
         allowed_keys.add("referenceActual")
+        allowed_keys.update({"sublabel", "record", "changed", "failures"})
         extra = sorted(set(item) - allowed_keys)
         if extra:
             errors.append(f"{prefix}: unexpected fields: {', '.join(extra)}")
+        for text_key in ("sublabel", "record", "failures"):
+            if text_key in item and not isinstance(item.get(text_key), str):
+                errors.append(f"{prefix}.{text_key}: must be a string")
+        if "changed" in item:
+            changed_value = item.get("changed")
+            if changed_value is not None and not isinstance(changed_value, dict):
+                errors.append(f"{prefix}.changed: must be an object or null")
+            elif item.get("status") == "FAILED" and changed_value is not None:
+                errors.append(f"{prefix}.changed: only completed modules may carry changed coverage")
         name = item.get("name")
         if not _is_nonempty_str(name):
             errors.append(f"{prefix}.name: must be a non-empty string")
@@ -2968,60 +2978,159 @@ UT_FAILURE_CATEGORY_LABELS_MD = {
 }
 
 
+def _duration_text_from_seconds(total_seconds: int) -> str:
+    total = max(0, int(total_seconds))
+    if total >= 3600:
+        return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
 def _markdown_module_outcomes_table(execution: dict[str, Any]) -> list[str]:
-    outcomes = execution.get("moduleOutcomes")
-    if not isinstance(outcomes, list) or not outcomes:
+    raw_outcomes = execution.get("moduleOutcomes")
+    if not isinstance(raw_outcomes, list) or not raw_outcomes:
         return []
-    lines = [
-        "### 模块执行明细（未形成主口径指标，仅供参考）",
-        "",
-        "| 模块 | 状态 / 原因分类 | 单测（通过 / 失败 / 总数） | 整模块行覆盖率（参考） | 整模块分支覆盖率（参考） | 说明 |",
-        "| --- | --- | --- | --- | --- | --- |",
-    ]
+    outcomes = [item for item in raw_outcomes if isinstance(item, dict)]
+    if not outcomes:
+        return []
+    completed = sum(1 for item in outcomes if item.get("status") == "COMPLETED")
+    tests_total = 0
+    tests_failed = 0
+    duration_total = 0
+    duration_ok = True
+    has_tests = False
     for item in outcomes:
-        if not isinstance(item, dict):
+        tests = item.get("tests") if isinstance(item.get("tests"), dict) else None
+        if not tests:
             continue
+        has_tests = True
+        tests_total += int(tests.get("total") or 0)
+        tests_failed += int(tests.get("failed") or 0)
+        seconds = _duration_seconds(tests.get("duration"))
+        if seconds is None:
+            duration_ok = False
+        else:
+            duration_total += seconds
+    duration_text = (
+        _duration_text_from_seconds(duration_total)
+        if has_tests and duration_ok
+        else "—"
+    )
+    lines = [
+        "### 执行范围与结果",
+        "",
+        "受影响模块的执行记录、单测结果、需求变更覆盖率与整模块覆盖率。"
+        "本次未形成完整主口径指标，以下为已完成模块的实际结果与未完成模块的原因，不生成核心指标卡与覆盖率图表。",
+        "",
+        f"- **模块数**：{len(outcomes)} 个（已完成 {completed} 个）",
+        f"- **单测数**：{tests_total} 项",
+        f"- **失败数**：{tests_failed} 项",
+        f"- **总耗时**：{duration_text}",
+        "",
+        "| 模块 / 仓库 | 执行记录 | 变更行 · 覆盖率 | 变更分支 · 覆盖率 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    failure_notes: list[str] = []
+    unfinished_notes: list[str] = []
+    has_reference_only = False
+    for item in outcomes:
         name = str(item.get("name") or "—")
         status = str(item.get("status") or "")
         category = str(item.get("category") or "")
-        status_label = "已完成" if status == "COMPLETED" else UT_FAILURE_CATEGORY_LABELS_MD.get(category, category or "失败")
-        tests = item.get("tests") if isinstance(item.get("tests"), dict) else {}
-        tests_text = (
-            f"{tests.get('passed', 0)} / {tests.get('failed', 0)} / {tests.get('total', 0)}"
-            if tests
-            else "—"
+        is_completed = status == "COMPLETED"
+        status_label = (
+            "已完成"
+            if is_completed
+            else UT_FAILURE_CATEGORY_LABELS_MD.get(category, category or "失败")
         )
-        actual = item.get("actual") if isinstance(item.get("actual"), dict) else {}
+        sublabel = str(item.get("sublabel") or "").strip()
+        module_cell = f"{name} / {sublabel}" if sublabel else name
+        record = str(item.get("record") or "").strip()
+        evidence_path = str(item.get("evidencePath") or "").strip()
+        if record and evidence_path:
+            record_cell = f"{record} · {evidence_path}"
+        elif record:
+            record_cell = record
+        elif evidence_path:
+            record_cell = evidence_path
+        else:
+            record_cell = "—"
+        changed = item.get("changed") if isinstance(item.get("changed"), dict) else None
+        changed_line = (
+            _ut_changed_rate_text(changed, "line") if (changed and is_completed) else "—"
+        )
+        changed_branch = (
+            _ut_changed_rate_text(changed, "branch") if (changed and is_completed) else "—"
+        )
+        actual = item.get("actual") if isinstance(item.get("actual"), dict) else None
         ref_actual = (
             item.get("referenceActual")
             if isinstance(item.get("referenceActual"), dict)
-            else {}
+            else None
         )
-        line_cell = "—"
-        branch_cell = "—"
-        if actual:
-            line_rate_text = _rate_text(_count_rate(actual.get("lineCovered"), actual.get("lineTotal")))
-            branch_rate_text = _rate_text(_count_rate(actual.get("branchCovered"), actual.get("branchTotal")))
-            line_cell = f"{line_rate_text}（{actual.get('lineCovered', 0)}/{actual.get('lineTotal', 0)}）"
-            branch_cell = f"{branch_rate_text}（{actual.get('branchCovered', 0)}/{actual.get('branchTotal', 0)}）"
-        elif ref_actual:
-            line_cell = f"{_rate_text(_count_rate(ref_actual.get('lineCovered'), ref_actual.get('lineTotal')))}（{ref_actual.get('lineCovered', 0)}/{ref_actual.get('lineTotal', 0)}）*"
-            branch_cell = f"{_rate_text(_count_rate(ref_actual.get('branchCovered'), ref_actual.get('branchTotal')))}（{ref_actual.get('branchCovered', 0)}/{ref_actual.get('branchTotal', 0)}）*"
-        raw_note = str(item.get("message") or ("无可统计代码" if actual and actual.get("lineTotal") == 0 else "已完成"))
-        note = re.sub(r"\s+", " ", raw_note).strip()[:520]
+        coverage = actual or ref_actual
+        if coverage:
+            mark = "*" if (not actual and ref_actual) else ""
+            if mark:
+                has_reference_only = True
+            line_cell = (
+                f"{_rate_text(_count_rate(coverage.get('lineCovered'), coverage.get('lineTotal')))}"
+                f"（{coverage.get('lineCovered', 0)}/{coverage.get('lineTotal', 0)}）{mark}"
+            )
+            branch_cell = (
+                f"{_rate_text(_count_rate(coverage.get('branchCovered'), coverage.get('branchTotal')))}"
+                f"（{coverage.get('branchCovered', 0)}/{coverage.get('branchTotal', 0)}）{mark}"
+            )
+        else:
+            line_cell = "—"
+            branch_cell = "—"
+        tests = item.get("tests") if isinstance(item.get("tests"), dict) else None
+        if tests:
+            tests_cell = str(tests.get("total", 0))
+            pass_fail_cell = f"{tests.get('passed', 0)} / {tests.get('failed', 0)}"
+            duration_cell = str(tests.get("duration") or "—")
+        else:
+            tests_cell = "—"
+            pass_fail_cell = "—"
+            duration_cell = "—"
         lines.append(
-            f"| {_table_cell(name)} | {_table_cell(status_label)} | {tests_text} | {_table_cell(line_cell)} | {_table_cell(branch_cell)} | {_table_cell(note)} |"
+            "| "
+            + " | ".join(
+                [
+                    _table_cell(module_cell),
+                    _table_cell(record_cell),
+                    changed_line,
+                    changed_branch,
+                    line_cell,
+                    branch_cell,
+                    tests_cell,
+                    pass_fail_cell,
+                    _table_cell(duration_cell),
+                    _table_cell(status_label),
+                ]
+            )
+            + " |"
         )
-    if any(
-        isinstance(item, dict)
-        and isinstance(item.get("referenceActual"), dict)
-        and not item.get("actual")
-        for item in outcomes
-    ):
-        lines.extend(
-            [
-                "* 带 `*` 的覆盖率来自失败现场参考重跑（隔离快照临时开启 `coverage.reportOnFailure=true`），不计入主口径指标，不生成基线/上次对比。",
-            ]
+        if is_completed:
+            note = str(item.get("failures") or "").strip()
+            if note:
+                failure_notes.append(note)
+            elif tests and int(tests.get("failed") or 0) > 0:
+                failure_notes.append(f"{tests.get('failed')} 项失败")
+        else:
+            message = re.sub(r"\s+", " ", str(item.get("message") or "")).strip()
+            unfinished_notes.append(
+                f"{name}（{status_label}）" + (f"：{message}" if message else "")
+            )
+    lines.append("")
+    if tests_failed:
+        detail = "；".join(failure_notes)
+        suffix = f"：{detail}" if detail else ""
+        lines.append(f"单测失败 {tests_failed} 项{suffix}。")
+    if unfinished_notes:
+        lines.append(f"未完成模块 {len(unfinished_notes)} 个：{'；'.join(unfinished_notes)}。")
+    if has_reference_only:
+        lines.append(
+            "* 带 `*` 的覆盖率来自失败现场参考重跑（隔离快照临时开启 `coverage.reportOnFailure=true`），不计入主口径指标，不生成基线/上次对比。"
         )
     lines.append("")
     return lines

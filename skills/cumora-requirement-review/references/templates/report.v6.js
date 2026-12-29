@@ -502,50 +502,131 @@ const V6_UT_FAILURE_CATEGORY_LABELS = {
   COVERAGE_REPORT_MISSING: '覆盖率报告未生成',
   COVERAGE_REPORT_INVALID: '覆盖率报告不完整'
 };
+function parseDurationSecondsV6(value){
+  const match = String(value || '').trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hours = Number(match[1] || 0);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  if (minutes >= 60 || seconds >= 60) return null;
+  return hours * 3600 + minutes * 60 + seconds;
+}
+function durationTextFromSecondsV6(total){
+  const value = Math.max(0, Math.round(total));
+  const pad = n => String(n).padStart(2, '0');
+  if (value >= 3600) return `${pad(Math.floor(value / 3600))}:${pad(Math.floor((value % 3600) / 60))}:${pad(value % 60)}`;
+  return `${pad(Math.floor(value / 60))}:${pad(value % 60)}`;
+}
 function renderModuleOutcomesTableV6(extension){
-  const outcomes = Array.isArray(extension?.moduleOutcomes) ? extension.moduleOutcomes : [];
+  const outcomes = (Array.isArray(extension?.moduleOutcomes) ? extension.moduleOutcomes : [])
+    .filter(item => item && typeof item === 'object');
   if (!outcomes.length) return '';
+  const completed = outcomes.filter(item => item.status === 'COMPLETED').length;
+  let testsTotalSum = 0;
+  let testsFailedSum = 0;
+  let durationSum = 0;
+  let durationOk = true;
+  let hasTests = false;
+  outcomes.forEach(item => {
+    const tests = item.tests && typeof item.tests === 'object' ? item.tests : null;
+    if (!tests) return;
+    hasTests = true;
+    testsTotalSum += Number(tests.total || 0);
+    testsFailedSum += Number(tests.failed || 0);
+    const seconds = parseDurationSecondsV6(tests.duration);
+    if (seconds === null) durationOk = false;
+    else durationSum += seconds;
+  });
+  const durationText = hasTests && durationOk ? durationTextFromSecondsV6(durationSum) : '—';
+  const failureNotes = [];
+  const unfinishedNotes = [];
   const rows = outcomes.map(item => {
-    const status = String(item?.status || '');
-    const category = String(item?.category || '');
-    const statusLabel = status === 'COMPLETED' ? '已完成' : (V6_UT_FAILURE_CATEGORY_LABELS[category] || category || '失败');
-    const toneClass = status === 'COMPLETED' ? 'pass' : 'fail';
-    const tests = item?.tests || null;
-    const actual = item?.actual || null;
-    const refActual = item?.referenceActual && typeof item.referenceActual === 'object' ? item.referenceActual : null;
+    const status = String(item.status || '');
+    const category = String(item.category || '');
+    const isCompleted = status === 'COMPLETED';
+    const statusLabel = isCompleted ? '已完成' : (V6_UT_FAILURE_CATEGORY_LABELS[category] || category || '失败');
+    const toneClass = isCompleted ? 'pass' : 'fail';
+    const sublabel = String(item.sublabel || '').trim();
+    const record = String(item.record || '').trim();
+    const evidencePath = String(item.evidencePath || '').trim();
+    const recordMain = record || evidencePath || '';
+    const recordSub = record && evidencePath ? evidencePath : '';
+    const changed = item.changed && typeof item.changed === 'object' ? item.changed : null;
+    const changedLineRate = changed ? rateFromCountsV6(changed.lineCovered, changed.lineTotal) : null;
+    const changedBranchRate = changed ? rateFromCountsV6(changed.branchCovered, changed.branchTotal) : null;
+    const changedLineCell = changed
+      ? `<b>${hasRateV6(changedLineRate) ? pctTextV6(changedLineRate) : '—'}</b> <span class="v6-baseline-cell">${Number(changed.lineCovered || 0)}/${Number(changed.lineTotal || 0)}</span>`
+      : '—';
+    const changedBranchCell = changed
+      ? `<b>${hasRateV6(changedBranchRate) ? pctTextV6(changedBranchRate) : '—'}</b> <span class="v6-baseline-cell">${Number(changed.branchCovered || 0)}/${Number(changed.branchTotal || 0)}</span>`
+      : '—';
+    const tests = item.tests && typeof item.tests === 'object' ? item.tests : null;
+    const actual = item.actual && typeof item.actual === 'object' ? item.actual : null;
+    const refActual = item.referenceActual && typeof item.referenceActual === 'object' ? item.referenceActual : null;
     const coverageSource = actual || refActual;
     const refMark = !actual && refActual ? ' *' : '';
     const lineRate = coverageSource ? rateFromCountsV6(coverageSource.lineCovered, coverageSource.lineTotal) : null;
     const branchRate = coverageSource ? rateFromCountsV6(coverageSource.branchCovered, coverageSource.branchTotal) : null;
-    const lineText = coverageSource
-      ? `${hasRateV6(lineRate) ? pctTextV6(lineRate) : '—'}（${Number(coverageSource.lineCovered || 0)}/${Number(coverageSource.lineTotal || 0)}）${refMark}`
+    const lineCell = coverageSource
+      ? `<b>${hasRateV6(lineRate) ? pctTextV6(lineRate) : '—'}${refMark}</b> <span class="v6-baseline-cell">${Number(coverageSource.lineCovered || 0)}/${Number(coverageSource.lineTotal || 0)}</span>`
       : '—';
-    const branchText = coverageSource
-      ? `${hasRateV6(branchRate) ? pctTextV6(branchRate) : '—'}（${Number(coverageSource.branchCovered || 0)}/${Number(coverageSource.branchTotal || 0)}）${refMark}`
+    const branchCell = coverageSource
+      ? `<b>${hasRateV6(branchRate) ? pctTextV6(branchRate) : '—'}${refMark}</b> <span class="v6-baseline-cell">${Number(coverageSource.branchCovered || 0)}/${Number(coverageSource.branchTotal || 0)}</span>`
       : '—';
-    const testsText = tests
-      ? `${Number(tests.passed || 0)} / ${Number(tests.failed || 0)} / ${Number(tests.total || 0)}`
-      : '—';
-    const note = String(item?.message || (actual && !Number(actual.lineTotal) ? '无可统计代码' : '已完成')).replace(/\s+/g, ' ').trim().slice(0, 520);
+    const testsTotal = tests ? Number(tests.total || 0) : null;
+    const testsFailed = tests ? Number(tests.failed || 0) : null;
+    const testsPassed = tests ? Math.max(0, testsTotal - testsFailed) : null;
+    if (isCompleted) {
+      const note = String(item.failures || '').trim();
+      if (note) failureNotes.push(note);
+      else if (tests && testsFailed > 0) failureNotes.push(`${testsFailed} 项失败`);
+    } else {
+      const message = String(item.message || '').replace(/\s+/g, ' ').trim();
+      unfinishedNotes.push(`${item.name || '—'}（${statusLabel}）${message ? `：${message}` : ''}`);
+    }
     return `<tr>
-      <td><b>${esc(item?.name || '—')}</b></td>
+      <td><b>${esc(item.name || '—')}</b>${sublabel ? `<span class="v6-case-note">${esc(sublabel)}</span>` : ''}</td>
+      <td>${recordMain ? `<span class="v6-proof-record">${esc(recordMain)}</span>` : '—'}${recordSub ? `<span class="v6-case-note">${esc(recordSub)}</span>` : ''}</td>
+      <td class="v6-module-coverage-cell">${changedLineCell}</td>
+      <td class="v6-module-coverage-cell">${changedBranchCell}</td>
+      <td class="v6-module-coverage-cell">${lineCell}</td>
+      <td class="v6-module-coverage-cell">${branchCell}</td>
+      <td>${tests ? testsTotal.toLocaleString() : '—'}</td>
+      <td>${tests ? `${testsPassed.toLocaleString()} / <b style="${testsFailed ? 'color:var(--p0)' : ''}">${testsFailed}</b>` : '—'}</td>
+      <td>${tests ? esc(tests.duration || '—') : '—'}</td>
       <td><span class="tc-status ${toneClass}"><i></i>${esc(statusLabel)}</span></td>
-      <td>${esc(testsText)}</td>
-      <td>${esc(lineText)}</td>
-      <td>${esc(branchText)}</td>
-      <td>${esc(note)}</td>
     </tr>`;
   }).join('');
-  const hasReferenceOnly = outcomes.some(item => item && !item.actual && item.referenceActual);
+  const hasReferenceOnly = outcomes.some(item => !item.actual && item.referenceActual && typeof item.referenceActual === 'object');
+  const failureNote = testsFailedSum > 0
+    ? `<div class="v6-failure-note"><b>单测失败 ${testsFailedSum} 项</b>${failureNotes.length ? `：${esc(failureNotes.join('；'))}` : ''}。</div>`
+    : '';
+  const unfinishedNote = unfinishedNotes.length
+    ? `<div class="v6-failure-note"><b>未完成模块 ${unfinishedNotes.length} 个</b>：${esc(unfinishedNotes.join('；'))}。</div>`
+    : '';
+  const referenceNote = hasReferenceOnly
+    ? '<p class="v6-case-note" style="margin:8px 0 0">* 带 * 的覆盖率来自失败现场参考重跑（隔离快照临时开启 coverage.reportOnFailure=true），不计入主口径指标，不生成基线/上次对比。</p>'
+    : '';
   return `<section class="v6-scope-proof" style="margin-top:14px">
     <div class="v6-scope-proof-head">
-      <div><h3>模块执行明细</h3><p>未形成主口径指标，以下已完成模块结果与失败原因仅供参考，不生成合计覆盖率。</p></div>
+      <div><h3>执行范围与结果</h3><p>受影响模块的执行记录、单测结果、需求变更覆盖率与整模块覆盖率。本次未形成完整主口径指标，以下为已完成模块的实际结果与未完成模块的原因，不生成核心指标卡与覆盖率图表。</p></div>
+      <span class="v6-pill ${completed === outcomes.length ? 'done' : 'partial'}">${completed} / ${outcomes.length} 个模块执行完成</span>
     </div>
-    <table class="data-table v6-execution-table">
-      <thead><tr><th>模块</th><th>状态 / 原因分类</th><th>单测（通过 / 失败 / 总数）</th><th>整模块行覆盖率（参考）</th><th>整模块分支覆盖率（参考）</th><th>说明</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
-    ${hasReferenceOnly ? '<p style="font-size:12px;color:#667085;margin:8px 0 0">* 带 * 的覆盖率来自失败现场参考重跑（隔离快照临时开启 coverage.reportOnFailure=true），不计入主口径指标，不生成基线/上次对比。</p>' : ''}
+    <div class="v6-proof-summary">
+      <div class="v6-proof-stat"><span>模块数</span><b>${outcomes.length}<small>个</small></b></div>
+      <div class="v6-proof-stat"><span>单测数</span><b>${testsTotalSum.toLocaleString()}<small>项</small></b></div>
+      <div class="v6-proof-stat"><span>失败数</span><b>${testsFailedSum}<small>项</small></b></div>
+      <div class="v6-proof-stat"><span>总耗时</span><b>${esc(durationText)}</b></div>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table v6-execution-table">
+        <thead><tr><th>模块 / 仓库</th><th>执行记录</th><th>变更行 · 覆盖率</th><th>变更分支 · 覆盖率</th><th>整模块 · 行覆盖率</th><th>整模块 · 分支覆盖率</th><th>单测</th><th>通过 / 失败</th><th>耗时</th><th>状态${helpIcon('执行状态表示测试命令是否完成；单测结果看“通过 / 失败”列。')}</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${failureNote}
+    ${unfinishedNote}
+    ${referenceNote}
   </section>`;
 }
 function moduleStatusMetaV6(module){

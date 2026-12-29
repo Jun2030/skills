@@ -190,7 +190,7 @@ python scripts\review_runner.py execute-ut --run <run-dir> --config review.confi
 - Web 快照缺 `node_modules` 时，若源仓库存在 `node_modules`、锁文件 SHA-256 一致且 `.bin/vitest` 存在，会创建临时 junction/symlink 只读复用并在结束时只摘除链接本身；不自动执行 `pnpm install` / `npm install`。锁文件不一致或依赖不完整时按依赖未就绪失败；经 junction 复用源依赖时通过临时缓存重定向 wrapper（保持原 `cache:false` 语义）隔离 Vitest 缓存目录，避免改写源仓 `node_modules/.vitest`，不修改开发者工作区源码或配置。
 - Web Vitest 由执行器直接调 `node <快照>/node_modules/vitest/vitest.mjs run ...`（`CI=true`、置空 `NODE_PATH`），不经 `pnpm run` 或 `.bin/vitest.CMD`，不触发包管理器版本切换/自动 install，也不串用源仓写死路径；仓库原 `vitest.config.*` 与断言保持原样不改。
 - 失败模块在 `moduleOutcomes` 中标记 `status: "FAILED"` 并带 `category`（对应模块 `summary.json` 的 `failureCategory`）：`MISSING_TOOL`（命令缺失）、`MISSING_DEPENDENCY`（如 `vitest is not recognized`、缺依赖）、`COMPILE_FAILED`（如 `找不到符号`、`程序包...不存在`）、`TIMED_OUT`、`COMMAND_FAILED`、`COVERAGE_REPORT_MISSING`（单测已有有效 JUnit 结果，但覆盖率文件未生成；明细表显示真实单测通过/失败数）、`COVERAGE_REPORT_INVALID`（覆盖率文件存在但损坏、结构无效或遗漏变更生产文件）。Vitest Web 原配置未产出覆盖率且未超时时，会在系统 Temp 隔离临时 wrapper 配置中开启 `coverage.reportOnFailure=true` 重跑一次参考覆盖率（独立 JUnit/覆盖率/缓存路径，不改仓库原配置），写入 `referenceActual` 与证据 `reference/` 子目录（不计入主口径，`actual` 与 `utData` 保持 `null`；`provider: 'v8'` 时注明分支为块计数口径）。JUnit 缺失/0 字节/损坏时也会落盘 `run.log` 与异常详情。错误摘要抓根因行而非 `[Help 1]` 尾行。
-- `PARTIAL` / `FAILED` 时 `execution.ut` 携带 `moduleOutcomes`（逐模块状态、原因分类、测试计数与参考覆盖率），报告在「模块执行明细（未形成主口径指标，仅供参考）」表中展示；`utData` 仍为 `null`，不生成主口径指标或基线对比。按 spec §7.1，目标范围以 `change-set` 受影响模块为准（例如提交同时命中 `recircle-common` 与业务模块时 `recircle-common` 也在目标内），不因某模块当前需求变更行为 0 行而剔除。
+- `PARTIAL` / `FAILED` 时 `execution.ut` 携带 `moduleOutcomes`（逐模块状态、原因分类、测试计数与参考覆盖率；已完成模块另带执行记录、变更行/分支覆盖率与失败摘要），报告仍在「执行范围与结果」模板中展示（与 `COMPLETED` 同标题、同汇总卡、同 10 列表头，未完成模块在状态列标注原因分类）；`utData` 仍为 `null`，不生成主口径指标、跨模块覆盖率合计或基线对比。按 spec §7.1，目标范围以 `change-set` 受影响模块为准（例如提交同时命中 `recircle-common` 与业务模块时 `recircle-common` 也在目标内），不因某模块当前需求变更行为 0 行而剔除。
 
 `manifest.execution.ut.requested=false` 时不扫描 UT 工具、不编译、不执行测试，也不生成 `ut-result.json`。
 
@@ -288,7 +288,7 @@ python scripts\review_runner.py validate --run <run-dir> --json
 
 - 为 UT 计算 `scopeKey`，扫描本次 `sekeuitest` 快照内已发布报告的 `*-data/report-data.json`，在同一 `scopeKey` 的历史记录中计算基线（首次 v6 执行）与上次（最近一次 v6 执行）；无同范围数据时对应项置空。
 - 已请求但缺少结果文件时写 `BLOCKED`，未请求时强制 `SKIPPED_BY_USER` 且数据为 `null`。
-- 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。UT 为 `PARTIAL` / `FAILED` 且 `ut-result.json` 带 `moduleOutcomes` 时，一并写入 `execution.ut.moduleOutcomes` 并在报告中显示参考明细表。
+- 已请求但状态为 `PARTIAL`、`FAILED` 或 `BLOCKED` 时，保留状态、进度、错误与可用的 `evidence.summary` / `evidence.evidencePath`；`utData` / `tcData` 为 `null`，不生成主指标或空图。UT 为 `PARTIAL` / `FAILED` 且 `ut-result.json` 带 `moduleOutcomes` 时，一并写入 `execution.ut.moduleOutcomes`（已完成模块从 `data.modules` 补充 `sublabel`/`record`/`changed`/`failures`），并在报告「执行范围与结果」模板中展示已完成模块实际结果与未完成模块原因。
 - TC 校验计划用例数、明细汇总、`(documentPath, id)` 唯一性、`directWrites=0`、对象数量关系和证据字段；报告“用例执行明细”在 HTML 与 Markdown 中均固定 9 列，常驻包含“归属文档”整列（文档短名）。
 
 最终写入唯一 `<run-dir>/report-data.json`。`validate` 必须 `ok=true`；任何字段、词表、统计、范围、敏感信息或禁用字段校验失败都不得渲染或发布。

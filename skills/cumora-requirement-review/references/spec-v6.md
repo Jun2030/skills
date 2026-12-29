@@ -109,7 +109,7 @@
 - UT 与 TC 默认按“先 UT、后 TC”的顺序执行；两者互不阻塞，也不阻断核心审查。
 - 已请求但未完成（`PARTIAL`、`FAILED`、`BLOCKED`）不生成覆盖率或通过率主指标，不伪造执行记录；`ut-result.json` / `tc-result.json` 保留顶层 `status`、`message`、`progress`、`finishedAt`，并在 `data` 中保留已脱敏的部分执行证据（无证据时为 `null`）。
 - `run-manifest.json` 与 `report-data.json` 的 `execution` 记录 `status`、`message`、`progress` 与可选的 `evidence.summary` / `evidence.evidencePath`，对应 `utData` / `tcData` 为 `null`。
-- UT 为 `PARTIAL` / `FAILED` 且各目标模块已有执行结果时，`execution.ut.moduleOutcomes` 可保留逐模块执行明细（含原因分类与参考覆盖率），供报告在“未形成主口径指标”说明下渲染参考明细表；`utData` 必须仍为 `null`（见 §7.4）。
+- UT 为 `PARTIAL` / `FAILED` 且各目标模块已有执行结果时，`execution.ut.moduleOutcomes` 可保留逐模块执行明细（含原因分类与参考覆盖率），供报告在“未形成主口径指标”说明下仍按「执行范围与结果」模板渲染逐模块结果；`utData` 必须仍为 `null`（见 §7.4）。
 - 中断前已产生的证据文件和摘要继续保留在 run 目录的 `evidence/` 下，不得删除或以 `0%`、空图替代。
 
 ---
@@ -490,12 +490,12 @@ UT 执行完成后，执行器先写入 `<run-dir>/ut-result.json`（以下是 `
 
 **模块执行明细 `moduleOutcomes`**：
 
-- `ut-result.json` 在 `PARTIAL` / `FAILED` 时额外返回顶层 `moduleOutcomes` 数组，覆盖每个已尝试的目标模块（含成功与失败模块）；`build-report` 将其原样写入 `report-data.json` 的 `execution.ut.moduleOutcomes`（仅 `execution.ut.status` 为 `PARTIAL` 或 `FAILED` 时允许存在，`execution.tc` 与 `COMPLETED` 状态均不允许）。
+- `ut-result.json` 在 `PARTIAL` / `FAILED` 时额外返回顶层 `moduleOutcomes` 数组，覆盖每个已尝试的目标模块（含成功与失败模块）；`build-report` 将其归一化写入 `report-data.json` 的 `execution.ut.moduleOutcomes`（仅 `execution.ut.status` 为 `PARTIAL` 或 `FAILED` 时允许存在，`execution.tc` 与 `COMPLETED` 状态均不允许）。对 `status=COMPLETED` 的条目，`build-report` 从 `ut-result.json` 的 `data.modules`（按模块名匹配）补充展示字段：`sublabel`（Web/Java 与执行范围说明）、`record`（执行记录编号）、`changed`（需求变更行/分支覆盖计数对象，与 `actual` 同结构）与 `failures`（单测失败摘要）；原始 `moduleOutcomes` 已带同名字段时以原始值为准。
 - 每项字段固定为：`name`（模块名，唯一）、`status`（`COMPLETED` 或 `FAILED`）、`category`（`COMPLETED` 时固定为 `COMPLETED`；`FAILED` 时取 `MISSING_TOOL` / `MISSING_DEPENDENCY` / `COMPILE_FAILED` / `TIMED_OUT` / `COMMAND_FAILED` / `COVERAGE_REPORT_MISSING` / `COVERAGE_REPORT_INVALID`）、`evidencePath`（`.data/evidence/ut/<run-id>/.../` 或空字符串）、`actual`（已完成模块为整模块行/分支覆盖计数与比率对象，失败模块为 `null`）、`tests`（已完成模块为 `{total, passed, failed, duration}`；失败模块若已解析到有效 JUnit 计数——如单测有失败且未生成覆盖率报告——保留该测试计数并在表中展示，否则为 `null`）、`message`（失败原因摘要与参考口径说明；失败时非空，成功时可为空串），以及可选 `referenceActual`（仅 `FAILED` 模块可携带，为失败现场隔离参考重跑测得的整模块行/分支覆盖计数对象或 `null`；`COMPLETED` 模块不允许非空 `referenceActual`）。
 - 失败分类口径：`MISSING_TOOL` 表示测试命令本身找不到；`MISSING_DEPENDENCY` 表示 `vitest is not recognized`、`Cannot find module` / `MODULE_NOT_FOUND`、锁文件或源 `node_modules` 不满足复用条件等依赖未就绪；`COMPILE_FAILED` 表示 `COMPILATION ERROR`、`找不到符号`、`程序包...不存在` 等编译/依赖符号失败；`TIMED_OUT` 表示超时；`COMMAND_FAILED` 表示其他异常退出；`COVERAGE_REPORT_MISSING` 表示单测已产出有效 JUnit 结果，但覆盖率报告文件未生成（例如存在失败用例且仓库 `reportOnFailure` 为默认 `false`）；`COVERAGE_REPORT_INVALID` 表示覆盖率报告文件存在但损坏、不可解析、结构无效或遗漏含需求变更的生产文件。分类为 `COVERAGE_REPORT_MISSING` 时，`message` 必须前置给出已解析的单测通过/失败/总数，不得只写“未生成覆盖率报告”掩盖测试已执行且存在失败的事实。
 - 失败摘要优先截取高信号根因行（如 `找不到符号` / `程序包...不存在` / `vitest is not recognized` / `Cannot find module`），忽略 `[Help 1]`、`cwiki.apache.org`、堆栈尾巴等噪音，不得只截取最后一行无意义报错。
-- 渲染器在 `PARTIAL` / `FAILED` 面板下方渲染「模块执行明细（未形成主口径指标，仅供参考）」表（Markdown 与 HTML 同源一致），明确标注参考性质；`utData` 保持 `null`，核心指标卡、覆盖率图表与基线/上次对比均不生成。
-- `validate --run` / `render` / `publish` 会把 `moduleOutcomes` 与 `<run-dir>/ut-result.json` 及非空 `evidencePath` 下的 `summary.json`（已完成模块核对 `actual` 与 `tests`；失败模块若携带非空 `tests` 核对 `tests`、非空 `referenceActual` 核对 `referenceActual`）交叉核对，手改或伪造明细将被拒绝。
+- 渲染器在 `PARTIAL` / `FAILED` 状态面板下方仍按 §9.4 的「执行范围与结果」模板渲染（标题、说明样式、汇总卡、10 列表头与列顺序与 `COMPLETED` 模板一致，Markdown 与 HTML 同源一致）：已完成模块展示实际结果（含 `changed` 变更行/分支覆盖率、执行记录、整模块覆盖率、单测计数、耗时与「已完成」状态），未完成模块在状态列显示失败分类标签、其余不可得字段显示 `—`，并在表下追加「单测失败 N 项」与「未完成模块 N 个：模块（原因分类）：原因」说明；带 `*` 的 `referenceActual` 保留参考重跑脚注。汇总卡「模块数」为逐模块条目总数、「单测数/失败数/总耗时」按带 `tests` 计数的条目合计。`utData` 保持 `null`，核心指标卡、覆盖率图表、基线/上次对比与跨模块覆盖率合计均不生成。
+- `validate --run` / `render` / `publish` 会把 `moduleOutcomes` 与 `<run-dir>/ut-result.json` 及非空 `evidencePath` 下的 `summary.json`（已完成模块核对 `actual`、`changed`（如携带）与 `tests`；失败模块若携带非空 `tests` 核对 `tests`、非空 `referenceActual` 核对 `referenceActual`）交叉核对，手改或伪造明细将被拒绝。
 
 `build-report` 会把原始结果归一化为最终 `report-data.json` 的 `utData`，并注入 `runId`、`scopeKey`、`comparison`；最终 `utData` 的完整字段与校验规则以 `references/schemas/report-data.schema.json` 为准。`ut-result.json` 本身是报告收口前的执行结果输入，不直接作为 `utData` 校验。
 
@@ -779,7 +779,7 @@ HTML 与 Markdown 顺序固定：
 - `变更行 · 覆盖率` / `变更分支 · 覆盖率` 读取 `utData.modules[].changed`（需求变更口径的行/分支覆盖计数对象，字段与 `actual` 相同）；HTML 单元格展示百分比与 `covered/total` 计数明细（样式与整模块列一致），Markdown 展示 `百分比（covered/total）`。历史无 `changed` 字段的已发布 `utData` 仍视为结构有效（渲染为 `—`），不参与本模块覆盖率数值伪造；本执行器新产出的 `modules[]` 必含 `changed`，且 run 上下文下必须与证据 `summary.json.changed` 完全一致。
 - 不设参考覆盖率明细区。
 - 有单测失败时只陈述结果，例如：`单测失败 8 项：入库导入测试 5 项、异常单服务测试 3 项。`，不追加通过 / 不通过解释。
-- `status` 为 `PARTIAL` / `FAILED` 且存在 `execution.ut.moduleOutcomes` 时，在状态面板下方追加「模块执行明细（未形成主口径指标，仅供参考）」表（列：模块、状态 / 原因分类、单测（通过 / 失败 / 总数）、整模块行覆盖率（参考）、整模块分支覆盖率（参考）、说明），同时保持 `utData = null` 与无核心指标卡/图表。
+- `status` 为 `PARTIAL` / `FAILED` 且存在 `execution.ut.moduleOutcomes` 时，在状态面板下方仍使用与 `COMPLETED` 相同的「执行范围与结果」模板（同一标题、说明、4 项汇总卡与 10 列表头：模块 / 仓库、执行记录、变更行 · 覆盖率、变更分支 · 覆盖率、整模块 · 行覆盖率、整模块 · 分支覆盖率、单测、通过 / 失败、耗时、状态），不再使用单独的「模块执行明细」参考表：已完成模块填写实际值；未完成模块的状态列显示原因分类标签（如「测试依赖未就绪」），其余不可得列为 `—`；表下追加单测失败摘要与「未完成模块 N 个：模块（原因分类）：原因」。同时保持 `utData = null`、无核心指标卡/图表/基线对比，不计算跨模块覆盖率合计。
 
 ### 9.5 TC 真实执行章节
 
@@ -798,7 +798,7 @@ HTML 与 Markdown 顺序固定：
 
 - 跳过状态明确显示“用户选择未执行”及关闭参数；不生成 `0%`、空图或伪造明细。
 - 阻断 / 失败状态显示原因、进度（如有）、保留的证据范围与限制说明。
-- UT `PARTIAL` / `FAILED` 的逐模块明细按 §9.4 的参考表展示并明确标注未形成主口径，不得将其中完成模块的整模块覆盖率冒充主口径指标。
+- UT `PARTIAL` / `FAILED` 的逐模块结果按 §9.4 的「执行范围与结果」模板展示并明确标注未形成完整主口径指标，不得将已完成模块的整模块或变更覆盖率合计冒充主口径指标。
 - `execution`、`utData` / `tcData`、模板展示和状态文案必须一致，不得把失败显示成跳过，也不得把跳过显示成 `0%`。
 
 ### 9.7 数据校验
@@ -814,7 +814,7 @@ HTML 与 Markdown 顺序固定：
 - `execution` 中 `requested`、`requestSource`、`status`、`progress`、`evidence` 满足状态组合约束；未请求时对应结果为 `null`，已请求但非 `COMPLETED` 时不得伪造主指标。
 - UT 结果满足 §7 的归一化、模块、覆盖率与对比规则；TC 结果满足 §8 的全量计划、状态计数、API 造数与证据规则。
 - 在 run 上下文下（`build-report`、`validate --run`、`render`、`publish`），必须回读 `<run-dir>/ut-result.json`、`<run-dir>/tc-result.json` 与 `run_dir/evidence/`：结果数据须与 `utData` / `tcData` 一致；UT 模块证据目录须包含 `summary.json`、`command.json`、`run.log` 且 `summary.json` 的 `actual`、（存在时的）`changed` 与单测计数一致；TC 证据目录须存在，`screenshots`、`browserLogs`、`createdObjects`、`readOnlyAssertions` 须与证据文件及日志条目一致；非完成态引用的 `evidence.evidencePath` 也须真实存在。仅 `validate --data` 的独立结构校验不具备该能力，不得用于替代发布前校验。
-- `execution.ut.moduleOutcomes` 仅允许在 `execution.ut.status` 为 `PARTIAL` / `FAILED` 时出现，字段、分类和 null 规则见 §7.4；在 run 上下文下必须与 `ut-result.json` 的 `moduleOutcomes`（或其已完成模块派生值）一致，非空 `evidencePath` 必须真实存在且属于本 run，完成项的 `actual` / `tests` 必须与对应 `summary.json` 一致。
+- `execution.ut.moduleOutcomes` 仅允许在 `execution.ut.status` 为 `PARTIAL` / `FAILED` 时出现，字段、分类和 null 规则见 §7.4（可选展示字段 `sublabel`、`record`、`changed`、`failures` 仅允许用于已完成模块）；在 run 上下文下必须与 `ut-result.json` 的 `moduleOutcomes`（及其 `data.modules` 归一化派生值）一致，非空 `evidencePath` 必须真实存在且属于本 run，完成项的 `actual` / `changed`（如携带）/ `tests` 必须与对应 `summary.json` 一致。
 - 问题数据中不存在结论、放行、状态、复核、负责人字段，也不存在旧模型遗留的决定字段；负责人只由 `meta.requirementOwners` 派生，`execution` 中的状态仅表示 UT / TC 扩展执行状态；`report-data.json` 是渲染唯一数据源。
 
 ### 9.8 输出路径与命名

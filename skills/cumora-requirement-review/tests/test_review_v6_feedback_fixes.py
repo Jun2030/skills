@@ -490,6 +490,17 @@ class UtFeedbackTests(unittest.TestCase):
                     },
                     "tests": {"total": 212, "passed": 212, "failed": 0, "duration": "00:20"},
                     "message": "",
+                    "sublabel": "Java · 全量单测",
+                    "record": "UT-20261228-160115-8c8bc20-recircle-common",
+                    "changed": {
+                        "lineCovered": 0,
+                        "lineTotal": 0,
+                        "lineRate": None,
+                        "branchCovered": 0,
+                        "branchTotal": 0,
+                        "branchRate": None,
+                    },
+                    "failures": "",
                 },
                 {
                     "name": "recircle-platform-front",
@@ -511,8 +522,18 @@ class UtFeedbackTests(unittest.TestCase):
         _, md_text = report.validate_and_render_report(
             partial, manifest=manifest
         )
-        self.assertIn("模块执行明细（未形成主口径指标，仅供参考）", md_text)
+        self.assertIn("### 执行范围与结果", md_text)
+        self.assertIn("本次未形成完整主口径指标", md_text)
+        self.assertNotIn("模块执行明细", md_text)
         self.assertIn("测试依赖未就绪", md_text)
+        self.assertIn("未完成模块 1 个：recircle-platform-front（测试依赖未就绪）：缺少 vitest", md_text)
+        self.assertIn("recircle-common / Java · 全量单测", md_text)
+        self.assertIn("UT-20261228-160115-8c8bc20-recircle-common", md_text)
+        self.assertIn("—（0/0）", md_text)
+        self.assertIn("- **模块数**：2 个（已完成 1 个）", md_text)
+        self.assertIn("- **单测数**：212 项", md_text)
+        self.assertIn("- **总耗时**：00:20", md_text)
+        self.assertIn("| 模块 / 仓库 | 执行记录 | 变更行 · 覆盖率 | 变更分支 · 覆盖率 | 整模块 · 行覆盖率 | 整模块 · 分支覆盖率 | 单测 | 通过 / 失败 | 耗时 | 状态 |", md_text)
 
         tc_with_outcomes = copy.deepcopy(partial)
         tc_with_outcomes["execution"]["tc"]["moduleOutcomes"] = partial["execution"]["ut"]["moduleOutcomes"]
