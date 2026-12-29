@@ -12,9 +12,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -735,13 +738,135 @@ def manifest_path(run_dir: Path) -> Path:
     return run_dir / "run-manifest.json"
 
 
+MANIFEST_LOCK_TIMEOUT_SECONDS = 20.0
+MANIFEST_LOCK_POLL_SECONDS = 0.02
+
+
+def manifest_lock_path(run_dir: Path) -> Path:
+    return Path(run_dir) / "run-manifest.json.lock"
+
+
+@contextmanager
+def run_manifest_lock(
+    run_dir: Path,
+    *,
+    timeout: float = MANIFEST_LOCK_TIMEOUT_SECONDS,
+):
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = manifest_lock_path(run_dir)
+    handle = open(lock_path, "a+b")
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt  # type: ignore
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ReviewError(
+                            f"timed out waiting for run manifest lock: {lock_path}"
+                        ) from exc
+                    time.sleep(MANIFEST_LOCK_POLL_SECONDS)
+        else:
+            import fcntl  # type: ignore
+
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ReviewError(
+                            f"timed out waiting for run manifest lock: {lock_path}"
+                        ) from exc
+                    time.sleep(MANIFEST_LOCK_POLL_SECONDS)
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt  # type: ignore
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # type: ignore
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _atomic_write_json_file(path: Path, data: Any) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(20):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt >= 19:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def load_run(run_dir: Path) -> dict[str, Any]:
     return read_json(manifest_path(run_dir))
 
 
+def update_run_manifest(
+    run_dir: Path,
+    mutator: Callable[[dict[str, Any]], None],
+    *,
+    timeout: float = MANIFEST_LOCK_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    with run_manifest_lock(run_dir, timeout=timeout):
+        manifest = load_run(run_dir)
+        if not isinstance(manifest, dict):
+            raise ReviewError("run-manifest.json 顶层必须是对象")
+        mutator(manifest)
+        manifest["updated_at"] = now_iso()
+        _atomic_write_json_file(manifest_path(run_dir), manifest)
+        return manifest
+
+
 def save_run(run_dir: Path, manifest: dict[str, Any]) -> None:
-    manifest["updated_at"] = now_iso()
-    write_json(manifest_path(run_dir), manifest)
+    run_dir = Path(run_dir)
+    payload = dict(manifest)
+    payload["updated_at"] = now_iso()
+    with run_manifest_lock(run_dir):
+        _atomic_write_json_file(manifest_path(run_dir), payload)
 
 
 def manifest_requirements(manifest: dict[str, Any]) -> list[str]:

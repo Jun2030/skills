@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -1608,6 +1609,262 @@ class SensitiveKeyBoundaryTests(unittest.TestCase):
 
 def manifest_doc_path() -> str:
     return "docs/web_ai/仓储管理/复核/4187-阶段四-测试用例文档.md"
+
+
+_MANIFEST_RACE_WORKER = r"""
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import review_runner as runner
+
+run_dir = Path(sys.argv[2])
+role = sys.argv[3]
+marker = Path(sys.argv[4])
+manifest = runner.load_run(run_dir)
+(marker / (role + ".ready")).write_text("ready", encoding="utf-8")
+deadline = time.monotonic() + 30.0
+while not (marker / "go").exists():
+    if time.monotonic() > deadline:
+        raise SystemExit("barrier timeout: " + role)
+    time.sleep(0.01)
+if role == "tc":
+    runner._persist_extension_result(
+        run_dir,
+        manifest,
+        "tc",
+        {
+            "status": "BLOCKED",
+            "message": "UI_LOGIN_FAILED: synthetic race",
+            "progress": {"completed": 0, "total": 5},
+            "data": None,
+        },
+    )
+    (marker / "tc.done").write_text("done", encoding="utf-8")
+else:
+    while not (marker / "tc.done").exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("tc.done timeout")
+        time.sleep(0.01)
+    runner._persist_extension_result(
+        run_dir,
+        manifest,
+        "ut",
+        {
+            "status": "COMPLETED",
+            "finishedAt": "2026-12-29 08:59",
+            "data": {"modules": []},
+        },
+    )
+    (marker / "ut.done").write_text("done", encoding="utf-8")
+"""
+
+
+class RunManifestConcurrencyTests(unittest.TestCase):
+    def test_concurrent_tc_blocked_and_ut_completed_both_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            marker = root / "markers"
+            marker.mkdir()
+            manifest = {
+                "run_id": "20261229-114724-8c8bc20",
+                "timezone": "Asia/Shanghai",
+                "execution": {
+                    "ut": {
+                        "requested": True,
+                        "requestSource": "default",
+                        "status": "PENDING",
+                    },
+                    "tc": {
+                        "requested": True,
+                        "requestSource": "default",
+                        "status": "PENDING",
+                    },
+                },
+                "paths": {
+                    "run_dir": str(run_dir),
+                    "ut_result": str(run_dir / "ut-result.json"),
+                    "tc_result": str(run_dir / "tc-result.json"),
+                    "tc_plan": str(run_dir / "tc-plan.json"),
+                    "tc_plan_sha256": "a" * 64,
+                    "tc_plan_generated_at": "2026-12-29T11:47:24+08:00",
+                },
+            }
+            common.write_json(run_dir / "run-manifest.json", manifest)
+            worker = root / "race_worker.py"
+            worker.write_text(_MANIFEST_RACE_WORKER, encoding="utf-8")
+            processes = [
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(worker),
+                        str(SCRIPTS),
+                        str(run_dir),
+                        role,
+                        str(marker),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for role in ("tc", "ut")
+            ]
+            try:
+                deadline = time.monotonic() + 30.0
+                while not all(
+                    (marker / f"{role}.ready").is_file()
+                    for role in ("tc", "ut")
+                ):
+                    for proc in processes:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate()
+                            self.fail(
+                                f"worker exited early ({proc.returncode}): {out} {err}"
+                            )
+                    if time.monotonic() > deadline:
+                        self.fail("workers did not reach barrier")
+                    time.sleep(0.01)
+                (marker / "go").write_text("go", encoding="utf-8")
+                for proc in processes:
+                    out, err = proc.communicate(timeout=30)
+                    self.assertEqual(proc.returncode, 0, f"{out} {err}")
+            finally:
+                for proc in processes:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+            saved = runner.load_run(run_dir)
+            self.assertEqual(saved["execution"]["tc"]["status"], "BLOCKED")
+            self.assertIn(
+                "synthetic race",
+                saved["execution"]["tc"]["message"],
+            )
+            self.assertEqual(
+                saved["execution"]["tc"]["progress"],
+                {"completed": 0, "total": 5},
+            )
+            self.assertEqual(
+                saved["paths"]["tc_result"],
+                str(run_dir / "tc-result.json"),
+            )
+            self.assertEqual(
+                saved["paths"]["tc_plan"],
+                str(run_dir / "tc-plan.json"),
+            )
+            self.assertEqual(saved["paths"]["tc_plan_sha256"], "a" * 64)
+            self.assertEqual(
+                saved["paths"]["tc_plan_generated_at"],
+                "2026-12-29T11:47:24+08:00",
+            )
+            self.assertEqual(saved["execution"]["ut"]["status"], "COMPLETED")
+            self.assertEqual(
+                saved["paths"]["ut_result"],
+                str(run_dir / "ut-result.json"),
+            )
+            self.assertFalse(list(run_dir.glob("*.tmp")))
+            self.assertFalse(list(run_dir.glob(".run-manifest.json.*.tmp")))
+            tc_result = json.loads(
+                (run_dir / "tc-result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(tc_result["status"], "BLOCKED")
+
+    def test_reconcile_backfills_execution_from_result_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            run_dir.mkdir()
+            common.write_json(
+                run_dir / "run-manifest.json",
+                {
+                    "run_id": "20261229-114724-8c8bc20",
+                    "execution": {
+                        "ut": {
+                            "requested": True,
+                            "requestSource": "default",
+                            "status": "PENDING",
+                        },
+                        "tc": {
+                            "requested": True,
+                            "requestSource": "default",
+                            "status": "PENDING",
+                        },
+                    },
+                    "paths": {"run_dir": str(run_dir)},
+                },
+            )
+            common.write_json(
+                run_dir / "ut-result.json",
+                {
+                    "status": "COMPLETED",
+                    "message": "ut finished",
+                    "progress": {"completed": 3, "total": 3},
+                    "data": {"modules": []},
+                },
+            )
+            common.write_json(
+                run_dir / "tc-result.json",
+                {
+                    "status": "BLOCKED",
+                    "message": "UI_LOGIN_FAILED: synthetic",
+                    "progress": {"completed": 0, "total": 5},
+                    "data": None,
+                },
+            )
+            updated = runner.reconcile_execution_from_results(run_dir)
+            self.assertEqual(updated["execution"]["ut"]["status"], "COMPLETED")
+            self.assertEqual(updated["execution"]["ut"]["message"], "ut finished")
+            self.assertEqual(
+                updated["execution"]["ut"]["progress"],
+                {"completed": 3, "total": 3},
+            )
+            self.assertEqual(updated["execution"]["tc"]["status"], "BLOCKED")
+            self.assertEqual(
+                updated["execution"]["tc"]["message"],
+                "UI_LOGIN_FAILED: synthetic",
+            )
+            self.assertEqual(
+                updated["execution"]["tc"]["progress"],
+                {"completed": 0, "total": 5},
+            )
+            self.assertEqual(
+                updated["paths"]["ut_result"],
+                str(run_dir / "ut-result.json"),
+            )
+            self.assertEqual(
+                updated["paths"]["tc_result"],
+                str(run_dir / "tc-result.json"),
+            )
+            self.assertEqual(updated["execution"]["ut"]["requested"], True)
+            self.assertEqual(updated["execution"]["tc"]["requestSource"], "default")
+
+    def test_reconcile_skips_explicitly_skipped_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            run_dir.mkdir()
+            common.write_json(
+                run_dir / "run-manifest.json",
+                {
+                    "run_id": "20261229-114724-8c8bc20",
+                    "execution": {
+                        "tc": {
+                            "requested": False,
+                            "requestSource": "command:--no-tc",
+                            "status": "SKIPPED_BY_USER",
+                        }
+                    },
+                    "paths": {"run_dir": str(run_dir)},
+                },
+            )
+            common.write_json(
+                run_dir / "tc-result.json",
+                {"status": "BLOCKED", "message": "stale", "data": None},
+            )
+            updated = runner.reconcile_execution_from_results(run_dir)
+            self.assertEqual(updated["execution"]["tc"]["status"], "SKIPPED_BY_USER")
+            self.assertNotIn("tc_result", updated["paths"])
 
 
 if __name__ == "__main__":

@@ -872,6 +872,8 @@ HTML 与 Markdown 顺序固定：
 - `discover-api`、`prepare-tc-plan`、`execute-tc` 同样受 `execution.tc.requested` 控制，未请求时不得扫描或执行。
 - Nova 先根据阶段四文档生成完整 `tc-actions.json`，再运行 `prepare-tc-plan --actions ...`。每个用例优先用 `reuseOrCreate` 复用已有业务数据、缺失时映射能力清单中 `allowed=true` 的业务 API 逐级造数、受控浏览器动作与断言；只有确认存在硬红线阻断或真实造数断链时才填写 `blockedReason`。不得跳过用例或绕过计划直接写数据库。
 - `execute-tc` 在同一 run 内执行计划并按 §8.2 保存 TaskSpace 会话与证据：无可确认安全用例或预检 `N=1` 时按计划顺序单 worker 串行；命中安全池时按预检自动启用同一专用 profile 下的多 worker 并行，主 worker 先执行串行车道，安全池由各 worker 动态领取，结果按计划顺序写回。常规执行阶段不得改写计划动作、预期或阶段四文档。首轮完成后如需针对 `blocked` 用例做参数修正补跑，只能按 §8.7 通过 `prepare-tc-plan --retry` 与 `execute-tc --retry-blocked` 进行。
+- `run-manifest.json` 的所有写入统一经 `review_common.update_run_manifest(run_dir, mutator)`：在跨进程文件锁（Windows `msvcrt` / POSIX `fcntl`）内重新读取最新 manifest，只修改本次命令所属子树（如 `execution.<kind>`、`paths.<kind>_result`、`paths.tc_plan*`），写临时文件后 `os.replace` 原子替换；长任务不在开始时持锁。`execute-ut` 与 `execute-tc` 可并行运行而互不覆盖 `execution` / `paths`；旧版本执行器在未更新前仍不得同时后台启动二者。
+- 自愈：`build-report`、`validate --run`、`render`、`publish` 开始前执行 `reconcile_execution_from_results(run_dir)`，当 `<run-dir>/<kind>-result.json` 存在时按结果文件回填 manifest 的 `execution.<kind>` 的 `status` / `message` / `progress` / `evidence`（`requested=false` 的显式跳过项不回填），避免偶发竞态后必须人工修复 manifest。
 
 ### 10.3 收口与渲染
 

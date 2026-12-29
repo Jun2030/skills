@@ -1849,14 +1849,12 @@ class RenderingAndRunnerTests(unittest.TestCase):
                 {"status": "COMPLETED", "data": make_tc_data()},
             )
 
-            with self.assertRaisesRegex(
-                runner.ReviewError,
-                r"does not match manifest execution\.ut\.status BLOCKED",
-            ):
-                runner.cmd_build_report(args)
-            still_blocked = runner.load_run(run_dir)
-            self.assertEqual(still_blocked["execution"]["ut"]["status"], "BLOCKED")
-            self.assertEqual(still_blocked["execution"]["tc"]["status"], "BLOCKED")
+            reconciled_build = runner.cmd_build_report(args)
+            self.assertFalse(reconciled_build["ok"], reconciled_build)
+            self.assertEqual(reconciled_build["status"], "invalid")
+            reconciled = runner.load_run(run_dir)
+            self.assertEqual(reconciled["execution"]["ut"]["status"], "COMPLETED")
+            self.assertEqual(reconciled["execution"]["tc"]["status"], "COMPLETED")
 
             manifest = runner.load_run(run_dir)
             ut_raw = make_ut_data(manifest, docs_index)
@@ -1913,6 +1911,21 @@ class RenderingAndRunnerTests(unittest.TestCase):
                 Namespace(run=str(run_dir), data=None)
             )
             self.assertTrue(second_validation["ok"], second_validation)
+            rolled_back = runner.load_run(run_dir)
+            rolled_back["execution"]["ut"]["status"] = "PENDING"
+            rolled_back["execution"]["tc"]["status"] = "PENDING"
+            runner.save_run(run_dir, rolled_back)
+            healed_validation = runner.cmd_validate(
+                Namespace(run=str(run_dir), data=None)
+            )
+            self.assertTrue(healed_validation["ok"], healed_validation)
+            healed_manifest = runner.load_run(run_dir)
+            self.assertEqual(
+                healed_manifest["execution"]["ut"]["status"], "COMPLETED"
+            )
+            self.assertEqual(
+                healed_manifest["execution"]["tc"]["status"], "COMPLETED"
+            )
 
 
 class ReportAuthenticityTests(unittest.TestCase):

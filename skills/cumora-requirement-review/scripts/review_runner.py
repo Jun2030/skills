@@ -11,7 +11,7 @@ import time
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from review_api_caps import (
     discover_api_capabilities,
@@ -59,6 +59,7 @@ from review_common import (
     tc_evidence_relative_path,
     timestamp_for_zone,
     tool_info,
+    update_run_manifest,
     verify_remote_test_ref,
     which,
     write_json,
@@ -740,6 +741,80 @@ def _collect_run_redaction_secrets(
     )
 
 
+_EXTENSION_STATUSES = {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}
+
+
+def _set_manifest_path(manifest: dict[str, Any], key: str, value: Any) -> None:
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        paths = {}
+        manifest["paths"] = paths
+    paths[key] = value
+
+
+def _sync_manifest_in_place(
+    target: Any,
+    updated: dict[str, Any],
+) -> None:
+    if isinstance(target, dict) and target is not updated:
+        target.clear()
+        target.update(updated)
+
+
+def _extension_manifest_state(
+    kind: str,
+    current: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    run_id: str,
+    run_dir: Path,
+) -> dict[str, Any]:
+    status = str(result.get("status") or "").upper()
+    requested = current.get("requested")
+    requested = requested if isinstance(requested, bool) else True
+    request_source = str(
+        current.get("requestSource")
+        or ("default" if requested else "unspecified")
+    )
+    state: dict[str, Any] = {
+        "requested": requested,
+        "requestSource": request_source,
+        "status": status,
+    }
+    message = str(result.get("message") or "").strip()
+    if message:
+        state["message"] = message[:4000]
+    progress = result.get("progress")
+    if isinstance(progress, dict):
+        completed = progress.get("completed")
+        total = progress.get("total")
+        if isinstance(completed, int) and isinstance(total, int):
+            state["progress"] = {
+                "completed": max(0, completed),
+                "total": max(0, total),
+            }
+    evidence = result.get("evidence")
+    if not isinstance(evidence, dict) and status != "COMPLETED":
+        evidence_run_id = run_id or run_dir.name
+        evidence = _partial_evidence_summary(
+            kind,
+            result.get("data"),
+            result.get("progress"),
+            run_id=evidence_run_id,
+            message=str(result.get("message") or ""),
+            module_outcomes=result.get("moduleOutcomes"),
+        )
+        if (
+            isinstance(evidence, dict)
+            and evidence.get("evidencePath")
+            and not (run_dir / "evidence" / kind / evidence_run_id).is_dir()
+        ):
+            evidence.pop("evidencePath", None)
+    if isinstance(evidence, dict) and evidence:
+        state["evidence"] = evidence
+    return state
+
+
 def _persist_extension_result(
     run_dir: Path,
     manifest: dict[str, Any],
@@ -780,37 +855,75 @@ def _persist_extension_result(
             sanitized["evidence"] = evidence
     path = run_dir / f"{kind}-result.json"
     write_json(path, sanitized)
+    run_id = str(manifest.get("run_id") or run_dir.name)
 
-    execution = manifest.setdefault("execution", {})
-    current = execution.get(kind)
-    current = dict(current) if isinstance(current, dict) else {}
-    request_source = str(
-        current.get("requestSource")
-        or ("default" if current.get("requested", True) else "unspecified")
-    )
-    update: dict[str, Any] = {
-        "requested": bool(current.get("requested", True)),
-        "requestSource": request_source,
-        "status": status,
-    }
-    message = str(sanitized.get("message") or "").strip()
-    if message:
-        update["message"] = message[:4000]
-    progress = sanitized.get("progress")
-    if isinstance(progress, dict):
-        completed = progress.get("completed")
-        total = progress.get("total")
-        if isinstance(completed, int) and isinstance(total, int):
-            update["progress"] = {
-                "completed": max(0, completed),
-                "total": max(0, total),
-            }
-    if isinstance(sanitized.get("evidence"), dict):
-        update["evidence"] = sanitized["evidence"]
-    execution[kind] = update
-    manifest.setdefault("paths", {})[f"{kind}_result"] = str(path)
-    save_run(run_dir, manifest)
+    def _mutate(fresh: dict[str, Any]) -> None:
+        execution = fresh.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            fresh["execution"] = execution
+        current = execution.get(kind)
+        current = current if isinstance(current, dict) else {}
+        execution[kind] = _extension_manifest_state(
+            kind,
+            current,
+            sanitized,
+            run_id=str(fresh.get("run_id") or run_id),
+            run_dir=run_dir,
+        )
+        _set_manifest_path(fresh, f"{kind}_result", str(path))
+
+    _sync_manifest_in_place(manifest, update_run_manifest(run_dir, _mutate))
     return path
+
+
+def reconcile_execution_from_results(run_dir: Path) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    results: dict[str, dict[str, Any]] = {}
+    for kind in ("ut", "tc"):
+        result_file = run_dir / f"{kind}-result.json"
+        if not result_file.is_file():
+            continue
+        payload = read_json(result_file)
+        if isinstance(payload, dict):
+            results[kind] = payload
+    if not results:
+        return load_run(run_dir)
+
+    def _mutate(fresh: dict[str, Any]) -> None:
+        execution = fresh.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            fresh["execution"] = execution
+        run_id = str(fresh.get("run_id") or run_dir.name)
+        for kind, result in results.items():
+            status = str(result.get("status") or "").upper()
+            if status not in _EXTENSION_STATUSES:
+                continue
+            current = execution.get(kind)
+            current = current if isinstance(current, dict) else {}
+            if current.get("requested") is False:
+                continue
+            updated = dict(current)
+            for key in ("message", "progress", "evidence"):
+                updated.pop(key, None)
+            updated.update(
+                _extension_manifest_state(
+                    kind,
+                    current,
+                    result,
+                    run_id=run_id,
+                    run_dir=run_dir,
+                )
+            )
+            execution[kind] = updated
+            _set_manifest_path(
+                fresh,
+                f"{kind}_result",
+                str(run_dir / f"{kind}-result.json"),
+            )
+
+    return update_run_manifest(run_dir, _mutate)
 
 
 def _partial_evidence_summary(
@@ -1197,9 +1310,11 @@ def _write_scan_exception(
             "errors": errors,
         },
     )
-    manifest["scan_status"] = "failed"
-    manifest.pop("change_set", None)
-    save_run(run_dir, manifest)
+    def _mutate(fresh: dict[str, Any]) -> None:
+        fresh["scan_status"] = "failed"
+        fresh.pop("change_set", None)
+
+    _sync_manifest_in_place(manifest, update_run_manifest(run_dir, _mutate))
     return {
         "ok": False,
         "status": "failed",
@@ -1217,9 +1332,12 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         (run_dir / "change-set.json").unlink(missing_ok=True)
     except OSError:
         pass
-    manifest["scan_status"] = "failed"
-    manifest.pop("change_set", None)
-    save_run(run_dir, manifest)
+
+    def _mark_failed(fresh: dict[str, Any]) -> None:
+        fresh["scan_status"] = "failed"
+        fresh.pop("change_set", None)
+
+    update_run_manifest(run_dir, _mark_failed)
     try:
         return _cmd_scan(args)
     except Exception as exc:
@@ -1542,9 +1660,11 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             stale_change_set.unlink(missing_ok=True)
         except OSError:
             pass
-        manifest["scan_status"] = "failed"
-        manifest.pop("change_set", None)
-        save_run(run_dir, manifest)
+        def _mutate(fresh: dict[str, Any]) -> None:
+            fresh["scan_status"] = "failed"
+            fresh.pop("change_set", None)
+
+        update_run_manifest(run_dir, _mutate)
         return {
             "ok": False,
             "status": "failed",
@@ -1584,9 +1704,11 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             stale_change_set.unlink(missing_ok=True)
         except OSError:
             pass
-        manifest["scan_status"] = "not_found"
-        manifest.pop("change_set", None)
-        save_run(run_dir, manifest)
+        def _mutate(fresh: dict[str, Any]) -> None:
+            fresh["scan_status"] = "not_found"
+            fresh.pop("change_set", None)
+
+        update_run_manifest(run_dir, _mutate)
         return {
             "ok": False,
             "status": "not_found",
@@ -1697,9 +1819,11 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         "errors": errors,
     }
     write_json(run_dir / "scan.json", scan_data)
-    manifest["scan_status"] = "ok"
-    manifest["change_set"] = str(run_dir / "change-set.json")
-    save_run(run_dir, manifest)
+    def _mutate(fresh: dict[str, Any]) -> None:
+        fresh["scan_status"] = "ok"
+        fresh["change_set"] = str(run_dir / "change-set.json")
+
+    _sync_manifest_in_place(manifest, update_run_manifest(run_dir, _mutate))
     return {
         "ok": True,
         "status": "ok",
@@ -1939,11 +2063,7 @@ def cmd_index_docs(args: argparse.Namespace) -> dict[str, Any]:
     ]
     scope_groups = _derive_scope_groups(documents_public)
     end_bucket, module_bucket = _scope_bucket(scope_groups)
-    manifest["scope"]["end"] = end_bucket
-    manifest["scope"]["module"] = module_bucket
-    manifest["scope"]["scope_groups"] = scope_groups
-    manifest["documents"] = documents_public
-    manifest["source_documents"] = [
+    manifest_source_documents = [
         {
             "name": doc["name"],
             "path": doc["path"],
@@ -1954,9 +2074,24 @@ def cmd_index_docs(args: argparse.Namespace) -> dict[str, Any]:
     report_root = str(
         (manifest.get("sekeuitest") or {}).get("report_root") or "docs/审查报告"
     )
-    manifest.setdefault("paths", {})["report_bucket"] = (
-        f"{report_root}/{end_bucket}/{module_bucket}"
-    )
+
+    def _mutate(fresh: dict[str, Any]) -> None:
+        scope = fresh.get("scope")
+        if not isinstance(scope, dict):
+            scope = {}
+            fresh["scope"] = scope
+        scope["end"] = end_bucket
+        scope["module"] = module_bucket
+        scope["scope_groups"] = scope_groups
+        fresh["documents"] = documents_public
+        fresh["source_documents"] = manifest_source_documents
+        _set_manifest_path(
+            fresh,
+            "report_bucket",
+            f"{report_root}/{end_bucket}/{module_bucket}",
+        )
+
+    update_run_manifest(run_dir, _mutate)
     summary = {
         "documents": len(documents),
         "source_documents": len(source_documents),
@@ -1987,12 +2122,12 @@ def cmd_index_docs(args: argparse.Namespace) -> dict[str, Any]:
         "summary": summary,
     }
     write_json(run_dir / "docs-index.json", data)
-    save_run(run_dir, manifest)
+    updated = update_run_manifest(run_dir, _mutate)
     return {
         "ok": True,
         "run_id": manifest.get("run_id"),
         "docs_index": str(run_dir / "docs-index.json"),
-        "scope": manifest["scope"],
+        "scope": updated["scope"],
         "summary": summary,
     }
 
@@ -2236,8 +2371,10 @@ def cmd_discover_api(args: argparse.Namespace) -> dict[str, Any]:
     sanitized = redact_sensitive_value(capability_manifest, extra_secrets=secrets)
     output = run_dir / "api-capabilities.json"
     write_json(output, sanitized)
-    manifest.setdefault("paths", {})["api_capabilities"] = str(output)
-    save_run(run_dir, manifest)
+    update_run_manifest(
+        run_dir,
+        lambda fresh: _set_manifest_path(fresh, "api_capabilities", str(output)),
+    )
     return {
         "ok": True,
         "run_id": manifest.get("run_id"),
@@ -2279,38 +2416,54 @@ def _reset_tc_plan_for_prepare(
     *,
     preserve_result: bool = False,
 ) -> None:
-    if preserve_result:
-        result_file = run_dir / "tc-result.json"
-        if result_file.is_file():
-            backup_dir = run_dir / "logs"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            shutil.copyfile(result_file, backup_dir / f"tc-result.before-prepare-retry-{stamp}.json")
-        execution = manifest.get("execution")
+    def _mutate(fresh: dict[str, Any]) -> None:
+        execution = fresh.get("execution")
         if not isinstance(execution, dict):
             execution = {}
-            manifest["execution"] = execution
-        current = dict(execution.get("tc")) if isinstance(execution.get("tc"), dict) else {}
+            fresh["execution"] = execution
+        current = (
+            dict(execution.get("tc"))
+            if isinstance(execution.get("tc"), dict)
+            else {}
+        )
+        if preserve_result:
+            result_file = run_dir / "tc-result.json"
+            if result_file.is_file():
+                backup_dir = run_dir / "logs"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                shutil.copyfile(
+                    result_file,
+                    backup_dir / f"tc-result.before-prepare-retry-{stamp}.json",
+                )
+        else:
+            _clear_tc_plan_artifacts(run_dir, fresh, remove_result=True)
+            for key in ("message", "progress", "evidence"):
+                current.pop(key, None)
         current["requested"] = True
         current["requestSource"] = str(current.get("requestSource") or "default")
         current["status"] = "PENDING"
         execution["tc"] = current
-        save_run(run_dir, manifest)
-        return
-    _clear_tc_plan_artifacts(run_dir, manifest, remove_result=True)
-    execution = manifest.get("execution")
-    if not isinstance(execution, dict):
-        execution = {}
-        manifest["execution"] = execution
-    current = execution.get("tc")
-    current = dict(current) if isinstance(current, dict) else {}
-    current["requested"] = True
-    current["requestSource"] = str(current.get("requestSource") or "default")
-    current["status"] = "PENDING"
-    for key in ("message", "progress", "evidence"):
-        current.pop(key, None)
-    execution["tc"] = current
-    save_run(run_dir, manifest)
+
+    _sync_manifest_in_place(manifest, update_run_manifest(run_dir, _mutate))
+
+
+def _mark_tc_completed_with_message(run_dir: Path, message: str) -> None:
+    def _mutate(fresh: dict[str, Any]) -> None:
+        execution = fresh.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            fresh["execution"] = execution
+        tc_state = (
+            dict(execution.get("tc"))
+            if isinstance(execution.get("tc"), dict)
+            else {}
+        )
+        tc_state["status"] = "COMPLETED"
+        tc_state["message"] = str(message)[:4000]
+        execution["tc"] = tc_state
+
+    update_run_manifest(run_dir, _mutate)
 
 
 def _block_tc_gate(
@@ -2319,7 +2472,10 @@ def _block_tc_gate(
     message: str,
     secrets: Sequence[str],
 ) -> dict[str, Any]:
-    _clear_tc_plan_artifacts(run_dir, manifest, remove_result=True)
+    def _mutate(fresh: dict[str, Any]) -> None:
+        _clear_tc_plan_artifacts(run_dir, fresh, remove_result=True)
+
+    update_run_manifest(run_dir, _mutate)
     return _write_tc_blocked(
         run_dir,
         manifest,
@@ -2409,6 +2565,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "message": "TC_PLAN_INVALID：--retry 需要先存在上一轮 tc-result.json。",
             }
     _reset_tc_plan_for_prepare(run_dir, manifest, preserve_result=preserve_result)
+
     def _block_prepare(
         run_dir: Path,
         manifest: dict[str, Any],
@@ -2419,13 +2576,7 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
         if not preserve_result:
             return _write_tc_blocked(run_dir, manifest, message, extra_secrets=extra_secrets)
         # Preserve previous tc-result.json and keep manifest execution.tc COMPLETED
-        execution = manifest.get("execution") or {}
-        tc_state = dict(execution.get("tc") or {})
-        tc_state["status"] = "COMPLETED"
-        tc_state["message"] = str(message)[:4000]
-        execution["tc"] = tc_state
-        manifest["execution"] = execution
-        save_run(run_dir, manifest)
+        _mark_tc_completed_with_message(run_dir, message)
         return {
             "ok": False,
             "run_id": manifest.get("run_id"),
@@ -2467,10 +2618,14 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
         run_dir / "stage4-validation.json",
         redact_sensitive_value(parsed, extra_secrets=secrets),
     )
-    manifest.setdefault("paths", {})["stage4_validation"] = str(
-        run_dir / "stage4-validation.json"
+    update_run_manifest(
+        run_dir,
+        lambda fresh: _set_manifest_path(
+            fresh,
+            "stage4_validation",
+            str(run_dir / "stage4-validation.json"),
+        ),
     )
-    save_run(run_dir, manifest)
     if not parsed.get("valid"):
         message = _validation_error_message(parsed.get("errors") or [])
         return _block_prepare(
@@ -2484,8 +2639,12 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "emit_actions_template", None):
         template_path = Path(args.emit_actions_template).expanduser().resolve()
         write_json(template_path, redact_sensitive_value(template, extra_secrets=secrets))
-        manifest.setdefault("paths", {})["tc_actions_template"] = str(template_path)
-        save_run(run_dir, manifest)
+        update_run_manifest(
+            run_dir,
+            lambda fresh: _set_manifest_path(
+                fresh, "tc_actions_template", str(template_path)
+            ),
+        )
         return {
             "ok": True,
             "run_id": manifest.get("run_id"),
@@ -2544,18 +2703,26 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
     stale_result = run_dir / "tc-result.json"
     if stale_result.exists() and not preserve_result:
         stale_result.unlink()
-    current = manifest.setdefault("execution", {}).get("tc")
-    current = dict(current) if isinstance(current, dict) else {}
-    manifest["execution"]["tc"] = {
-        "requested": True,
-        "requestSource": str(current.get("requestSource") or "default"),
-        "status": "PENDING",
-    }
-    paths = manifest.setdefault("paths", {})
-    paths["tc_plan"] = str(plan_path)
-    paths["tc_plan_sha256"] = sha256_file(plan_path)
-    paths["tc_plan_generated_at"] = str(plan.get("generatedAt") or "")
-    save_run(run_dir, manifest)
+
+    def _mutate_plan(fresh: dict[str, Any]) -> None:
+        execution = fresh.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            fresh["execution"] = execution
+        current = execution.get("tc")
+        current = current if isinstance(current, dict) else {}
+        execution["tc"] = {
+            "requested": True,
+            "requestSource": str(current.get("requestSource") or "default"),
+            "status": "PENDING",
+        }
+        _set_manifest_path(fresh, "tc_plan", str(plan_path))
+        _set_manifest_path(fresh, "tc_plan_sha256", sha256_file(plan_path))
+        _set_manifest_path(
+            fresh, "tc_plan_generated_at", str(plan.get("generatedAt") or "")
+        )
+
+    update_run_manifest(run_dir, _mutate_plan)
     return {
         "ok": True,
         "run_id": run_id,
@@ -2582,13 +2749,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
 
     def _block_execute_tc(run_dir: Path, manifest: dict[str, Any], message: str, secrets: Sequence[str]) -> dict[str, Any]:
         if retry_blocked:
-            execution = manifest.get("execution") if isinstance(manifest.get("execution"), dict) else {}
-            tc_state = dict(execution.get("tc") or {})
-            tc_state["status"] = "COMPLETED"
-            tc_state["message"] = str(message)[:4000]
-            execution["tc"] = tc_state
-            manifest["execution"] = execution
-            save_run(run_dir, manifest)
+            _mark_tc_completed_with_message(run_dir, message)
             return {
                 "ok": False,
                 "run_id": manifest.get("run_id"),
@@ -2750,13 +2911,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
     not_persisted = bool(result.pop("_notPersisted", False))
     if not_persisted:
         # Gate refusals from execute_tc_plan do not write tc-result.json; preserve previous complete result.
-        execution = manifest.get("execution") if isinstance(manifest.get("execution"), dict) else {}
-        tc_state = dict(execution.get("tc") or {})
-        tc_state["status"] = "COMPLETED"
-        tc_state["message"] = str(result.get("message") or "")[:4000]
-        execution["tc"] = tc_state
-        manifest["execution"] = execution
-        save_run(run_dir, manifest)
+        _mark_tc_completed_with_message(run_dir, str(result.get("message") or ""))
         return {
             "ok": False,
             "run_id": manifest.get("run_id"),
@@ -3920,7 +4075,7 @@ def _validate_report_with_run_context(
 
 def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
-    manifest = load_run(run_dir)
+    manifest = reconcile_execution_from_results(run_dir)
     if manifest.get("scan_status") != "ok" or not (run_dir / "change-set.json").is_file():
         raise ReviewError("scan has not succeeded for this run; run scan first")
     change_set = read_json(run_dir / "change-set.json")
@@ -4027,10 +4182,13 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
             "report_data": str(run_dir / "report-data.json"),
         }
     write_json(run_dir / "report-data.json", data)
-    manifest["execution"] = data["execution"]
-    manifest["status"] = "report_data_ready"
-    manifest["report_data"] = str(run_dir / "report-data.json")
-    save_run(run_dir, manifest)
+
+    def _mutate(fresh: dict[str, Any]) -> None:
+        fresh["execution"] = data["execution"]
+        fresh["status"] = "report_data_ready"
+        fresh["report_data"] = str(run_dir / "report-data.json")
+
+    update_run_manifest(run_dir, _mutate)
     return {
         "ok": True,
         "run_id": manifest.get("run_id"),
@@ -4054,7 +4212,7 @@ def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "issues", None):
         run_dir = run_dir_arg(args.run)
-        manifest = load_run(run_dir)
+        manifest = reconcile_execution_from_results(run_dir)
         docs_index = (
             read_json(run_dir / "docs-index.json")
             if (run_dir / "docs-index.json").is_file()
@@ -4129,7 +4287,7 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
     data_file = run_dir / "report-data.json"
     if not data_file.is_file():
         raise ReviewError(f"report-data.json not found in run directory: {run_dir}")
-    manifest = load_run(run_dir)
+    manifest = reconcile_execution_from_results(run_dir)
     change_set = (
         read_json(run_dir / "change-set.json")
         if (run_dir / "change-set.json").is_file()
@@ -4159,7 +4317,7 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _load_run_context(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    manifest = load_run(run_dir)
+    manifest = reconcile_execution_from_results(run_dir)
     change_set = (
         read_json(run_dir / "change-set.json")
         if (run_dir / "change-set.json").is_file()
@@ -4214,10 +4372,7 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
 
     scope_groups = data["meta"].get("scopeGroups") or []
     end_bucket, module_bucket = _scope_bucket(scope_groups)
-    manifest["scope"]["end"] = end_bucket
-    manifest["scope"]["module"] = module_bucket
-    manifest["scope"]["scope_groups"] = scope_groups
-    manifest["render"] = {
+    render_state = {
         "timestamp": timestamp,
         "requirement_key": req_key,
         "end": end_bucket,
@@ -4230,9 +4385,20 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
         "markdown_name": md_name,
         "rendered_at": now_iso(),
     }
-    if manifest.get("status") not in {"published", "published_html"}:
-        manifest["status"] = "rendered"
-    save_run(run_dir, manifest)
+
+    def _mutate(fresh: dict[str, Any]) -> None:
+        scope = fresh.get("scope")
+        if not isinstance(scope, dict):
+            scope = {}
+            fresh["scope"] = scope
+        scope["end"] = end_bucket
+        scope["module"] = module_bucket
+        scope["scope_groups"] = scope_groups
+        fresh["render"] = render_state
+        if fresh.get("status") not in {"published", "published_html"}:
+            fresh["status"] = "rendered"
+
+    update_run_manifest(run_dir, _mutate)
     return {
         "ok": True,
         "run_id": manifest.get("run_id"),
@@ -4525,7 +4691,16 @@ def _git_add_paths(
 def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     config = load_config(getattr(args, "config", None))
-    manifest = load_run(run_dir)
+    manifest = reconcile_execution_from_results(run_dir)
+
+    def _record_publish(state: dict[str, Any], *, status: str = "") -> None:
+        def _mutate(fresh: dict[str, Any]) -> None:
+            fresh["publish"] = state
+            if status:
+                fresh["status"] = status
+
+        update_run_manifest(run_dir, _mutate)
+
     if (
         not args.dry_run
         and not args.yes
@@ -4734,7 +4909,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 local_ref = f"refs/cumora-review/{run_id}"
                 git(sekeuitest, "update-ref", local_ref, commit_sha)
                 cleanup_ok, cleanup_error = remove_worktree(sekeuitest, publish_root)
-                manifest["publish"] = {
+                _record_publish({
                     "status": "local_only",
                     "branch": branch,
                     "commit": commit_sha,
@@ -4751,8 +4926,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                     "worktree_cleaned": cleanup_ok,
                     "cleanup_warning": cleanup_error,
                     "recorded_at": now_iso(),
-                }
-                save_run(run_dir, manifest)
+                })
                 return {
                     "ok": True,
                     "dry_run": False,
@@ -4783,7 +4957,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 remove_worktree(sekeuitest, publish_root)
                 break
             cleanup_ok, cleanup_error = remove_worktree(sekeuitest, publish_root)
-            manifest["publish"] = {
+            _record_publish({
                 "status": "published",
                 "branch": branch,
                 "commit": commit_sha,
@@ -4800,9 +4974,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 "worktree_cleaned": cleanup_ok,
                 "cleanup_warning": cleanup_error,
                 "published_at": now_iso(),
-            }
-            manifest["status"] = "published_html"
-            save_run(run_dir, manifest)
+            }, status="published_html")
             return {
                 "ok": True,
                 "dry_run": False,
@@ -4823,8 +4995,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
                 continue
             break
 
-    manifest = load_run(run_dir)
-    manifest["publish"] = {
+    _record_publish({
         "status": "publish_pending",
         "branch": branch,
         "commit": commit_sha,
@@ -4838,8 +5009,7 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         "attempts": attempts_used,
         "error": last_error[:4000],
         "recorded_at": now_iso(),
-    }
-    save_run(run_dir, manifest)
+    })
     return {
         "ok": False,
         "status": "publish_pending",
@@ -5005,12 +5175,16 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, Any]:
             if temp_root.is_dir() and not any(temp_root.iterdir()):
                 temp_root.rmdir()
     elif not args.dry_run:
-        manifest["cleanup"] = {
+        cleanup_state = {
             "status": "ok" if not warnings else "partial",
             "cleaned_at": now_iso(),
             "warnings": warnings,
         }
-        save_run(run_dir, manifest)
+
+        def _mutate(fresh: dict[str, Any]) -> None:
+            fresh["cleanup"] = cleanup_state
+
+        update_run_manifest(run_dir, _mutate)
     return {
         "ok": not warnings,
         "dry_run": bool(args.dry_run),

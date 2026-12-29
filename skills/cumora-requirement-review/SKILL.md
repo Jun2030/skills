@@ -205,6 +205,8 @@ python scripts\review_runner.py prepare-tc-plan --run <run-dir> --actions <run-d
 python scripts\review_runner.py execute-tc --run <run-dir> --config review.config.json --json
 ```
 
+`run-manifest.json` 的写入由跨进程文件锁和临时文件原子替换保护，`execute-ut` 与 `execute-tc` 可并行执行而不会互相覆盖 `execution` / `paths`；`build-report`、`validate`、`render`、`publish` 会先按 `ut-result.json` / `tc-result.json` 自动回填 manifest 的 `execution.<kind>`（详见 spec §10.2）。
+
 执行前置与约束：
 
 1. `prepare-tc-plan --emit-actions-template` 在本次 `sekeuitest` 快照定位目标需求的全部阶段四文档，按 `docs/_meta/STAGE4_TEST_CASE_SPEC.md` 与模板校验版本日志、9 列结构和 `TC-NNN`（单文档内唯一、跨文档可重名），并列出全部用例。任一目标文档不合格即标 `DOC_SCHEMA_INVALID`，只阻断 TC；不改写文档。
