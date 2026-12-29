@@ -97,6 +97,7 @@ from review_tc_runner import (
     execute_tc_plan,
     summarize_tc_evidence_root,
     load_tc_plan,
+    read_tc_workers_log,
     run_requires_app,
     validate_plan,
     validate_compiled_plan_actions,
@@ -2572,6 +2573,19 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             }
         return _block_tc_gate(run_dir, manifest, message, secrets)
 
+    workers_cap = getattr(args, "workers", None)
+    if workers_cap is not None and (
+        isinstance(workers_cap, bool)
+        or not isinstance(workers_cap, int)
+        or workers_cap < 1
+    ):
+        return _block_execute_tc(
+            run_dir,
+            manifest,
+            "TC_WORKERS_INVALID：--workers 必须是大于等于 1 的整数。",
+            secrets,
+        )
+
     try:
         case_timeout = _tc_case_timeout(config, getattr(args, "timeout", None))
         browser_command = _tc_browser_command(config)
@@ -2693,6 +2707,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             timeout_seconds=case_timeout,
             retry_blocked=retry_blocked,
             extra_secrets=secrets,
+            max_workers=workers_cap,
         )
     except Exception as exc:
         result = {
@@ -2734,7 +2749,7 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
         extra_secrets=secrets,
     )
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
-    return {
+    output = {
         "ok": True,
         "run_id": manifest.get("run_id"),
         "status": result.get("status"),
@@ -2750,6 +2765,10 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
         "notRun": int(data.get("notRun") or 0),
         "tc_result": str(result_path),
     }
+    workers_log = read_tc_workers_log(run_dir)
+    if workers_log is not None:
+        output["workers"] = workers_log
+    return output
 
 
 def _load_issues_input(path: Path) -> list[dict[str, Any]]:
@@ -5057,6 +5076,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-blocked",
         action="store_true",
         help="re-run blocked cases (at most 1 action-changing repair per case) and merge with previous results",
+    )
+    execute_tc.add_argument(
+        "--workers",
+        type=int,
+        help="optional worker upper bound (cannot exceed safety preflight or resource budget)",
     )
     execute_tc.add_argument("--json", action="store_true")
     execute_tc.set_defaults(func=cmd_execute_tc)

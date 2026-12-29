@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -28,9 +29,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,6 +91,12 @@ OBJECT_PREFIX_RE = re.compile(r"^RV6-[A-Za-z0-9._-]+-$")
 CASE_ID_RE = re.compile(r"^TC-\d{3,}$")
 TEMPLATE_RE = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
 SAFE_WAIT_STATES = frozenset({"visible", "hidden", "attached", "detached"})
+TC_PARALLEL_SAFE_BROWSER_ACTIONS = frozenset(
+    {"goto", "wait", "snapshot", "screenshot", "assertSelector", "assertText"}
+)
+TC_WORKER_CPU_DIVISOR = 4
+TC_WORKER_MEMORY_RESERVE_MB = 2048
+TC_WORKER_MEMORY_PER_SPACE_MB = 512
 EGO_SELECTOR_PREFIX_RE = re.compile(r"^\s*(?:@|ref=|text=|loc=|xpath=|css=)")
 SUPPORTED_BROWSER_ACTIONS = frozenset(
     {
@@ -4592,11 +4601,14 @@ def _execute_case(
     doc_id_by_path: Mapping[str, str] | None = None,
     duplicate_case_ids: set[str] | None = None,
     warehouse_cache: dict[str, str] | None = None,
+    warehouse_lock: threading.Lock | None = None,
+    browser_session: str | None = None,
     repair_attempts: int = 0,
     attempt_number: int = 1,
 ) -> tuple[dict[str, Any], CaseStats]:
     case_id = str(case["id"])
     document_path = str(case.get("documentPath") or "")
+    action_session = str(browser_session or session)
     started = time.monotonic()
     case_deadline = float("inf")
     stats = stats if stats is not None else CaseStats()
@@ -4677,65 +4689,66 @@ def _execute_case(
         "warehouseId" in case_payload_text or "caseWarehouseId" in case_payload_text
     )
     if not default_warehouse_id and needs_warehouse:
-        if warehouse_cache is not None and warehouse_cache.get("warehouseId") is not None:
-            default_warehouse_id = warehouse_cache["warehouseId"]
-        else:
-            resolved_via_api = False
-            try:
-                token, headers = ensure_auth()
-                wh_resp = _api_call_with_retry(
-                    api_request_fn,
-                    environment,
-                    token,
-                    method="POST",
-                    path="/api/warehouse/list",
-                    body={"pageNum": 1, "pageSize": 20},
-                    timeout=request_timeout_seconds,
-                    headers=headers,
-                )
-                wh_records = _extract_records_list(wh_resp.get("json") if isinstance(wh_resp, Mapping) else None)
-                for rec in wh_records:
-                    wid = rec.get("id") or rec.get("warehouseId")
-                    if wid is not None and str(wid).strip():
-                        default_warehouse_id = str(wid).strip()
-                        resolved_via_api = True
-                        break
-            except Exception:
+        with warehouse_lock if warehouse_lock is not None else nullcontext():
+            if warehouse_cache is not None and warehouse_cache.get("warehouseId") is not None:
+                default_warehouse_id = warehouse_cache["warehouseId"]
+            else:
                 resolved_via_api = False
-            if not resolved_via_api:
                 try:
-                    warehouse_rows = db_query_runner(
+                    token, headers = ensure_auth()
+                    wh_resp = _api_call_with_retry(
+                        api_request_fn,
                         environment,
-                        "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position "
-                        "WHERE warehouse_id IS NOT NULL LIMIT 1",
+                        token,
+                        method="POST",
+                        path="/api/warehouse/list",
+                        body={"pageNum": 1, "pageSize": 20},
+                        timeout=request_timeout_seconds,
+                        headers=headers,
                     )
-                    if (
-                        isinstance(warehouse_rows, list)
-                        and warehouse_rows
-                        and isinstance(warehouse_rows[0], Mapping)
-                    ):
-                        default_warehouse_id = str(
-                            warehouse_rows[0].get("warehouse_id") or ""
-                        ).strip()
-                        if default_warehouse_id:
-                            stats.db_fallback_used = True
-                            reason = "无可用仓库查询 API 返回仓库 ID，准备阶段通过只读查询获取 warehouseId"
-                            if reason not in stats.db_fallback_reasons:
-                                stats.db_fallback_reasons.append(reason)
-                    logs["db"].append(
-                        {
-                            "index": 0,
-                            "sql": "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position WHERE warehouse_id IS NOT NULL LIMIT 1",
-                            "rowCount": len(warehouse_rows) if isinstance(warehouse_rows, list) else 0,
-                            "preludeFallback": True,
-                            "countAsAssertion": False,
-                            "purpose": "resolve warehouseId after API lookup failed",
-                        }
-                    )
+                    wh_records = _extract_records_list(wh_resp.get("json") if isinstance(wh_resp, Mapping) else None)
+                    for rec in wh_records:
+                        wid = rec.get("id") or rec.get("warehouseId")
+                        if wid is not None and str(wid).strip():
+                            default_warehouse_id = str(wid).strip()
+                            resolved_via_api = True
+                            break
                 except Exception:
-                    default_warehouse_id = ""
-            if warehouse_cache is not None:
-                warehouse_cache["warehouseId"] = default_warehouse_id
+                    resolved_via_api = False
+                if not resolved_via_api:
+                    try:
+                        warehouse_rows = db_query_runner(
+                            environment,
+                            "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position "
+                            "WHERE warehouse_id IS NOT NULL LIMIT 1",
+                        )
+                        if (
+                            isinstance(warehouse_rows, list)
+                            and warehouse_rows
+                            and isinstance(warehouse_rows[0], Mapping)
+                        ):
+                            default_warehouse_id = str(
+                                warehouse_rows[0].get("warehouse_id") or ""
+                            ).strip()
+                            if default_warehouse_id:
+                                stats.db_fallback_used = True
+                                reason = "无可用仓库查询 API 返回仓库 ID，准备阶段通过只读查询获取 warehouseId"
+                                if reason not in stats.db_fallback_reasons:
+                                    stats.db_fallback_reasons.append(reason)
+                        logs["db"].append(
+                            {
+                                "index": 0,
+                                "sql": "SELECT DISTINCT warehouse_id FROM t_business_warehouse_position WHERE warehouse_id IS NOT NULL LIMIT 1",
+                                "rowCount": len(warehouse_rows) if isinstance(warehouse_rows, list) else 0,
+                                "preludeFallback": True,
+                                "countAsAssertion": False,
+                                "purpose": "resolve warehouseId after API lookup failed",
+                            }
+                        )
+                    except Exception:
+                        default_warehouse_id = ""
+                if warehouse_cache is not None:
+                    warehouse_cache["warehouseId"] = default_warehouse_id
     variables["warehouseId"] = default_warehouse_id
     variables["vars"]["warehouseId"] = default_warehouse_id
     variables["caseWarehouseId"] = default_warehouse_id
@@ -5475,7 +5488,7 @@ def _execute_case(
             if isinstance(normalized.get("ms"), int):
                 normalized["ms"] = min(normalized["ms"], remaining_ms)
             context = BrowserActionContext(
-                session=session,
+                session=action_session,
                 run_id=run_id,
                 case_id=case_id,
                 step=step,
@@ -6179,6 +6192,239 @@ def _case_execution_fingerprint(case: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def _validate_max_workers(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("max_workers must be an integer >= 1")
+    return value
+
+
+def _available_memory_mb() -> int | None:
+    try:
+        if os.name == "nt":
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys // (1024 * 1024))
+            return None
+        if sys.platform.startswith("linux"):
+            with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return int(parts[1]) // 1024
+            return None
+        if hasattr(os, "sysconf"):
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            available_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            return int(page_size * available_pages // (1024 * 1024))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def compute_tc_resource_budget(
+    *,
+    logical_cpus: int | None = None,
+    available_memory_mb: int | None = None,
+) -> dict[str, Any]:
+    if logical_cpus is None:
+        logical_cpus = os.cpu_count() or 1
+    try:
+        cpu_count = max(1, int(logical_cpus))
+    except (TypeError, ValueError):
+        cpu_count = 1
+    cpu_budget = max(1, cpu_count // TC_WORKER_CPU_DIVISOR)
+    if available_memory_mb is None:
+        available_memory_mb = _available_memory_mb()
+    if available_memory_mb is not None:
+        try:
+            available_memory = max(0, int(available_memory_mb))
+        except (TypeError, ValueError):
+            available_memory = None
+    else:
+        available_memory = None
+    if available_memory is None:
+        memory_budget = 1
+    else:
+        memory_budget = max(
+            1,
+            (available_memory - TC_WORKER_MEMORY_RESERVE_MB)
+            // TC_WORKER_MEMORY_PER_SPACE_MB,
+        )
+    return {
+        "logicalCpus": cpu_count,
+        "cpuBudget": cpu_budget,
+        "availableMemoryMb": available_memory,
+        "memoryReserveMb": TC_WORKER_MEMORY_RESERVE_MB,
+        "perWorkerMemoryMb": TC_WORKER_MEMORY_PER_SPACE_MB,
+        "memoryBudget": memory_budget,
+        "workerLimit": max(1, min(cpu_budget, memory_budget)),
+        "formula": (
+            "cpuBudget=max(1, logicalCpus//4); "
+            "memoryBudget=max(1, (availableMemoryMb-2048)//512), "
+            "unknown memory => 1; "
+            "workerLimit=min(cpuBudget, memoryBudget)"
+        ),
+    }
+
+
+def classify_tc_case_safety(case: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    if str(case.get("blockedReason") or "").strip():
+        reasons.append("blockedReason")
+    raw_fixtures = case.get("fixtures") or []
+    if raw_fixtures:
+        reasons.append("fixtures")
+        if any(
+            isinstance(item, Mapping)
+            and isinstance(item.get("reuseOrCreate"), Mapping)
+            for item in raw_fixtures
+        ):
+            reasons.append("fixture:reuseOrCreate")
+        if any(
+            isinstance(item, Mapping)
+            and (
+                str(item.get("path") or "").endswith("/area/add")
+                or str(item.get("capability") or "").endswith("/area/add")
+            )
+            for item in raw_fixtures
+        ):
+            reasons.append("fixture:/area/add")
+    if case.get("apiAssertions"):
+        reasons.append("apiAssertions")
+    if case.get("dbAssertions"):
+        reasons.append("dbAssertions")
+    raw_browser = case.get("browser") or []
+    browser_actions = [
+        item for item in raw_browser if isinstance(item, Mapping)
+    ]
+    if not browser_actions:
+        reasons.append("no_browser_actions")
+    elif len(browser_actions) != len(raw_browser):
+        reasons.append("invalid_browser_action")
+    action_types = sorted(
+        {str(item.get("type") or "") for item in browser_actions}
+    )
+    disallowed = [
+        kind or "<missing>"
+        for kind in action_types
+        if kind not in TC_PARALLEL_SAFE_BROWSER_ACTIONS
+    ]
+    if disallowed:
+        reasons.append("unsupported_browser_actions:" + ",".join(disallowed))
+    if raw_browser and _contains_template_value(raw_browser, "{{"):
+        reasons.append("template_variables")
+    return (not reasons, reasons)
+
+
+def plan_tc_workers(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    logical_session: str,
+    max_workers: int | None = None,
+    resource_budget: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    cap = _validate_max_workers(max_workers)
+    budget = (
+        dict(resource_budget)
+        if resource_budget is not None
+        else compute_tc_resource_budget()
+    )
+    try:
+        resource_limit = max(1, int(budget.get("workerLimit") or 1))
+    except (TypeError, ValueError):
+        resource_limit = 1
+    classified_cases: list[dict[str, Any]] = []
+    safe_case_count = 0
+    serial_case_count = 0
+    for case in cases:
+        safe, reasons = classify_tc_case_safety(case)
+        if safe:
+            safe_case_count += 1
+        else:
+            serial_case_count += 1
+        classified_cases.append(
+            {
+                "documentPath": str(case.get("documentPath") or ""),
+                "id": str(case.get("id") or ""),
+                "lane": "safe" if safe else "serial",
+                "reasons": reasons,
+                "workerId": None,
+                "session": None,
+            }
+        )
+    if serial_case_count > 0:
+        safety_limit = 1 + safe_case_count if safe_case_count else 1
+    else:
+        safety_limit = max(1, safe_case_count)
+    effective_count = max(1, min(safety_limit, resource_limit))
+    if cap is not None:
+        effective_count = min(effective_count, cap)
+    workers: list[dict[str, str]] = []
+    for index in range(1, effective_count + 1):
+        workers.append(
+            {
+                "workerId": f"w{index:02d}",
+                "session": (
+                    logical_session
+                    if index == 1
+                    else f"{logical_session}-w{index:02d}"
+                ),
+                "role": "main" if index == 1 else "extra",
+            }
+        )
+    if effective_count == 1:
+        for entry in classified_cases:
+            entry["workerId"] = workers[0]["workerId"]
+            entry["session"] = workers[0]["session"]
+    else:
+        for entry in classified_cases:
+            if entry["lane"] == "serial":
+                entry["workerId"] = workers[0]["workerId"]
+                entry["session"] = workers[0]["session"]
+    return {
+        "schemaVersion": "1.0",
+        "logicalSession": logical_session,
+        "mode": "parallel" if effective_count > 1 else "serial",
+        "effectiveWorkerCount": effective_count,
+        "requestedWorkerCap": cap,
+        "safeCaseCount": safe_case_count,
+        "serialCaseCount": serial_case_count,
+        "safetyWorkerLimit": safety_limit,
+        "resourceWorkerLimit": resource_limit,
+        "resourceBudget": budget,
+        "workers": workers,
+        "cases": classified_cases,
+    }
+
+
+def read_tc_workers_log(run_dir: Path) -> dict[str, Any] | None:
+    path = Path(run_dir) / "logs" / "tc-workers.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = read_json(path)
+    except (ReviewError, OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def execute_tc_plan(
     run_dir: Path,
     manifest: Mapping[str, Any],
@@ -6196,6 +6442,7 @@ def execute_tc_plan(
     db_query_runner: Callable[..., Any] | None = None,
     request_timeout_seconds: int = 30,
     extra_secrets: Sequence[str] = (),
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     run_dir = Path(run_dir)
     run_id = str(manifest.get("run_id") or run_dir.name)
@@ -6459,6 +6706,63 @@ def execute_tc_plan(
         )
         return write_result("COMPLETED", completed=0, total=0, data=data)
 
+    worker_cap = _validate_max_workers(max_workers)
+    worker_plan = plan_tc_workers(
+        cases_to_execute,
+        logical_session=session,
+        max_workers=worker_cap,
+    )
+    effective_worker_count = int(worker_plan["effectiveWorkerCount"])
+    worker_entries: list[dict[str, Any]] = worker_plan["cases"]
+    worker_entry_by_key: dict[tuple[str, str], dict[str, Any]] = {
+        (str(entry.get("documentPath") or ""), str(entry.get("id") or "")): entry
+        for entry in worker_entries
+    }
+
+    def persist_workers_log(*, final: bool) -> None:
+        try:
+            case_outputs: list[dict[str, Any]] = []
+            case_status_counts: dict[str, int] = {}
+            for entry in worker_entries:
+                status = str(entry.get("status") or "")
+                if not status:
+                    status = "not_run" if final else "pending"
+                case_status_counts[status] = case_status_counts.get(status, 0) + 1
+                case_outputs.append(
+                    {
+                        "documentPath": str(entry.get("documentPath") or ""),
+                        "id": str(entry.get("id") or ""),
+                        "lane": str(entry.get("lane") or ""),
+                        "reasons": list(entry.get("reasons") or []),
+                        "workerId": entry.get("workerId"),
+                        "session": entry.get("session"),
+                        "status": status,
+                    }
+                )
+            payload = {
+                "schemaVersion": "1.0",
+                "runId": run_id,
+                "logicalSession": session,
+                "mode": worker_plan["mode"],
+                "effectiveWorkerCount": effective_worker_count,
+                "requestedWorkerCap": worker_plan["requestedWorkerCap"],
+                "safeCaseCount": worker_plan["safeCaseCount"],
+                "serialCaseCount": worker_plan["serialCaseCount"],
+                "safetyWorkerLimit": worker_plan["safetyWorkerLimit"],
+                "resourceWorkerLimit": worker_plan["resourceWorkerLimit"],
+                "resourceBudget": worker_plan["resourceBudget"],
+                "workers": worker_plan["workers"],
+                "caseStatusCounts": case_status_counts,
+                "cases": case_outputs,
+            }
+            logs_dir = run_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            write_json(logs_dir / "tc-workers.json", payload)
+        except OSError:
+            pass
+
+    persist_workers_log(final=False)
+
     adapter = browser_adapter or EgoBrowserCommandAdapter(
         browser_command,
         profile_id=browser_profile_id,
@@ -6466,6 +6770,7 @@ def execute_tc_plan(
     try:
         adapter.probe()
     except BrowserUnavailableError as exc:
+        persist_workers_log(final=True)
         return write_result("BLOCKED", message=str(exc), data=partial_data())
 
     session_state: dict[str, str] = {
@@ -6474,29 +6779,34 @@ def execute_tc_plan(
         "menu_token": "",
         "menu_error": "",
     }
+    auth_lock = threading.Lock()
+    warehouse_lock = threading.Lock()
 
     def ensure_token() -> str:
         if session_state["token"]:
             return session_state["token"]
-        if ui_login_fn is not None:
-            raw_result = ui_login_fn(environment)
-        else:
-            raw_result = adapter.login(
-                environment,
-                session=session,
-                timeout_ms=max(5000, int(timeout_seconds * 1000)),
-            )
-        result = _normalize_ui_login_result(raw_result)
-        if not result.token:
-            raise TcEnvironmentError("UI 登录结果缺少 token")
-        session_state["token"] = result.token
-        session_state["menu_url"] = result.menu_url
-        session_state["menu_token"] = result.menu_token
-        session_state["menu_error"] = result.menu_error
-        for secret in (result.token, result.menu_token):
-            if secret and secret not in secret_pool:
-                secret_pool.append(secret)
-        return result.token
+        with auth_lock:
+            if session_state["token"]:
+                return session_state["token"]
+            if ui_login_fn is not None:
+                raw_result = ui_login_fn(environment)
+            else:
+                raw_result = adapter.login(
+                    environment,
+                    session=session,
+                    timeout_ms=max(5000, int(timeout_seconds * 1000)),
+                )
+            result = _normalize_ui_login_result(raw_result)
+            if not result.token:
+                raise TcEnvironmentError("UI 登录结果缺少 token")
+            session_state["token"] = result.token
+            session_state["menu_url"] = result.menu_url
+            session_state["menu_token"] = result.menu_token
+            session_state["menu_error"] = result.menu_error
+            for secret in (result.token, result.menu_token):
+                if secret and secret not in secret_pool:
+                    secret_pool.append(secret)
+            return result.token
 
     def ensure_auth() -> tuple[str, dict[str, str]]:
         token = ensure_token()
@@ -6541,7 +6851,28 @@ def execute_tc_plan(
                     ),
                     data=partial_data(),
                 )
+        state_lock = threading.Lock()
+        stop_dispatch = False
+        browser_failure_message = ""
+        executor_failure_message = ""
+        safe_cursor = 0
+        serial_lane: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+        safe_lane: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
         for case in cases_to_execute:
+            key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+            entry = worker_entry_by_key.get(key)
+            if entry is None:
+                continue
+            if str(entry.get("lane") or "") == "safe":
+                safe_lane.append((case, entry))
+            else:
+                serial_lane.append((case, entry))
+
+        def execute_single_case(
+            case: Mapping[str, Any],
+            worker_entry: dict[str, Any],
+        ) -> None:
+            nonlocal created_objects, screenshots, browser_logs, read_only_assertions, completed
             active_stats = CaseStats()
             document_path = str(case.get("documentPath") or "")
             try:
@@ -6563,6 +6894,7 @@ def execute_tc_plan(
                     run_id=run_id,
                     object_prefix=object_prefix,
                     session=session,
+                    browser_session=str(worker_entry.get("session") or session),
                     doc_id=doc_id,
                     timeout_seconds=timeout_seconds,
                     secret_pool=secret_pool,
@@ -6572,12 +6904,13 @@ def execute_tc_plan(
                     doc_id_by_path=doc_id_by_path,
                     duplicate_case_ids=duplicate_case_ids,
                     warehouse_cache=warehouse_cache,
+                    warehouse_lock=warehouse_lock,
                     repair_attempts=int((repair_state.get((str(document_path), str(case.get("id"))), {}) or {}).get("repair_attempts") or 0) if retry_blocked else 0,
                     attempt_number=int((repair_state.get((str(document_path), str(case.get("id"))), {}) or {}).get("attempt_number") or 1) if retry_blocked else 1,
                 )
             except BrowserUnavailableError:
-                created_objects += active_stats.created_objects
-                active_stats.browser_logs = 0
+                with state_lock:
+                    created_objects += active_stats.created_objects
                 raise
             except Exception as exc:
                 note = redact_text(
@@ -6646,12 +6979,132 @@ def execute_tc_plan(
                 result["repairAttempts"] = int(rs.get("repair_attempts") or 0)
                 result["attempts"] = int(rs.get("attempt_number") or 1)
                 result["dbFallbackUsed"] = bool(active_stats.db_fallback_used)
-            case_results.append(result)
-            created_objects += stats.created_objects
-            screenshots += stats.screenshots
-            browser_logs += stats.browser_logs
-            read_only_assertions += stats.read_only_assertions
-            completed += 1
+            with state_lock:
+                case_results.append(result)
+                created_objects += stats.created_objects
+                screenshots += stats.screenshots
+                browser_logs += stats.browser_logs
+                read_only_assertions += stats.read_only_assertions
+                completed += 1
+                worker_entry["status"] = str(result.get("status") or "")
+
+        def record_browser_failure(exc: BrowserUnavailableError) -> None:
+            nonlocal stop_dispatch, browser_failure_message
+            with state_lock:
+                stop_dispatch = True
+                if not browser_failure_message:
+                    browser_failure_message = str(exc) or "BROWSER_UNAVAILABLE"
+
+        def record_executor_failure(exc: BaseException) -> None:
+            nonlocal stop_dispatch, executor_failure_message
+            with state_lock:
+                stop_dispatch = True
+                if not executor_failure_message:
+                    executor_failure_message = f"{type(exc).__name__}: {exc}"
+
+        def consume_safe_queue(worker_entry: dict[str, Any]) -> None:
+            nonlocal safe_cursor
+            while True:
+                with state_lock:
+                    if stop_dispatch or safe_cursor >= len(safe_lane):
+                        return
+                    case, entry = safe_lane[safe_cursor]
+                    safe_cursor += 1
+                    entry["workerId"] = worker_entry["workerId"]
+                    entry["session"] = worker_entry["session"]
+                try:
+                    execute_single_case(case, entry)
+                except BrowserUnavailableError as exc:
+                    record_browser_failure(exc)
+                    return
+                except Exception as exc:
+                    record_executor_failure(exc)
+                    return
+
+        def fill_missing_not_run() -> None:
+            existing_keys = {
+                (str(item.get("documentPath") or ""), str(item.get("id") or ""))
+                for item in case_results
+            }
+            for case in cases_to_execute:
+                key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+                if key in existing_keys:
+                    continue
+                case_results.append(
+                    _failure_payload(
+                        case=case,
+                        status="not_run",
+                        duration=format_duration(0),
+                        data_summary="未执行",
+                        evidence="无执行证据",
+                        note="执行中断：未进入执行",
+                        environment=environment,
+                        extra_secrets=secret_pool,
+                    )
+                )
+                entry = worker_entry_by_key.get(key)
+                if entry is not None and not entry.get("status"):
+                    entry["status"] = "not_run"
+
+        if effective_worker_count <= 1:
+            main_session = str(
+                (worker_plan.get("workers") or [{}])[0].get("session") or session
+            )
+            for case in cases_to_execute:
+                key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+                entry = worker_entry_by_key.get(key)
+                if entry is None:
+                    continue
+                entry["workerId"] = "w01"
+                entry["session"] = main_session
+                execute_single_case(case, entry)
+        else:
+            main_entry = dict(worker_plan["workers"][0])
+            extra_workers = list(worker_plan["workers"][1:])
+            with ThreadPoolExecutor(
+                max_workers=len(extra_workers),
+                thread_name_prefix="tc-worker",
+            ) as pool:
+                futures = [
+                    pool.submit(consume_safe_queue, worker)
+                    for worker in extra_workers
+                ]
+                for case, entry in serial_lane:
+                    with state_lock:
+                        if stop_dispatch:
+                            break
+                        entry["workerId"] = main_entry["workerId"]
+                        entry["session"] = main_entry["session"]
+                    try:
+                        execute_single_case(case, entry)
+                    except BrowserUnavailableError as exc:
+                        record_browser_failure(exc)
+                        break
+                    except Exception as exc:
+                        record_executor_failure(exc)
+                        break
+                consume_safe_queue(main_entry)
+                for future in futures:
+                    try:
+                        future.result()
+                    except Exception as exc:  # pragma: no cover - defensive
+                        record_executor_failure(exc)
+            if browser_failure_message:
+                fill_missing_not_run()
+                return write_result(
+                    "PARTIAL" if completed else "BLOCKED",
+                    message=browser_failure_message,
+                    completed=completed,
+                    data=partial_data(),
+                )
+            if executor_failure_message:
+                fill_missing_not_run()
+                return write_result(
+                    "PARTIAL" if completed else "FAILED",
+                    message=f"EXECUTOR_ERROR: {executor_failure_message}",
+                    completed=completed,
+                    data=partial_data(),
+                )
     except BrowserUnavailableError as exc:
         return write_result(
             "PARTIAL" if completed else "BLOCKED",
@@ -6668,12 +7121,19 @@ def execute_tc_plan(
         )
     finally:
         if profile_id:
-            try:
-                adapter.finish_session(session=session, profile_id=profile_id)
-            except Exception as exc:
-                cleanup_warnings.append(
-                    f"BROWSER_SESSION_FINISH_FAILED: {type(exc).__name__}"
-                )
+            for worker in worker_plan.get("workers") or [
+                {"session": session}
+            ]:
+                worker_session = str(worker.get("session") or session)
+                try:
+                    adapter.finish_session(
+                        session=worker_session,
+                        profile_id=profile_id,
+                    )
+                except Exception as exc:
+                    cleanup_warnings.append(
+                        f"BROWSER_SESSION_FINISH_FAILED: {type(exc).__name__}"
+                    )
         if created_profile and profile_id:
             try:
                 adapter.delete_profile(profile_id)
@@ -6681,6 +7141,7 @@ def execute_tc_plan(
                 cleanup_warnings.append(
                     f"BROWSER_PROFILE_CLEANUP_FAILED: {type(exc).__name__}"
                 )
+        persist_workers_log(final=True)
         if cleanup_warnings:
             try:
                 evidence_root.mkdir(parents=True, exist_ok=True)
@@ -6739,7 +7200,9 @@ def run_tc_from_run_dir(
     credentials_path: Path | str | None = None,
     extra_secrets: Sequence[str] = (),
     profile_config_path: Path | str | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
+    _validate_max_workers(max_workers)
     run_dir = Path(run_dir)
     manifest = read_json(run_dir / "run-manifest.json")
     if not isinstance(manifest, dict):
@@ -6921,6 +7384,7 @@ def run_tc_from_run_dir(
         timeout_seconds=timeout_seconds,
         retry_blocked=retry_blocked,
         extra_secrets=extra_secrets,
+        max_workers=max_workers,
     )
 
 
@@ -6952,6 +7416,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-run blocked cases (max 1 action-changing repair) and merge results",
     )
+    run_parser.add_argument(
+        "--workers",
+        type=int,
+        help="optional worker upper bound (cannot exceed safety preflight or resource budget)",
+    )
     run_parser.add_argument("--profile", default="v1_test", help="sekeuitest config profile")
     run_parser.add_argument("--credentials-file", help="optional TC credentials JSON override")
     run_parser.add_argument(
@@ -6979,16 +7448,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             profile=args.profile,
             test_db_config=Path(args.test_db_config) if args.test_db_config else None,
             credentials_path=args.credentials_file,
+            max_workers=args.workers,
         )
     except (TcPlanError, TcEnvironmentError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
+    workers_log = read_tc_workers_log(Path(args.run))
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        payload = dict(result)
+        if workers_log is not None:
+            payload["workers"] = workers_log
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        workers_suffix = ""
+        if workers_log is not None:
+            workers_suffix = (
+                f" workers={workers_log.get('effectiveWorkerCount', 1)}"
+                f" (safe={workers_log.get('safeCaseCount', 0)}"
+                f", serial={workers_log.get('serialCaseCount', 0)})"
+            )
         print(
             f"TC {result['status']} progress={result['progress']['completed']}/"
-            f"{result['progress']['total']}"
+            f"{result['progress']['total']}{workers_suffix}"
         )
     return 0 if result["status"] in {"COMPLETED", "PARTIAL", "SKIPPED_BY_USER"} else 1
 
