@@ -591,6 +591,118 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             runner.cmd_scan(Namespace(run=str(run_dir), dependency=["svc:missing.txt"]))
         self.assertEqual(before, [path.read_bytes() if path.exists() else None for path in files])
 
+    def test_index_docs_rejects_missing_source_even_when_basename_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, snapshot, _, _ = self._base_run(Path(raw))
+            source = snapshot / "docs/源需求/说明.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("其他需求", encoding="utf-8")
+            document = snapshot / "docs/web/仓储/4187-阶段一.md"
+            document.parent.mkdir(parents=True)
+            for reference in (
+                "docs/源需求/错误目录/说明.md",
+                "错误目录/说明.md",
+                r"错误目录\说明.md",
+                ".说明.md",
+                "./说明.md",
+                "../docs/源需求/说明.md",
+                "../../../../docs/源需求/说明.md",
+            ):
+                with self.subTest(reference=reference):
+                    document.write_text(
+                        "---\nrequirements: ['4187']\n"
+                        f"source: ['docs/源需求/说明.md', '{reference}']\n---\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(runner.ReviewError) as caught:
+                        runner.cmd_index_docs(Namespace(run=str(run_dir)))
+                    self.assertIn(document.name, str(caught.exception))
+                    self.assertIn(reference, str(caught.exception))
+                    index = runner.read_json(run_dir / "docs-index.json")
+                    self.assertEqual(index["status"], "pending")
+                    self.assertNotIn("source_documents", index)
+
+    def test_index_docs_failure_blocks_reuse_of_previously_misresolved_source(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, snapshot, _, manifest = self._base_run(Path(raw))
+            manifest["scan_status"] = "ok"
+            runner.save_run(run_dir, manifest)
+            write_json(run_dir / "change-set.json", {"run_id": RUN_ID})
+            previous = "docs/源需求/说明.md"
+            (snapshot / previous).parent.mkdir(parents=True)
+            (snapshot / previous).write_text("旧版本", encoding="utf-8")
+            write_json(
+                run_dir / "docs-index.json",
+                {"status": "ok", "source_documents": [{"path": previous}]},
+            )
+            document = snapshot / "docs/web/仓储/4187-阶段一.md"
+            document.parent.mkdir(parents=True)
+            document.write_text(
+                "---\nrequirements: ['4187']\nsource: docs/源需求/新版/说明.md\n---\n",
+                encoding="utf-8",
+            )
+            args = Namespace(run=str(run_dir))
+            with self.assertRaisesRegex(runner.ReviewError, "新版/说明.md"):
+                runner.cmd_index_docs(args)
+            with self.assertRaisesRegex(runner.ReviewError, "docs-index"):
+                runner.cmd_source_text(args)
+            with self.assertRaisesRegex(runner.ReviewError, "docs-index"):
+                runner._load_run_context(run_dir)
+
+            source = snapshot / "docs/源需求/新版/说明.md"
+            source.parent.mkdir()
+            source.write_text("新版本", encoding="utf-8")
+            with patch.object(runner, "git", return_value=""):
+                runner.cmd_index_docs(args)
+            _, _, index = runner._load_run_context(run_dir)
+            self.assertEqual(index["source_documents"][0]["path"], "docs/源需求/新版/说明.md")
+            self.assertEqual(
+                runner.cmd_source_text(args)["items"][0]["sha256"], runner.sha256_file(source)
+            )
+
+    def test_index_docs_preserves_explicit_source_and_merges_shared_references(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, snapshot, _, _ = self._base_run(Path(raw))
+            docs = snapshot / "docs"
+            source = docs / "源需求/说明.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("共享需求", encoding="utf-8")
+            nested = docs / "源需求/新版/说明.md"
+            nested.parent.mkdir()
+            nested.write_text("新版需求", encoding="utf-8")
+            document_dir = docs / "web/仓储"
+            document_dir.mkdir(parents=True)
+            (document_dir / "说明.md").write_text("当前模块", encoding="utf-8")
+            (snapshot / "说明.md").write_text("仓库根目录", encoding="utf-8")
+            (document_dir / "4187-阶段一.md").write_text(
+                "---\nrequirements: ['4187']\nsource: ['./说明.md', '说明.md', '新版/说明.md']\n---\n",
+                encoding="utf-8",
+            )
+            (document_dir / "4187-阶段二.md").write_text(
+                "---\nrequirements: ['4187', '4201']\n"
+                "source: ['../../源需求/说明.md', 'docs\\源需求\\说明.md']\n---\n",
+                encoding="utf-8",
+            )
+            args = Namespace(run=str(run_dir))
+            with patch.object(runner, "git", return_value=""):
+                runner.cmd_index_docs(args)
+            index = runner.read_json(run_dir / "docs-index.json")
+            self.assertEqual(
+                {item["path"]: item["requirements"] for item in index["source_documents"]},
+                {
+                    "docs/web/仓储/说明.md": ["4187"],
+                    "docs/源需求/说明.md": ["4187", "4201"],
+                    "docs/源需求/新版/说明.md": ["4187"],
+                },
+            )
+            extracted = runner.cmd_source_text(args)
+            self.assertTrue(extracted["ok"])
+            text = (run_dir / "logs/source-text/all-sources.txt").read_text(encoding="utf-8")
+            self.assertIn("当前模块", text)
+            self.assertIn("共享需求", text)
+            self.assertIn("新版需求", text)
+            self.assertNotIn("仓库根目录", text)
+
     def test_scan_rejects_running_and_legacy_completed_runs(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             run_dir, _, _, manifest = self._base_run(Path(raw))

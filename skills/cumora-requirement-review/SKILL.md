@@ -118,9 +118,9 @@ python scripts\review_runner.py source-text --run <run-dir> --json
 
 - 排除 `docs/_meta/`、`docs/源需求/`、`docs/审查报告/`；
 - 仅按 front-matter `requirements` 与目标需求交集命中阶段一至阶段四；阶段五至阶段七不纳入；
-- 从命中阶段文档的 `source` 引用解析去重源需求文档（兼容仓库相对路径、相对文档目录、`docs/源需求/` 下文件名）；被引用的源需求缺失或无法读取时中止；
+- 按 §4.2 解析阶段文档的 `source` 并按路径去重。`docs/` 从快照根目录解析，`./` 和 `../` 从阶段文档所在目录解析，纯文件名优先查 `docs/源需求/`。带目录的引用必须保留完整路径。任一引用缺失或不可读时中止，反馈阶段文档和原始引用；
 - 端 / 模块只从阶段文档路径 `docs/<端>/<模块>/...` 推导；多个需求取并集并按 §2.4 形成 `跨端` / `跨模块` 落库分桶；
-- 输出 `docs-index.json`，含文档范围、源需求范围、端/模块、标题提示与 front-matter/路径异常供审查角色判断。
+- 每次索引开始时将 `docs-index.json` 置为 `pending`，成功后写入 `ok` 和文档范围、源需求范围、端/模块、标题提示与 front-matter/路径异常。索引成功后再运行 `source-text`。
 
 `source-text` 用 `python-docx` / `pypdf` / `fitz` 提取源需求正文、表格与标题到 `logs/source-text/`；任一源需求不可读时返回 `ok=false`，停止审查。源需求是扫描件且无文本时不要编造内容，也不要自动调用 OCR；按不可读处理并反馈。
 

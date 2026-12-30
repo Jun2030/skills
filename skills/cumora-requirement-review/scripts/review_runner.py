@@ -1127,10 +1127,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
         run_dir / "scan.json",
         {"status": "pending", "generated_at": now_iso(), "requirements": requirements},
     )
-    write_json(
-        run_dir / "docs-index.json",
-        {"status": "pending", "generated_at": now_iso(), "requirements": requirements},
-    )
+    _reset_docs_index(run_dir, requirements)
     write_text(
         run_dir / "logs" / "README.md",
         "\n".join(
@@ -1627,35 +1624,56 @@ def _resolve_source_path(snapshot: Path, doc_rel: str, raw: str) -> str | None:
     normalized = raw.replace("\\", "/").strip()
     if (
         not normalized
+        or "\x00" in normalized
         or normalized.startswith("/")
+        or normalized.endswith("/")
         or re.match(r"^[A-Za-z]:", normalized)
     ):
         return None
-    doc_path = Path(doc_rel)
-    candidates: list[str] = []
-    for candidate in (
-        normalized,
-        (doc_path.parent / normalized).as_posix(),
-        f"docs/源需求/{normalized}",
-        f"docs/源需求/{Path(normalized).name}",
-    ):
-        clean = candidate.replace("\\", "/").lstrip("./")
-        if clean and clean not in candidates:
-            candidates.append(clean)
     root = snapshot.resolve()
-    for candidate in candidates:
-        target = (snapshot / candidate).resolve()
-        if root not in target.parents and target != root:
+    doc_dir = (root / doc_rel).parent
+    source_dir = root / "docs/源需求"
+    if normalized.startswith(("./", "../")):
+        bases = [doc_dir]
+    elif normalized.startswith("docs/"):
+        bases = [root]
+    elif "/" not in normalized:
+        bases = [source_dir, root, doc_dir]
+    else:
+        bases = [root, doc_dir, source_dir]
+
+    for base in bases:
+        try:
+            target = (base / normalized).resolve(strict=True)
+        except FileNotFoundError:
             continue
-        if target.is_file():
-            return target.relative_to(root).as_posix()
+        except (OSError, RuntimeError):
+            return None
+        if root not in target.parents or not target.is_file():
+            return None
+        return target.relative_to(root).as_posix()
     return None
+
+
+def _reset_docs_index(run_dir: Path, requirements: list[str]) -> None:
+    write_json(
+        run_dir / "docs-index.json",
+        {"status": "pending", "generated_at": now_iso(), "requirements": requirements},
+    )
+
+
+def _load_docs_index(run_dir: Path) -> dict[str, Any]:
+    docs_index = read_json(run_dir / "docs-index.json")
+    if not isinstance(docs_index, dict) or docs_index.get("status") != "ok":
+        raise ReviewError("docs-index status is not ok; run index-docs first")
+    return docs_index
 
 
 def cmd_index_docs(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     manifest = load_run(run_dir)
     requirements = manifest_requirements(manifest)
+    _reset_docs_index(run_dir, requirements)
     req_set = set(requirements)
     snapshot, snapshot_sha = _snapshot_for(manifest, "sekeuitest")
     docs_root = snapshot / "docs"
@@ -1954,8 +1972,8 @@ def cmd_source_text(args: argparse.Namespace) -> dict[str, Any]:
     targets: list[str] = []
     if getattr(args, "path", None):
         targets = [str(item).replace("\\", "/") for item in args.path]
-    elif (run_dir / "docs-index.json").is_file():
-        docs = read_json(run_dir / "docs-index.json")
+    else:
+        docs = _load_docs_index(run_dir)
         for item in docs.get("source_documents") or []:
             if isinstance(item, dict) and item.get("path"):
                 targets.append(str(item["path"]))
@@ -3802,10 +3820,7 @@ def _load_run_context(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any], di
     run_id = manifest.get("run_id")
     if not run_id or not isinstance(change_set, dict) or change_set.get("run_id") != run_id:
         raise ReviewError("change-set.json 与当前 run 不匹配，请执行 init-run 重新审查。")
-    docs_index = read_json(run_dir / "docs-index.json")
-    if not isinstance(docs_index, dict) or docs_index.get("status") != "ok":
-        raise ReviewError("docs-index status is not ok; run index-docs first")
-    return manifest, change_set, docs_index
+    return manifest, change_set, _load_docs_index(run_dir)
 
 
 def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
