@@ -6538,6 +6538,37 @@ def read_tc_workers_log(run_dir: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def load_tc_retry_cases(run_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """The new plan may already be PENDING. Only the saved result describes the previous execution."""
+    path = run_dir / "tc-result.json"
+    if not path.is_file():
+        raise TcPlanError("RETRY_BLOCKED_NO_RESULT：缺少上一轮 tc-result.json，请先完整执行 execute-tc。")
+    try:
+        result = read_json(path)
+    except (ReviewError, OSError, ValueError) as exc:
+        raise TcPlanError("RETRY_BLOCKED_INVALID_RESULT：无法读取上一轮 tc-result.json。") from exc
+    if not isinstance(result, dict) or result.get("status") != "COMPLETED":
+        raise TcPlanError(
+            "RETRY_BLOCKED_INCOMPLETE：仅当上一轮 tc-result.json 顶层状态为 COMPLETED 时才可补跑。"
+        )
+    data = result.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+        raise TcPlanError("RETRY_BLOCKED_NO_RESULT：上一轮 tc-result.json 缺少 data.cases，无法补跑。")
+
+    cases = {}
+    for case in data["cases"]:
+        if not isinstance(case, dict) or case.get("status") not in ("passed", "failed", "blocked", "not_run"):
+            raise TcPlanError("RETRY_BLOCKED_INVALID_RESULT：上一轮用例状态无效。")
+        key = (str(case.get("documentPath") or ""), str(case.get("id") or ""))
+        if not all(key) or key in cases:
+            raise TcPlanError("RETRY_BLOCKED_INVALID_RESULT：上一轮用例的文档路径或编号缺失或重复。")
+        attempts = case.get("repairAttempts", 0)
+        if not str(attempts).isdecimal():
+            raise TcPlanError("RETRY_BLOCKED_INVALID_RESULT：上一轮用例的 repairAttempts 无效。")
+        cases[key] = case
+    return cases
+
+
 def execute_tc_plan(
     run_dir: Path,
     manifest: Mapping[str, Any],
@@ -6576,7 +6607,7 @@ def execute_tc_plan(
             and not isinstance(doc.get("caseCount"), bool)
         )
 
-    retry_gate_refusal = False
+    retry_gate_refusal = retry_blocked
 
     def write_result(
         status: str,
@@ -6601,6 +6632,12 @@ def execute_tc_plan(
         else:
             wrapper["_notPersisted"] = True
         return wrapper
+
+    if retry_blocked:
+        try:
+            prev_case_results = load_tc_retry_cases(run_dir)
+        except TcPlanError as exc:
+            return write_result("BLOCKED", message=str(exc))
 
     if plan is None:
         try:
@@ -6648,26 +6685,12 @@ def execute_tc_plan(
     read_only_assertions = 0
     completed = 0
     repair_state: dict[tuple[str, str], dict[str, Any]] = {}
-    prev_case_results: dict[tuple[str, str], dict[str, Any]] = {}
     prev_plan_cases: dict[tuple[str, str], Mapping[str, Any]] = {}
     retry_only_keys: set[tuple[str, str]] = set()
     cases_to_execute: list[Mapping[str, Any]] = list(cases)
 
     if retry_blocked:
         result_file = run_dir / "tc-result.json"
-        retry_gate_refusal = True
-        if not result_file.is_file():
-            return write_result("BLOCKED", message="RETRY_BLOCKED_NO_RESULT：不存在上一轮 tc-result.json，无法补跑；请先完整执行一次 execute-tc。")
-        prev_wrapper = read_json(result_file)
-        prev_data = prev_wrapper.get("data") if isinstance(prev_wrapper, Mapping) else None
-        if not isinstance(prev_data, Mapping) or not isinstance(prev_data.get("cases"), list):
-            return write_result("BLOCKED", message="RETRY_BLOCKED_NO_RESULT：上一轮 tc-result.json 缺少 data.cases，无法补跑。")
-        prev_case_results = {
-            (str(c.get("documentPath") or ""), str(c.get("id") or "")): dict(c)
-            for c in prev_data.get("cases") or []
-            if isinstance(c, Mapping)
-        }
-        prev_plan_cases = {}
         fp_sidecar = run_dir / "logs" / "tc-execution-fingerprints.json"
         if fp_sidecar.is_file():
             try:
@@ -7355,8 +7378,15 @@ def run_tc_from_run_dir(
             ),
             "data": None,
         }
-        write_json(run_dir / "tc-result.json", result)
+        if not retry_blocked:
+            write_json(run_dir / "tc-result.json", result)
         return result
+
+    if retry_blocked:
+        try:
+            load_tc_retry_cases(run_dir)
+        except TcPlanError as exc:
+            return blocked(str(exc))
 
     cur_tc_status = str(tc_state.get("status") or "").strip().upper()
     allowed_statuses = {"PENDING", "COMPLETED"} if retry_blocked else {"PENDING"}
@@ -7527,7 +7557,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--retry-blocked",
         action="store_true",
-        help="re-run blocked cases (max 1 action-changing repair) and merge results",
+        help="re-run blocked cases from a COMPLETED result (max 1 action-changing repair) and merge results",
     )
     run_parser.add_argument(
         "--workers",

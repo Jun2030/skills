@@ -237,7 +237,7 @@ python scripts\review_runner.py execute-tc --run <run-dir> --config review.confi
    - 会话内业务请求：`apiRequest`（默认在已登录页面上下文 `fetch` 同源接口并自动携带登录态；`PUT`/`DELETE`/`PATCH` 或 `viaPython: true` 走执行器 Python HTTP 客户端并复用登录 token；业务接口不受白名单限制，支持 POST 查询携带 `body`；支持 `query`/`body`、`concurrency` + `requests` 并发、`saveAs` 保存响应、`expectBusinessError` 断言业务拒绝且错误信息非空；仍受非业务硬红线与终结类限自建归属门约束）。
 9. 用例状态与通过率口径：用例级只用 `passed` / `failed` / `blocked` / `not_run`；跑完全部用例即 `execution.tc.status=COMPLETED` 并生成 `tcData`。主通过率保持 `passed / totalCases`（`tcData` 字段契约不变），报告 HTML 与 Markdown 同时并列展示 `passed/failed/blocked/not_run` 原始计数及“已执行通过率 `passed/(passed+failed)`”（分母为 0 显示 `-`），只呈现数据，不输出需求级通过/不通过结论。
 
-10. **AI 诊断后分批补跑（最多修正重跑 1 次）**：首轮 `execute-tc` 完成后，Nova 分析 `tc-result.json` 中 `blocked` 用例的 `note` 与 `blockerChain`。对可以通过改参数或补上游 API 造数解决的阻塞项，修改 `tc-actions.json` 中**对应 `(documentPath, id)` 用例的执行动作**（`fixtures`/`browser`/`apiAssertions`/`dbAssertions` 内容），然后运行：
+10. **AI 诊断后分批补跑（最多修正重跑 1 次）**：只有上一轮 `tc-result.json` 顶层 `status` 为 `COMPLETED` 时才可补跑。若为 `BLOCKED`、`PARTIAL` 或 `FAILED`，保留原进度和证据，先处理执行中断原因。符合补跑条件时，Nova 分析 `blocked` 用例的 `note` 与 `blockerChain`。对可以通过改参数或补上游 API 造数解决的阻塞项，修改 `tc-actions.json` 中**对应 `(documentPath, id)` 用例的执行动作**（`fixtures`/`browser`/`apiAssertions`/`dbAssertions` 内容），然后运行：
     ```powershell
     python scripts\review_runner.py prepare-tc-plan --run <run-dir> --retry --actions <run-dir>\tc-actions.json --config review.config.json --json
     python scripts\review_runner.py execute-tc --run <run-dir> --retry-blocked --config review.config.json --json

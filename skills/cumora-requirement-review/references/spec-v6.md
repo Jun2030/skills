@@ -709,7 +709,8 @@ python scripts\review_runner.py execute-tc --run <run-dir> --retry-blocked --con
 
 约束（由 `review_runner.py` 与 `review_tc_runner.py` 强制执行）：
 
-1. 必须有上一轮 `tc-result.json`；`prepare-tc-plan --retry` 保留旧 `tc-result.json` 与旧 `tc-plan.json`（直到新计划编译校验通过才写入新 `tc-plan.json`），准备失败时不覆盖旧 `tc-result.json`。
+1. 准备和执行补跑都要求上一轮 `tc-result.json` 顶层 `status` 为 `COMPLETED` 且 `data.cases` 有效。结果缺失、无效或执行未完成时拒绝补跑，保留原计划、结果、manifest 状态、进度和证据。扩展级 `BLOCKED` 或 `PARTIAL` 即使含有用例级 `blocked`，也必须先处理执行中断原因。
+   `prepare-tc-plan --retry` 保留旧结果，直到新计划编译校验通过才写入新 `tc-plan.json`。此时 manifest 中的 `PENDING` 表示新计划待执行，上一轮是否完成仍以旧结果为准。
 2. 补跑仅选择上一轮 `status == "blocked"` 且**执行动作指纹**（`fixtures`、`browser`、`apiAssertions`、剔除 `dbFallbackReason` 后的 `dbAssertions`）发生变化的用例；上一轮 `passed`/`failed` 用例即使动作描述变化也不重跑，原结果保留合并。
 3. 仅修改 `note` / `blockedReason` 说明文字不算执行动作变化：不重跑浏览器与接口，仅刷新说明文本，不增加 `repairAttempts`。
 4. 每条用例记录 `repairAttempts` 与 `attempts`；当某条 `blocked` 用例 `repairAttempts >= 1` 且本次执行动作仍发生变化时，拒绝补跑并返回 `REPAIR_LIMIT_EXCEEDED`，**不得覆盖上一轮 `tc-result.json`、不得把 manifest `execution.tc.status` 改成 `BLOCKED`**（保持上一轮 `COMPLETED` 并在 `message` 记录拒绝原因）。

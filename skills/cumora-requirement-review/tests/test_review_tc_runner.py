@@ -4028,6 +4028,45 @@ class OpenBusinessPolicyTests(unittest.TestCase):
                     self.assertEqual(data["reusedObjects"], 0)
                     self.assertEqual(data["createdObjects"], 1)
 
+    def test_retry_blocked_cannot_complete_an_unstarted_run(self) -> None:
+        class UnavailableBrowser(tc_runner.BrowserCommandAdapter):
+            def prepare_execution(self, **kwargs):
+                raise tc_runner.BrowserUnavailableError("simulated outage")
+
+        with tempfile.TemporaryDirectory() as raw:
+            _, run_dir, plan, manifest, _, environment = build_case_fixture(
+                Path(raw),
+                [{"id": "TC-001", "title": "浏览器未能启动"}],
+                {"TC-001": {"browser": [{"type": "assertText", "text": "ready"}]}},
+            )
+            first = tc_runner.execute_tc_plan(
+                run_dir, manifest, plan, make_capabilities(), environment,
+                browser_adapter=UnavailableBrowser(),
+            )
+            self.assertEqual(first["status"], "BLOCKED")
+            self.assertEqual(first["progress"], {"completed": 0, "total": 1})
+            self.assertEqual(first["data"]["cases"][0]["status"], "not_run")
+            manifest["execution"]["tc"]["status"] = first["status"]
+            tc_runner.write_json(run_dir / "run-manifest.json", manifest)
+
+            def snapshot():
+                return {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+
+            before = snapshot()
+            retry = tc_runner.execute_tc_plan(
+                run_dir, manifest, plan, make_capabilities(), environment,
+                browser_adapter=UnavailableBrowser(), retry_blocked=True,
+            )
+            self.assertEqual(retry["status"], "BLOCKED")
+            self.assertTrue(retry["_notPersisted"])
+            self.assertIn("RETRY_BLOCKED_INCOMPLETE", retry["message"])
+            self.assertEqual(snapshot(), before)
+
+            standalone = tc_runner.run_tc_from_run_dir(run_dir, retry_blocked=True)
+            self.assertEqual(standalone["status"], "BLOCKED")
+            self.assertIn("RETRY_BLOCKED_INCOMPLETE", standalone["message"])
+            self.assertEqual(snapshot(), before)
+
     def test_retry_blocked_merges_results_and_refuses_limit_without_overwriting(self) -> None:
         import review_runner as rr
 

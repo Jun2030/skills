@@ -243,6 +243,47 @@ class RunnerExtensionCommandTests(unittest.TestCase):
         runner.save_run(run_dir, manifest)
         return run_dir, config_path, runner.load_run(run_dir), digest
 
+    def test_retry_requires_completed_result_before_reset_or_environment_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, config_path, manifest, _ = self._plan_run(Path(raw))
+            result_path = run_dir / "tc-result.json"
+            args = Namespace(
+                run=str(run_dir), config=str(config_path), retry=True, retry_blocked=True,
+            )
+            partial = {
+                "progress": {"completed": 1, "total": 2},
+                "data": {"cases": [
+                    {"id": "TC-001", "documentPath": "a.md", "status": "blocked"},
+                    {"id": "TC-002", "documentPath": "a.md", "status": "not_run"},
+                ]},
+            }
+
+            def snapshot():
+                return {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+
+            for status in ("PARTIAL", "BLOCKED", "FAILED", "SKIPPED_BY_USER", "COMPLETED", "invalid"):
+                with self.subTest(status=status):
+                    manifest["execution"]["tc"].update(
+                        status=status if status in ("PARTIAL", "FAILED") else "PENDING",
+                        progress=partial["progress"],
+                    )
+                    runner.save_run(run_dir, manifest)
+                    if status == "invalid":
+                        result_path.write_bytes(b"{")
+                    elif status == "COMPLETED":
+                        write_json(result_path, {"status": status, "data": None})
+                    else:
+                        write_json(result_path, {"status": status, **partial})
+                    before = snapshot()
+                    with patch.object(runner, "load_config") as load_config:
+                        for command in (runner.cmd_prepare_tc_plan, runner.cmd_execute_tc):
+                            result = command(args)
+                            self.assertFalse(result["ok"])
+                            self.assertEqual(result["status"], "BLOCKED")
+                            self.assertIn("RETRY_BLOCKED_", result["message"])
+                            self.assertEqual(snapshot(), before)
+                        load_config.assert_not_called()
+
     def test_retry_blocked_preserves_previous_tc_result_on_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

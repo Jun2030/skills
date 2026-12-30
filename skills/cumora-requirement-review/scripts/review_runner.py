@@ -99,6 +99,7 @@ from review_tc_runner import (
     execute_tc_plan,
     summarize_tc_evidence_root,
     load_tc_plan,
+    load_tc_retry_cases,
     read_tc_workers_log,
     run_requires_app,
     validate_plan,
@@ -2151,15 +2152,14 @@ def _reset_tc_plan_for_prepare(
             else {}
         )
         if preserve_result:
-            result_file = run_dir / "tc-result.json"
-            if result_file.is_file():
-                backup_dir = run_dir / "logs"
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                shutil.copyfile(
-                    result_file,
-                    backup_dir / f"tc-result.before-prepare-retry-{stamp}.json",
-                )
+            load_tc_retry_cases(run_dir)
+            backup_dir = run_dir / "logs"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            shutil.copyfile(
+                run_dir / "tc-result.json",
+                backup_dir / f"tc-result.before-prepare-retry-{stamp}.json",
+            )
         else:
             _clear_tc_plan_artifacts(run_dir, fresh, remove_result=True)
             for key in ("message", "progress", "evidence"):
@@ -2174,6 +2174,7 @@ def _reset_tc_plan_for_prepare(
 
 def _mark_tc_completed_with_message(run_dir: Path, message: str) -> None:
     def _mutate(fresh: dict[str, Any]) -> None:
+        load_tc_retry_cases(run_dir)
         execution = fresh.get("execution")
         if not isinstance(execution, dict):
             execution = {}
@@ -2187,7 +2188,11 @@ def _mark_tc_completed_with_message(run_dir: Path, message: str) -> None:
         tc_state["message"] = str(message)[:4000]
         execution["tc"] = tc_state
 
-    update_run_manifest(run_dir, _mutate)
+    try:
+        update_run_manifest(run_dir, _mutate)
+    except TcPlanError:
+        # The result changed during preparation or execution. Keep its current manifest state.
+        return
 
 
 def _block_tc_gate(
@@ -2279,16 +2284,10 @@ def cmd_prepare_tc_plan(args: argparse.Namespace) -> dict[str, Any]:
             "message": _skipped_extension_message(manifest, "tc"),
         }
     preserve_result = bool(getattr(args, "retry", False))
-    if preserve_result:
-        result_check = run_dir / "tc-result.json"
-        if not result_check.is_file():
-            return {
-                "ok": False,
-                "run_id": manifest.get("run_id"),
-                "status": "BLOCKED",
-                "message": "TC_PLAN_INVALID：--retry 需要先存在上一轮 tc-result.json。",
-            }
-    _reset_tc_plan_for_prepare(run_dir, manifest, preserve_result=preserve_result)
+    try:
+        _reset_tc_plan_for_prepare(run_dir, manifest, preserve_result=preserve_result)
+    except TcPlanError as exc:
+        return {"ok": False, "run_id": manifest.get("run_id"), "status": "BLOCKED", "message": str(exc)}
 
     def _block_prepare(
         run_dir: Path,
@@ -2467,9 +2466,14 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             "status": "SKIPPED_BY_USER",
             "message": _skipped_extension_message(manifest, "tc"),
         }
+    retry_blocked = bool(getattr(args, "retry_blocked", False))
+    if retry_blocked:
+        try:
+            load_tc_retry_cases(run_dir)
+        except TcPlanError as exc:
+            return {"ok": False, "run_id": manifest.get("run_id"), "status": "BLOCKED", "message": str(exc)}
     config = load_config(getattr(args, "config", None))
     secrets = _collect_run_redaction_secrets(manifest, config)
-    retry_blocked = bool(getattr(args, "retry_blocked", False))
 
     def _block_execute_tc(run_dir: Path, manifest: dict[str, Any], message: str, secrets: Sequence[str]) -> dict[str, Any]:
         if retry_blocked:
@@ -2506,13 +2510,6 @@ def cmd_execute_tc(args: argparse.Namespace) -> dict[str, Any]:
             secrets,
         )
 
-    if retry_blocked and not (run_dir / "tc-result.json").is_file():
-        return {
-            "ok": False,
-            "run_id": manifest.get("run_id"),
-            "status": "BLOCKED",
-            "message": "RETRY_BLOCKED_NO_RESULT：缺少上一轮 tc-result.json，不能执行 --retry-blocked。",
-        }
     plan, plan_error = _load_verified_tc_plan(run_dir, manifest, allow_completed=retry_blocked)
     if plan_error:
         if retry_blocked:
@@ -4973,7 +4970,7 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_tc.add_argument(
         "--retry",
         action="store_true",
-        help="compile updated tc-actions while preserving previous tc-result.json for --retry-blocked",
+        help="compile updated tc-actions while preserving a COMPLETED tc-result.json for --retry-blocked",
     )
     prepare_tc.add_argument("--json", action="store_true")
     prepare_tc.set_defaults(func=cmd_prepare_tc_plan)
@@ -4988,7 +4985,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute_tc.add_argument(
         "--retry-blocked",
         action="store_true",
-        help="re-run blocked cases (at most 1 action-changing repair per case) and merge with previous results",
+        help="re-run blocked cases from a COMPLETED result (at most 1 action-changing repair per case)",
     )
     execute_tc.add_argument(
         "--workers",
