@@ -53,6 +53,7 @@ def build_inputs(*, sekeuitest_snapshot: Path | None = None) -> tuple[dict, dict
         "paths": {"run_dir": str(snapshot.parent / "run")},
     }
     change_set = {
+        "run_id": RUN_ID,
         "requirements": ["4187"],
         "repo_order": ["repo-a"],
         "commits": [
@@ -2431,6 +2432,40 @@ class ReportAuthenticityTests(unittest.TestCase):
                 [],
             )
 
+    def test_report_commands_reject_failed_missing_or_foreign_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            run_dir = Path(temp)
+            manifest, change_set, docs_index = build_inputs()
+            write_json(run_dir / "docs-index.json", docs_index)
+            write_json(run_dir / "report-data.json", {})
+            args = Namespace(
+                run=str(run_dir),
+                config=str(ROOT / "config" / "review.config.example.json"),
+                dry_run=True,
+                yes=False,
+            )
+            for status, source_run, error in (
+                ("failed", RUN_ID, "init-run"),
+                ("ok", None, "change-set.json"),
+                ("ok", "other-run", "change-set.json"),
+            ):
+                manifest["scan_status"] = status
+                write_json(run_dir / "run-manifest.json", manifest)
+                path = run_dir / "change-set.json"
+                if source_run:
+                    write_json(path, {**change_set, "run_id": source_run})
+                else:
+                    path.unlink()
+                for command in (
+                    runner.cmd_build_report,
+                    runner.cmd_validate,
+                    runner.cmd_render,
+                    runner.cmd_publish,
+                ):
+                    with self.subTest(command=command.__name__, status=status, source_run=source_run):
+                        with self.assertRaisesRegex(runner.ReviewError, error):
+                            command(args)
+
     def test_publish_rejects_tampered_rendered_html_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -2535,6 +2570,7 @@ class ReportAuthenticityTests(unittest.TestCase):
             run_dir = root / "run"
             run_dir.mkdir(parents=True)
             manifest["paths"]["run_dir"] = str(run_dir)
+            manifest["scan_status"] = "ok"
             build_valid_tc_plan(snapshot, run_dir, manifest)
             write_json(
                 run_dir / "ut-result.json",

@@ -1013,20 +1013,24 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
         verified.append(info)
 
     sekeuitest_verified = next(item for item in verified if item["name"] == "sekeuitest")
-    default_run_id = (
-        f"{timestamp_for_zone(timezone_name)}-{sekeuitest_verified['snapshot_sha'][:7]}"
-    )
-    run_id = args.run_id or default_run_id
-    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{7}", run_id):
-        raise ReviewError(
-            "run-id must look like YYYYMMDD-HHmmss-<7-char snapshot SHA>"
+    if args.run_id and not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{7}", args.run_id):
+        raise ReviewError("run-id must look like YYYYMMDD-HHMMSS-<7-char snapshot SHA>")
+    # Reserve the directory before creating worktrees, including concurrent init-run calls.
+    for attempt in range(2):
+        run_id = args.run_id or (
+            f"{timestamp_for_zone(timezone_name)}-{sekeuitest_verified['snapshot_sha'][:7]}"
         )
-    temp_root = Path(config["temp_root"]) / run_id
-    if temp_root.exists():
-        raise ReviewError(f"run worktree root already exists: {temp_root}")
+        temp_root = Path(config["temp_root"]) / run_id
+        try:
+            temp_root.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError as exc:
+            if args.run_id or attempt:
+                raise ReviewError(f"run worktree root already exists: {temp_root}") from exc
+            time.sleep(1)  # Automatic IDs have one-second precision.
     snapshots_root = temp_root / "repos"
     run_dir = temp_root / "run"
-    snapshots_root.mkdir(parents=True, exist_ok=True)
+    snapshots_root.mkdir()
 
     repos_manifest: list[dict[str, Any]] = []
     try:
@@ -1067,6 +1071,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "spec_version": SPEC_VERSION,
         "status": "running",
+        "scan_status": "pending",
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "timezone": timezone_name,
@@ -1117,7 +1122,6 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
     }
     (run_dir / "evidence" / "ut").mkdir(parents=True, exist_ok=True)
     (run_dir / "evidence" / "tc").mkdir(parents=True, exist_ok=True)
-    write_json(run_dir / "run-manifest.json", manifest)
     write_json(
         run_dir / "scan.json",
         {"status": "pending", "generated_at": now_iso(), "requirements": requirements},
@@ -1139,6 +1143,7 @@ def cmd_init_run(args: argparse.Namespace) -> dict[str, Any]:
             ]
         ),
     )
+    save_run(run_dir, manifest)
     return {
         "ok": True,
         "run_id": run_id,
@@ -1209,26 +1214,32 @@ def _write_scan_exception(
 
 def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
-    manifest = load_run(run_dir)
-    try:
-        (run_dir / "change-set.json").unlink(missing_ok=True)
-    except OSError:
-        pass
 
-    def _mark_failed(fresh: dict[str, Any]) -> None:
-        fresh["scan_status"] = "failed"
-        fresh.pop("change_set", None)
+    def _claim_scan(fresh: dict[str, Any]) -> None:
+        # Older init-run manifests recorded the initial state only in scan.json.
+        status = fresh.get("scan_status", "pending")
+        scan_path = run_dir / "scan.json"
+        if status == "pending" and scan_path.is_file():
+            scan = read_json(scan_path)
+            status = scan.get("status") if isinstance(scan, dict) else "invalid"
+        if status != "pending" or fresh.get("change_set") or (run_dir / "change-set.json").exists():
+            raise ReviewError(
+                f"每个 run 只允许扫描一次，当前 run {fresh.get('run_id')} 已启动过扫描。"
+                "重新审查请执行 init-run 并使用新的 run 目录。"
+            )
+        fresh["scan_status"] = "running"
 
-    update_run_manifest(run_dir, _mark_failed)
+    # Reject a second caller before entering the first caller's failure handling.
+    manifest = update_run_manifest(run_dir, _claim_scan)
     try:
-        return _cmd_scan(args)
+        return _cmd_scan(args, run_dir, manifest)
     except Exception as exc:
         return _write_scan_exception(run_dir, manifest, exc)
 
 
-def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
-    run_dir = run_dir_arg(args.run)
-    manifest = load_run(run_dir)
+def _cmd_scan(
+    args: argparse.Namespace, run_dir: Path, manifest: dict[str, Any]
+) -> dict[str, Any]:
     requirements = manifest_requirements(manifest)
     business_repos = [
         repo
@@ -1382,11 +1393,7 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             "errors": errors,
         }
         write_json(run_dir / "scan.json", failed_scan)
-        stale_change_set = run_dir / "change-set.json"
-        try:
-            stale_change_set.unlink(missing_ok=True)
-        except OSError:
-            pass
+
         def _mutate(fresh: dict[str, Any]) -> None:
             fresh["scan_status"] = "failed"
             fresh.pop("change_set", None)
@@ -1427,11 +1434,7 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             "errors": errors,
         }
         write_json(run_dir / "scan.json", data)
-        stale_change_set = run_dir / "change-set.json"
-        try:
-            stale_change_set.unlink(missing_ok=True)
-        except OSError:
-            pass
+
         def _mutate(fresh: dict[str, Any]) -> None:
             fresh["scan_status"] = "not_found"
             fresh.pop("change_set", None)
@@ -3794,19 +3797,23 @@ def _validate_report_with_run_context(
     return errors
 
 
+def _load_run_context(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    manifest = reconcile_execution_from_results(run_dir)
+    if manifest.get("scan_status") != "ok":
+        raise ReviewError("报告需要成功的扫描结果。重新审查请执行 init-run 创建新 run。")
+    change_set = read_json(run_dir / "change-set.json")
+    run_id = manifest.get("run_id")
+    if not run_id or not isinstance(change_set, dict) or change_set.get("run_id") != run_id:
+        raise ReviewError("change-set.json 与当前 run 不匹配，请执行 init-run 重新审查。")
+    docs_index = read_json(run_dir / "docs-index.json")
+    if not isinstance(docs_index, dict) or docs_index.get("status") != "ok":
+        raise ReviewError("docs-index status is not ok; run index-docs first")
+    return manifest, change_set, docs_index
+
+
 def cmd_build_report(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
-    manifest = reconcile_execution_from_results(run_dir)
-    if manifest.get("scan_status") != "ok" or not (run_dir / "change-set.json").is_file():
-        raise ReviewError("scan has not succeeded for this run; run scan first")
-    change_set = read_json(run_dir / "change-set.json")
-    docs_path = run_dir / "docs-index.json"
-    if not docs_path.is_file():
-        raise ReviewError("docs-index.json not found; run index-docs first")
-    docs_index = read_json(docs_path)
-    if docs_index.get("status") != "ok":
-        raise ReviewError("docs-index status is not ok; run index-docs first")
-
+    manifest, change_set, docs_index = _load_run_context(run_dir)
     source_docs = docs_index.get("source_documents") or []
     if source_docs:
         source_index_path = run_dir / "logs" / "source-text" / "index.json"
@@ -4008,17 +4015,7 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
     data_file = run_dir / "report-data.json"
     if not data_file.is_file():
         raise ReviewError(f"report-data.json not found in run directory: {run_dir}")
-    manifest = reconcile_execution_from_results(run_dir)
-    change_set = (
-        read_json(run_dir / "change-set.json")
-        if (run_dir / "change-set.json").is_file()
-        else None
-    )
-    docs_index = (
-        read_json(run_dir / "docs-index.json")
-        if (run_dir / "docs-index.json").is_file()
-        else None
-    )
+    manifest, change_set, docs_index = _load_run_context(run_dir)
     data = read_json(data_file)
     errors = _validate_report_with_run_context(
         run_dir,
@@ -4037,21 +4034,6 @@ def cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _load_run_context(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    manifest = reconcile_execution_from_results(run_dir)
-    change_set = (
-        read_json(run_dir / "change-set.json")
-        if (run_dir / "change-set.json").is_file()
-        else {}
-    )
-    docs_index = (
-        read_json(run_dir / "docs-index.json")
-        if (run_dir / "docs-index.json").is_file()
-        else {}
-    )
-    return manifest, change_set, docs_index
-
-
 def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     manifest, change_set, docs_index = _load_run_context(run_dir)
@@ -4064,8 +4046,8 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
     errors = _validate_report_with_run_context(
         run_dir,
         manifest,
-        change_set or None,
-        docs_index or None,
+        change_set,
+        docs_index,
         data,
         config=load_config(getattr(args, "config", None)),
     )
@@ -4412,7 +4394,7 @@ def _git_add_paths(
 def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     config = load_config(getattr(args, "config", None))
-    manifest = reconcile_execution_from_results(run_dir)
+    manifest, change_set, docs_index = _load_run_context(run_dir)
 
     def _record_publish(state: dict[str, Any], *, status: str = "") -> None:
         def _mutate(fresh: dict[str, Any]) -> None:
@@ -4430,8 +4412,6 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
         raise ReviewError("refusing to publish without --dry-run or --yes")
     if not (run_dir / "report-data.json").is_file():
         raise ReviewError("report-data.json not found; run build-report and render first")
-    change_set = read_json(run_dir / "change-set.json") if (run_dir / "change-set.json").is_file() else None
-    docs_index = read_json(run_dir / "docs-index.json") if (run_dir / "docs-index.json").is_file() else None
     data = read_json(run_dir / "report-data.json")
     errors = _validate_report_with_run_context(
         run_dir,
@@ -4937,7 +4917,9 @@ def build_parser() -> argparse.ArgumentParser:
     init_run.add_argument("--json", action="store_true")
     init_run.set_defaults(func=cmd_init_run)
 
-    scan = sub.add_parser("scan", help="select non-merge commits by requirement number in the subject")
+    scan = sub.add_parser(
+        "scan", help="scan non-merge commit subjects once per run; use init-run for a new review"
+    )
     scan.add_argument("--run", required=True)
     scan.add_argument("--config")
     scan.add_argument("--dependency", action="append", default=[])

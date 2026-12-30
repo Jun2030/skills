@@ -75,6 +75,8 @@ python scripts\review_runner.py doctor --config review.config.json --no-tc --jso
 
 以下所有命令都可加 `--json`。`<run-dir>` 由 `init-run` 输出。
 
+**每次审查都从 `init-run` 创建新 run。** 即使需求号完全相同，重新审查也要重新核验远端、建立快照，并使用本次返回的 `run_dir`。同一次审查中恢复后续步骤时，先查看 `run-manifest.json` 的 `scan_status`，成功后直接复用本次扫描结果。
+
 ### 1. 建只读快照
 
 ```powershell
@@ -90,7 +92,14 @@ python scripts\review_runner.py init-run --requirements 4187 4201 --no-ut --no-t
 python scripts\review_runner.py scan --run <run-dir> --json
 ```
 
-`scan` 在已核验的业务仓快照中一次确定代码范围，Nova 收到成功结果后直接执行 `index-docs`。
+每个 run 只允许启动一次 `scan`。首次执行时一次传齐所有 `--dependency`。按 `scan_status` 处理：
+
+- `pending`：可启动扫描。旧版 run 尚未写入该字段时，查看 `scan.json` 的 `status`。
+- `running`：等待当前扫描结束。确认扫描进程已中断时，用 `init-run` 开始新审查。
+- `ok`：使用该 run 的 `change-set.json` 继续 `index-docs` 或恢复后续步骤。需要调整扫描范围时新建 run。
+- `failed` 或 `not_found`：停止并反馈原因，修正后通过 `init-run` 重新审查。
+
+重复或并发发起的第二次扫描会被拒绝。报告生成、校验、渲染及发布均要求扫描成功，且 `change-set.json` 的 `run_id` 与当前 run 一致。
 
 - 只纳入标题按数字边界命中目标需求号的非合并提交。`4187`、`#4187` 命中，`14187`、`41870`、`!4187` 排除。标题命中多个目标需求时，提交同时归属这些需求。
 - 仅正文命中（`suspicious_commits`）、后续修改同一文件但标题未命中（`suspected_fix_candidates`）、合并提交（`merge_candidates`）仅供理解上下文。无需人工确认，也不得根据文件重叠或 AI 判断追加归属。

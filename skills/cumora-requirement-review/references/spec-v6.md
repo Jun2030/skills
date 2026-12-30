@@ -138,7 +138,7 @@
 
 1. **确认触发与需求集合。** 解析命令、执行开关或群内完成声明，归一化需求号，确认没有歧义。
 2. **核验仓库并建快照。** 对配置仓库执行远端核验、抓取和 detached 只读快照；确认任一步失败即中止。
-3. **确定代码范围。** Nova 运行 `scan` 自动固定关联提交与变更文件。扫描成功后直接进入文档定位，无需人工确认提交归属。
+3. **确定代码范围。** Nova 在本次新建的 run 中仅启动一次 `scan`，自动固定关联提交与变更文件。扫描成功后直接进入文档定位，无需人工确认提交归属。
 4. **定位文档与源需求。** 在文档仓库快照中查阶段一至阶段四，读取 `source` 引用并读取源需求，固定文档范围与端 / 模块。
 5. **分派并完成核心审查。** Nova 将需求集合、代码范围、文档范围、源需求内容、快照位置和统一规则交给四个角色；各角色按主审范围独立审查并输出“已检查范围 + 问题列表”。
 6. **串行执行扩展。** 根据 `manifest.execution` 依次执行已请求的 UT 与 TC；阶段四准入、动作编译、受控执行与证据留存分别遵循 §7、§8。扩展失败按 §11 隔离，不改写成用户跳过。
@@ -862,6 +862,9 @@ HTML 与 Markdown 顺序固定：
 
 ### 10.1 初始化
 
+- 每次审查均通过 `init-run` 建立独立 run 和快照。重新审查同一批需求也要使用新的 `run_id` 与 `run_dir`；已有目录不可覆盖。
+- 每个 run 只允许一次扫描尝试。首次 `scan` 传齐所有 `--dependency`，在跨进程锁内将 `run-manifest.json` 的 `scan_status` 从 `pending` 改为 `running`，结束后记录 `ok`、`failed` 或 `not_found`。重复调用在写入前被拒绝，保留首次结果。
+- 恢复任务时，`running` 等待在途扫描，`ok` 复用本次范围继续后续步骤。扫描失败、无命中、确认进程中断或需调整扫描范围时，必须通过 `init-run` 新建 run 才能再次扫描。已有范围内的 TC 补跑、报告再生成及发布重试沿用本次 run。
 - `init-run` 接收需求号集合与 `--no-ut` / `--no-tc`，写入 `run-manifest.json` 的 `execution`、结果文件路径与证据目录。
 - 默认 `execution.ut.requested=true`、`execution.tc.requested=true`；显式关闭项记录为 `requested=false`、`status=SKIPPED_BY_USER` 与对应 `requestSource`，不得声称执行失败或 `0%`。
 - 远端核验、只读快照和范围输入仍按 §2.3、§5.1 执行；基础快照失败中止整个 run。
@@ -878,6 +881,7 @@ HTML 与 Markdown 顺序固定：
 
 ### 10.3 收口与渲染
 
+- `build-report`、`validate --run`（报告校验）、`render`、`publish`（含 `--dry-run`）都要求 `scan_status=ok`、`change-set.json` 的 `run_id` 与当前任务一致、`docs-index.json` 状态为 `ok`。缺失或不符时停止。
 - `build-report` 读取 `manifest.execution`；已请求且存在 `<run-dir>/ut-result.json` / `tc-result.json` 时校验并归一化；已请求但缺少结果文件时记为 `BLOCKED`，不伪造指标；未请求时保持 `SKIPPED_BY_USER` 并忽略残留结果文件。
 - `build-report` 为 UT 计算 `scopeKey` 和历史 `comparison`，写入唯一 `report-data.json`。
 - `build-report` 同时根据 `run-manifest.created_at`、`merged-issues.json` 最后写入时间、报告生成时刻、`ut-result.json` / `tc-result.json` 计算并写入 `report-data.json` 的 `timings`（见 §9.2），不改动工作流步骤，也不要求手工填写耗时。

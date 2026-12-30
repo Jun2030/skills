@@ -8,6 +8,7 @@
     "schema_version": { "type": "string" },
     "spec_version": { "const": "6.0" },
     "status": { "type": "string" },
+    "scan_status": { "enum": ["pending", "running", "ok", "failed", "not_found"] },
     "timezone": { "type": "string" },
     "stage4_spec_path": { "type": "string" },
     "scope": {

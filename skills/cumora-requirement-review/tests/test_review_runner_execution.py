@@ -543,7 +543,27 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             for key in ("tc_plan", "tc_plan_sha256", "tc_plan_generated_at"):
                 self.assertNotIn(key, manifest["paths"])
 
-    def test_cmd_scan_failure_and_not_found_clear_change_set(self) -> None:
+    def _assert_rescan_rejected(self, run_dir: Path) -> None:
+        files = [run_dir / name for name in ("run-manifest.json", "scan.json", "change-set.json")]
+        before = [path.read_bytes() if path.exists() else None for path in files]
+        with self.assertRaisesRegex(runner.ReviewError, "init-run"):
+            runner.cmd_scan(Namespace(run=str(run_dir), dependency=["svc:missing.txt"]))
+        self.assertEqual(before, [path.read_bytes() if path.exists() else None for path in files])
+
+    def test_scan_rejects_running_and_legacy_completed_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            run_dir, _, _, manifest = self._base_run(Path(raw))
+            manifest["scan_status"] = "running"
+            runner.save_run(run_dir, manifest)
+            write_json(run_dir / "scan.json", {"status": "pending"})
+            self._assert_rescan_rejected(run_dir)
+
+            del manifest["scan_status"]
+            runner.save_run(run_dir, manifest)
+            write_json(run_dir / "scan.json", {"status": "not_found"})
+            self._assert_rescan_rejected(run_dir)
+
+    def test_scan_failure_and_not_found_consume_the_only_attempt(self) -> None:
         for expected_status, subject in (
             ("failed", "4187 change"),
             ("not_found", "unrelated change"),
@@ -565,10 +585,6 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                         "is_document_repo": False,
                     }
                 )
-                stale_change_set = run_dir / "change-set.json"
-                write_json(stale_change_set, {"stale": True})
-                manifest["scan_status"] = "ok"
-                manifest["change_set"] = str(stale_change_set)
                 runner.save_run(run_dir, manifest)
                 result = runner.cmd_scan(Namespace(run=str(run_dir)))
                 self.assertFalse(result["ok"])
@@ -577,7 +593,8 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                     (run_dir / "scan.json").read_text(encoding="utf-8")
                 )
                 self.assertEqual(scan["status"], expected_status)
-                self.assertFalse(stale_change_set.exists())
+                self.assertFalse((run_dir / "change-set.json").exists())
+                self._assert_rescan_rejected(run_dir)
                 manifest = runner.load_run(run_dir)
                 self.assertEqual(manifest["scan_status"], expected_status)
                 self.assertNotIn("change_set", manifest)
@@ -589,9 +606,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                         result["errors"][0],
                     )
 
-    def test_cmd_scan_exception_writes_failed_scan_and_clears_change_set(
-        self,
-    ) -> None:
+    def test_scan_exception_consumes_the_only_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             run_dir, _, _, _ = self._base_run(root)
@@ -608,10 +623,6 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                     "is_document_repo": False,
                 }
             )
-            stale_change_set = run_dir / "change-set.json"
-            write_json(stale_change_set, {"stale": True})
-            manifest["scan_status"] = "ok"
-            manifest["change_set"] = str(stale_change_set)
             runner.save_run(run_dir, manifest)
             result = runner.cmd_scan(
                 Namespace(
@@ -626,7 +637,8 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             )
             self.assertEqual(scan["status"], "failed")
             self.assertTrue(scan["errors"])
-            self.assertFalse(stale_change_set.exists())
+            self.assertFalse((run_dir / "change-set.json").exists())
+            self._assert_rescan_rejected(run_dir)
             saved = runner.load_run(run_dir)
             self.assertEqual(saved["scan_status"], "failed")
             self.assertNotIn("change_set", saved)
@@ -706,8 +718,10 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                 }
             )
             runner.save_run(run_dir, manifest)
+            write_json(run_dir / "scan.json", {"status": "pending"})
             result = runner.cmd_scan(Namespace(run=str(run_dir)))
             self.assertTrue(result["ok"])
+            self._assert_rescan_rejected(run_dir)
             self.assertEqual(result["status"], "ok")
             change_set = json.loads(
                 (run_dir / "change-set.json").read_text(encoding="utf-8")

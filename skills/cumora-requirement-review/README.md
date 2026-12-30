@@ -64,6 +64,8 @@ python scripts\review_runner.py cleanup --run <run-dir> --yes --json
 
 TC 默认每次运行自动创建非默认专用 `ego-browser` profile，所有 worker TaskSpace 共用该 profile，在可见页面登录一次并复用内存中的 token 与菜单上下文；所有 worker 结束后逐个结束 TaskSpace 会话，再只清理本次自建 profile。若需复用固定隔离 profile，可设置 `execution.tc.browserProfileId`。`execute-tc` 每次执行前按本机逻辑 CPU/可用内存与确定性安全分类自动预检并发 worker 数（`N = min(N_safe, N_resource, 可选 --workers M)`，无新增配置键）：仅无造数、无断言 API/DB 断言、无模板变量的纯只读页面断言用例进入安全池并行，其余回主 worker 串行；`--workers` 仅作排障/测试上限，不能突破安全预检与资源预算。`N`、资源预算、安全分类、worker 会话与用例分配写入 `<run-dir>/logs/tc-workers.json` 并随命令输出返回，`tc-result.json` 与报告契约保持不变。测试对象只通过已准入业务 API 创建并可保留，`directWrites=0`；测试库配置仅用于环境识别与只读断言。
 
+每次重新审查都从 `init-run` 创建新 run，即使审查同一批需求也使用新快照。每个 run 只能启动一次 `scan`，首次调用时传齐 `--dependency`。扫描失败、无命中或进程中断后，修正原因再新建 run。已成功扫描的同一次任务可直接恢复后续步骤。
+
 `scan` 自动固定代码范围，只纳入标题命中目标需求号的非合并提交。仅正文命中、后续修改同一文件的无号提交和合并提交仅供参考。Nova 扫描成功后直接继续；所有业务仓均无命中时停止并反馈。
 
 ## 安装

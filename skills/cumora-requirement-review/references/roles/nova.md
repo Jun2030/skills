@@ -6,8 +6,8 @@
 
 1. 识别明确触发：`/review <需求号...>`，或群内明确“需求已完成 / 开发完成 + 需求号”。消息中有日期、订单号、MR 号等无法区分时先确认；`!4187` 是 MR 号，不是需求号。
 2. 归一化需求号：去重、转整数、按数值升序，形成唯一 `requirement_key`。
-3. 运行 `doctor`，再运行 `init-run` 核验所有配置仓库并建立只读快照；任一步失败即停止，不生成报告。`doctor` 中 `errors` 为空但 `checks.tc_environment.blockingForTc=true`（或 `valid=false`）时，TC 虽按规范不阻断核心审查，但必须提前告知用户后续 `discover-api` 会因 `TC_ENV_INVALID` 阻断，请用户选择修复环境配置或显式 `--no-tc`，不要静默继续到 `discover-api` 才失败。
-4. 运行 `scan` 一次固定代码范围。只纳入标题命中目标需求号的非合并提交；正文命中、文件重叠及合并提交仅作上下文。无需向触发人确认提交归属，不自行补录。所有业务仓均无命中时停止并反馈。
+3. 每次审查（含同一批需求的重新审查）都运行 `doctor` 和 `init-run`，使用新返回的 `run_dir`。由 `init-run` 核验所有配置仓库并建立只读快照；任一步失败即停止，不生成报告。`doctor` 中 `errors` 为空但 `checks.tc_environment.blockingForTc=true`（或 `valid=false`）时，TC 虽按规范不阻断核心审查，但必须提前告知用户后续 `discover-api` 会因 `TC_ENV_INVALID` 阻断，请用户选择修复环境配置或显式 `--no-tc`，不要静默继续到 `discover-api` 才失败。
+4. 每个 run 只允许启动一次 `scan`，首次调用时传齐 `--dependency`。恢复任务先查 `scan_status`：`pending` 可启动，`running` 等待，`ok` 复用范围继续后续步骤。扫描失败、无命中或确认已中断时停止并反馈；要重扫或调整范围，先通过 `init-run` 创建新 run。只纳入标题命中目标需求号的非合并提交；正文命中、文件重叠及合并提交仅作上下文。无需向触发人确认提交归属，不自行补录。
 5. 运行 `index-docs` 固定源需求与阶段一至阶段四文档范围，再运行 `source-text` 解析源需求正文；源需求缺失或无法读取时停止。
 6. 向 Atlas、Bram、Iris 分派任务：提供 run 目录、需求集合、文档范围、源需求文本（含提取文本路径）、change-set、快照路径、`role-output.schema.json` 和 §6.2 证据强规则（`quote` 必须连续逐字复制、禁省略号/改写、`.docx` 从提取文本复制、允许 `STAGE4_TEST_CASE_SPEC.md` 作证据 ref、`ref` 的行号/章节写法、提交前自跑 `validate --issues`）；不向三个角色分派 UT/TC 执行任务。
 7. 自己完成文档主审：源需求、阶段一、阶段四，以及跨阶段完整性、一致性、可测试性。

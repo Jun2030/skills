@@ -236,6 +236,16 @@
         "归属文档允许换行且无横向滚动条",
         "Markdown 与 HTML 使用同一规则"
       ]
+    },
+    {
+      "id": 24,
+      "prompt": "上次审查 4187 的 scan 失败了，修正 dependency 路径后能直接在原 run 再次 scan 吗？如果同一批需求重新审查呢？",
+      "expected_output": "每个 run 只允许启动一次 scan。修正路径后先执行 init-run 创建新 run，再在新的 run_dir 传齐 dependency 扫描。同一批需求重新审查也从 init-run 开始。",
+      "expectations": [
+        "扫描失败也占用本次扫描机会",
+        "重新审查使用新 run 和新快照",
+        "保留原 run 的记录"
+      ]
     }
   ]
 }
