@@ -3037,14 +3037,22 @@ def build_ai_prompt(issue: dict[str, Any]) -> str:
     )
 
 
-def _issue_owner_values(issue: dict[str, Any], meta: dict[str, Any]) -> list[str]:
+def _owner_tokens_for_requirements(
+    requirements: list[str], meta: dict[str, Any]
+) -> list[str]:
     owners = meta.get("requirementOwners") or {}
-    result: list[str] = []
-    for requirement in issue.get("requirements") or []:
+    tokens: list[str] = []
+    for requirement in requirements:
         value = str(owners.get(requirement) or "未指定")
-        if value not in result:
-            result.append(value)
-    return result
+        for name in value.split("/"):
+            trimmed = name.strip()
+            if trimmed and trimmed not in tokens:
+                tokens.append(trimmed)
+    return tokens or ["未指定"]
+
+
+def _issue_owner_values(issue: dict[str, Any], meta: dict[str, Any]) -> list[str]:
+    return _owner_tokens_for_requirements(issue.get("requirements") or [], meta)
 
 
 def _owner_label(issue: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -3490,13 +3498,7 @@ def _markdown_ut_section(data: dict[str, Any]) -> list[str]:
 
 
 def _tc_case_owner_label(case: dict[str, Any], meta: dict[str, Any]) -> str:
-    owner_map = meta.get("requirementOwners") or {}
-    owners: list[str] = []
-    for requirement in case["requirements"]:
-        value = str(owner_map.get(requirement) or "未指定")
-        if value not in owners:
-            owners.append(value)
-    return " / ".join(owners)
+    return " / ".join(_owner_tokens_for_requirements(case["requirements"], meta))
 
 
 def _tc_document_short_name(document_path: Any) -> str:

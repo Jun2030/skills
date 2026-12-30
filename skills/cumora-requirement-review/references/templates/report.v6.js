@@ -248,7 +248,7 @@ function enhanceSummaryV6(scenario){
         ].filter(Boolean);
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
           <div class="summary-value">${pctTextV6(summary.rate)}<small> · 通过率</small></div>
-          <span class="summary-note">${summary.passed} 通过 · ${summary.failed} 失败 · ${summary.blocked} 阻塞 · ${summary.notRun} 未执行 · 已执行通过率 ${summary.executedRate === null ? '-' : pctTextV6(summary.executedRate)}</span>`;
+          <span class="summary-note">已执行通过率 ${summary.executedRate === null ? '-' : pctTextV6(summary.executedRate)}</span>`;
       } else {
         cell.innerHTML = `<div class="summary-label-row"><span class="summary-label">${label}</span><span class="v6-exec-pill ${tone}">${esc(meta.label)}</span></div>
           <div class="summary-value v6-skipped-value">—<small>无可执行用例</small></div>
@@ -434,7 +434,7 @@ function renderTCChartV6(){
   const note = document.getElementById('tcChartNote');
   if (note) {
     const execText = summary.executedRate === null ? '-' : pctTextV6(summary.executedRate);
-    note.textContent = `TC通过率 ${pctTextV6(summary.rate)}（${summary.passed}/${summary.total}）· 已执行通过率 ${execText}（${summary.passed}/${summary.executed}）· 通过 ${summary.passed} · 失败 ${summary.failed} · 阻塞 ${summary.blocked} · 未执行 ${summary.notRun}`;
+    note.textContent = `TC通过率 ${pctTextV6(summary.rate)}（${summary.passed}/${summary.total}）· 已执行通过率 ${execText}（${summary.passed}/${summary.executed}）`;
   }
 }
 function renderExtensionStatePanelV6(kind, extension){
@@ -784,7 +784,7 @@ function canonicalTcStatusV6(status){
 }
 function tcCaseOwnersV6(item){
   const ownerMap = DATA.meta.requirementOwners || {};
-  const owners = [...new Set(item.requirements.map(req => ownerMap[req] || '未指定'))];
+  const owners = ownerTokensForRequirements(item.requirements);
   return {
     label: owners.join(' / '),
     detail: item.requirements.map(req => `${req} ${ownerMap[req] || '未指定'}`).join(' · ')
@@ -848,9 +848,8 @@ function renderCaseRowsV6(){
     const noteInner = item.note
       ? esc(item.note)
       : `<span class="note-lead">${esc(defaultNote)}</span>`;
-    const ownerParts = [...new Set(item.requirements.map(req => (DATA.meta.requirementOwners || {})[req] || '未指定'))];
-    const ownerText = ownerParts.join(' / ');
-    const ownerTokens = ownerText.split(/\s*\/\s*/).filter(Boolean);
+    const ownerTokens = ownerTokensForRequirements(item.requirements);
+    const ownerText = ownerTokens.join(' / ');
     const ownerHtml = ownerTokens.map(t => `<span class="owner-token">${esc(t)}</span>`).join('<span class="owner-sep"> / </span>');
     const docShort = tcDocShortNameV6(item.documentPath || '');
     return `<tr class="tc-row" data-tc-case-id="${esc(item.id)}" data-tc-document-path="${esc(item.documentPath || '')}" data-tc-filtered-idx="${filteredIdx}">

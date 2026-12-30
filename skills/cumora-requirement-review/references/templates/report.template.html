@@ -273,16 +273,18 @@ main{padding:0 48px 46px}
   border-top:0;
 }
 .section-heading{
-  display:grid;
-  grid-template-columns:minmax(0,1fr) minmax(240px,500px);
-  align-items:end;
-  gap:28px;
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:10px 28px;
   margin-bottom:22px;
 }
 .section-heading-left{
   display:flex;
   align-items:center;
   gap:13px;
+  flex:0 0 auto;
   min-width:0;
 }
 .section-index{
@@ -310,12 +312,14 @@ main{padding:0 48px 46px}
   letter-spacing:-.015em;
 }
 .section-heading > p{
-  margin:0;
+  margin:0 0 0 auto;
+  max-width:100%;
   color:var(--muted);
   font-size:12px;
   line-height:1.65;
   text-align:right;
-  white-space:nowrap;
+  white-space:normal;
+  overflow-wrap:anywhere;
 }
 
 .help{
@@ -452,10 +456,12 @@ main{padding:0 48px 46px}
 }
 .panel-head h3{
   margin:0;
+  flex:0 0 auto;
   color:var(--ink);
   font-size:13.5px;
   font-weight:720;
   line-height:1.4;
+  white-space:nowrap;
 }
 .panel-note{
   display:inline-flex;
@@ -1124,6 +1130,7 @@ main{padding:0 48px 46px}
   font-weight:600;
   line-height:1.55;
   overflow-wrap:anywhere;
+  cursor:help;
 }
 .row-view{
   display:inline-flex;
@@ -1230,7 +1237,7 @@ main{padding:0 48px 46px}
   color:var(--muted);
   font-size:10.5px;
 }
-.issue-card-owner{color:var(--ink-2);font-weight:600}
+.issue-card-owner{color:var(--ink-2);font-weight:600;cursor:help}
 .issue-card-more{
   display:inline-flex;
   align-items:center;
@@ -2070,6 +2077,98 @@ dialog.detail-dialog::backdrop{
   font-size:11.5px;
   line-height:1.68;
 }
+.evidence-item blockquote.ev-plain{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+.evidence-item blockquote.ev-md{
+  white-space:normal;
+  overflow-wrap:anywhere;
+}
+.evidence-item blockquote.ev-code{
+  padding:0;
+  background:#f5f8f5;
+  overflow:hidden;
+}
+.ev-code-pre{
+  margin:0;
+  padding:10px 12px;
+  overflow-x:auto;
+  color:var(--ink-2);
+  font-family:var(--font-mono);
+  font-size:11px;
+  line-height:1.62;
+  tab-size:2;
+  white-space:pre;
+}
+.ev-code-pre code{font:inherit}
+.ev-code-pre .tk-c{color:#6d8279;font-style:italic}
+.ev-code-pre .tk-s{color:#a45a32}
+.ev-code-pre .tk-k{color:#176b5b;font-weight:650}
+.ev-code-pre .tk-n{color:#5d5b93}
+.ev-code-pre .tk-a{color:#8a5b7c}
+.ev-md p{margin:0 0 8px}
+.ev-md p:last-child{margin-bottom:0}
+.ev-md ul,.ev-md ol{margin:4px 0 8px;padding-left:20px}
+.ev-md li{margin:2px 0}
+.ev-md strong{color:var(--ink);font-weight:700}
+.ev-md code{
+  padding:1px 4px;
+  border-radius:3px;
+  background:#e8f0eb;
+  color:var(--accent-deep);
+  font-family:var(--font-mono);
+  font-size:10.5px;
+}
+.ev-md .ev-md-h{
+  margin:2px 0 6px;
+  color:var(--ink);
+  font-size:12px;
+  font-weight:720;
+  line-height:1.5;
+}
+.ev-md .ev-md-h:first-child{margin-top:0}
+.ev-md-pre{
+  margin:4px 0 8px;
+  padding:8px 10px;
+  overflow-x:auto;
+  border:1px solid var(--rule);
+  border-radius:4px;
+  background:#f5f8f5;
+  font-family:var(--font-mono);
+  font-size:10.5px;
+  line-height:1.6;
+  white-space:pre;
+}
+.ev-md-table-wrap{
+  margin:2px 0 8px;
+  max-width:100%;
+  overflow-x:auto;
+}
+.ev-md-table-wrap:last-child{margin-bottom:0}
+.ev-md-table{
+  width:100%;
+  min-width:100%;
+  border-collapse:collapse;
+  table-layout:fixed;
+  font-size:10.5px;
+  line-height:1.55;
+}
+.ev-md-table th,.ev-md-table td{
+  padding:5px 7px;
+  border:1px solid var(--rule);
+  color:var(--ink-2);
+  text-align:left;
+  vertical-align:top;
+  overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.ev-md-table th{
+  background:var(--paper-raised);
+  color:var(--ink);
+  font-weight:680;
+  white-space:nowrap;
+}
 .prompt-block{
   margin-top:20px;
   padding:16px 18px 14px;
@@ -2227,7 +2326,6 @@ dialog.detail-dialog::backdrop{
           <div class="sev-chart" id="severityBars"></div>
           <div class="chart-footer">
             <div class="req-legend" id="reqLegend"></div>
-            <span class="chart-footnote" id="sevFootnote"></span>
           </div>
         </article>
         <article class="chart-panel">
@@ -2306,7 +2404,6 @@ dialog.detail-dialog::backdrop{
           <span class="section-index" aria-hidden="true">05</span>
           <h2>评审范围</h2>
         </div>
-        <p>文档评审覆盖源需求与阶段一至四，代码评审按四个视角汇总。</p>
       </div>
       <div class="scope-layout">
         <div>
@@ -2465,9 +2562,25 @@ function requirementKey(){
 function issueDimension(issue){
   return issue.area === 'doc' ? issue.stage : issue.perspective;
 }
+function splitOwnerValue(value){
+  const names = [];
+  String(value || '未指定').split(/\s*\/\s*/).forEach(name=>{
+    const trimmed = name.trim();
+    if (trimmed && !names.includes(trimmed)) names.push(trimmed);
+  });
+  return names.length ? names : ['未指定'];
+}
+function ownerTokensForRequirements(requirements){
+  const owners = [];
+  (requirements || []).forEach(req=>{
+    splitOwnerValue(DATA.meta.requirementOwners?.[req] || '未指定').forEach(name=>{
+      if (!owners.includes(name)) owners.push(name);
+    });
+  });
+  return owners.length ? owners : ['未指定'];
+}
 function issueOwners(issue){
-  const owners = issue.requirements.map(req => DATA.meta.requirementOwners?.[req] || '未指定');
-  return [...new Set(owners)];
+  return ownerTokensForRequirements(issue.requirements);
 }
 function ownerLabel(issue){
   return issueOwners(issue).join(' / ');
@@ -2678,10 +2791,6 @@ function renderSeverityChart(){
         return `<span class="req-legend-item" data-req="${esc(req.id)}" data-tip="${esc(tip)}"><i style="background:${REQ_COLOR_MAP[req.id]}"></i><b>${esc(req.id)}</b><span>${esc(req.title)}</span></span>`;
       }).join('')
     : '';
-
-  document.getElementById('sevFootnote').innerHTML = isMulti
-    ? `主需求归属${helpIcon(PRIMARY_REQ_TIP)}`
-    : '按严重度着色';
 }
 
 function renderAreaChart(){
@@ -3013,7 +3122,7 @@ function initIssueExplorer(){
               <div class="issue-impact-snippet">${esc(issue.impact)}</div>
             </div>
           </td>
-          <td><div class="owner-cell" title="${esc(ownerDetail(issue))}">${esc(ownerLabel(issue))}</div></td>
+          <td><div class="owner-cell" data-tip="${esc(ownerDetail(issue))}">${esc(ownerLabel(issue))}</div></td>
           <td>
             <button type="button" class="row-view" aria-label="查看 ${esc(issue.id)} 详情">
               <span>查看详情</span>
@@ -3065,7 +3174,7 @@ function initIssueExplorer(){
           <div class="issue-card-foot">
             <span class="dim-sub"><span class="dim-area ${areaCls}" style="display:inline-flex;margin-right:4px"><i></i>${esc(AREA_LABEL[issue.area])}</span>${esc(issueDimension(issue))}</span>
             ${reqChips(issue.requirements)}
-            <span class="issue-card-owner">负责人 ${esc(ownerLabel(issue))}</span>
+            <span class="issue-card-owner" data-tip="${esc(ownerDetail(issue))}">负责人 ${esc(ownerLabel(issue))}</span>
             <span class="issue-card-more">查看详情
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
             </span>
@@ -3346,6 +3455,219 @@ function renderScope(){
   `;
 }
 
+const EV_MD_EXT = new Set(['md','markdown','mdx']);
+const EV_CODE_LANG = {
+  java:'java', kt:'java', groovy:'java',
+  ts:'js', tsx:'js', js:'js', jsx:'js', mjs:'js', cjs:'js',
+  vue:'js', svelte:'js',
+  sql:'sql',
+  json:'json', yml:'yaml', yaml:'yaml',
+  py:'python', go:'go', cs:'csharp', php:'php',
+  sh:'bash', bash:'bash', ps1:'powershell',
+  css:'css', scss:'css', less:'css', xml:'markup', html:'markup', htm:'markup'
+};
+const EV_KEYWORDS = {
+  java: 'abstract assert boolean break byte case catch char class continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null var record sealed permits yield',
+  js: 'abstract arguments async await break case catch class const continue debugger default delete do else enum export extends false finally for from function get if implements import in instanceof interface let new null of package private protected public readonly return set static super switch this throw true try type typeof undefined var void while with yield',
+  sql: 'select from where and or not null is in like between join left right inner outer full on group by order having limit offset union all as insert into values update set delete create table alter drop index primary key foreign references distinct case when then else end exists count sum max min avg desc asc if begin commit rollback declare use truncate',
+  json: 'true false null',
+  yaml: 'true false null yes no on off',
+  python: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield',
+  go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false',
+  csharp: 'abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while var async await',
+  php: 'abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile eval exit extends final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new or print private protected public readonly require require_once return static switch throw trait try unset use var while xor yield true false null',
+  bash: 'if then else elif fi for while do done case esac function in return exit export local readonly declare echo cd set unset source alias',
+  powershell: 'if elseif else switch for foreach while do until try catch finally function param return begin process end class enum using filter throw trap break continue exit'
+};
+
+function evidenceRefInfo(ref){
+  let text = String(ref || '').trim();
+  let lineStart = null;
+  const lineMatch = text.match(/:(\d+)(?:-(\d+))?$/);
+  if (lineMatch){
+    lineStart = Number(lineMatch[1]);
+    text = text.slice(0, lineMatch.index);
+  }
+  const hashIndex = text.indexOf('#');
+  if (hashIndex >= 0) text = text.slice(0, hashIndex);
+  const at = text.indexOf('@');
+  const colon = text.indexOf(':');
+  if (at > 0 && colon > at) text = text.slice(colon + 1);
+  const extMatch = text.match(/\.([A-Za-z0-9]+)$/);
+  return {path:text, ext:extMatch ? extMatch[1].toLowerCase() : '', lineStart};
+}
+function evidenceInlineMarkup(raw){
+  const escaped = esc(String(raw ?? ''))
+    .replace(/&lt;br\s*\/?&gt;/gi, '<br>')
+    .replace(/\\\|/g, '|');
+  const codes = [];
+  let text = escaped.replace(/`([^`\n]+)`/g, (match, code)=>{
+    codes.push(code);
+    return `\u0001${codes.length - 1}\u0001`;
+  });
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  text = text.replace(/\u0001(\d+)\u0001/g, (match, idx)=>`<code>${codes[Number(idx)]}</code>`);
+  return text;
+}
+function evidenceTextWidthPx(text){
+  let width = 0;
+  for (const ch of String(text || '')){
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F]/.test(ch) ? 10.6 : 6.2;
+  }
+  return width;
+}
+function evidenceColumnWidths(rows, isSeparatorRow){
+  const columnCount = rows[0].length;
+  const widths = [];
+  for (let col = 0; col < columnCount; col++){
+    let maxPx = 0;
+    rows.forEach(row=>{
+      if (isSeparatorRow(row)) return;
+      String(row[col] || '').split(/<br\s*\/?>|\n/i).forEach(line=>{
+        const plain = line.replace(/\*\*|__|`/g, '').trim();
+        maxPx = Math.max(maxPx, evidenceTextWidthPx(plain));
+      });
+    });
+    widths.push(Math.max(44, Math.min(190, Math.ceil(maxPx) + 16)));
+  }
+  return widths;
+}
+function renderMarkdownEvidence(quote){
+  const lines = String(quote || '').replace(/\r\n?/g, '\n').trim().split('\n');
+  const out = [];
+  const isTableLine = line=>{
+    const trimmed = String(line || '').trim();
+    return trimmed.length > 2 && trimmed.startsWith('|') && trimmed.endsWith('|');
+  };
+  const splitTableRow = line=>{
+    const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+    const cells = [];
+    let cell = '';
+    for (let idx = 0; idx < inner.length; idx++){
+      const ch = inner[idx];
+      if (ch === '\\' && inner[idx + 1] === '|'){ cell += '|'; idx++; continue; }
+      if (ch === '|'){ cells.push(cell.trim()); cell = ''; continue; }
+      cell += ch;
+    }
+    cells.push(cell.trim());
+    return cells;
+  };
+  const isSeparatorRow = cells=>cells.length > 0 && cells.every(cell=>/^:?-{2,}:?$/.test(cell));
+  const isHeadingLine = line=>/^#{1,6}\s+/.test(line);
+  const isFenceLine = line=>/^```/.test(line);
+  const isListLine = line=>/^([-*+]\s+|\d+[.)]\s+)/.test(line);
+  let i = 0;
+  while (i < lines.length){
+    const line = lines[i].trim();
+    if (!line){ i++; continue; }
+    if (isFenceLine(line)){
+      const code = [];
+      i++;
+      while (i < lines.length && !isFenceLine(lines[i].trim())){ code.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      out.push(`<pre class="ev-md-pre"><code>${esc(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+    if (isTableLine(line)){
+      const rows = [];
+      let j = i;
+      while (j < lines.length && isTableLine(lines[j])){ rows.push(splitTableRow(lines[j])); j++; }
+      const width = rows[0].length;
+      const valid = width >= 2 && width <= 12 && rows.every(row=>row.length === width);
+      if (valid){
+        const hasHeader = rows.length > 1 && isSeparatorRow(rows[1]);
+        const bodyRows = rows.filter(row=>!isSeparatorRow(row));
+        if (bodyRows.length){
+          const head = hasHeader ? bodyRows.shift() : null;
+          const widths = evidenceColumnWidths(rows, isSeparatorRow);
+          const totalWidth = widths.reduce((sum, value)=>sum + value, 0);
+          let table = `<div class="ev-md-table-wrap"><table class="ev-md-table" style="width:${Math.max(totalWidth, 480)}px"><colgroup>${widths.map(value=>`<col style="width:${value}px">`).join('')}</colgroup>`;
+          if (head) table += `<thead><tr>${head.map(cell=>`<th>${evidenceInlineMarkup(cell)}</th>`).join('')}</tr></thead>`;
+          table += `<tbody>${bodyRows.map(row=>`<tr>${row.map(cell=>`<td>${evidenceInlineMarkup(cell).replace(/\n/g, '<br>')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+          out.push(table);
+          i = j;
+          continue;
+        }
+      }
+    }
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (heading){
+      out.push(`<div class="ev-md-h">${evidenceInlineMarkup(heading[1])}</div>`);
+      i++;
+      continue;
+    }
+    if (/^[-*+]\s+/.test(line)){
+      const items = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())){
+        items.push(lines[i].trim().replace(/^[-*+]\s+/, ''));
+        i++;
+      }
+      out.push(`<ul>${items.map(item=>`<li>${evidenceInlineMarkup(item)}</li>`).join('')}</ul>`);
+      continue;
+    }
+    if (/^\d+[.)]\s+/.test(line)){
+      const items = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())){
+        items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''));
+        i++;
+      }
+      out.push(`<ol>${items.map(item=>`<li>${evidenceInlineMarkup(item)}</li>`).join('')}</ol>`);
+      continue;
+    }
+    const paragraph = [line];
+    i++;
+    while (i < lines.length){
+      const next = lines[i].trim();
+      if (!next || isFenceLine(next) || isHeadingLine(next) || isListLine(next) || isTableLine(next)) break;
+      paragraph.push(next);
+      i++;
+    }
+    out.push(`<p>${evidenceInlineMarkup(paragraph.join('\n')).replace(/\n/g, '<br>')}</p>`);
+  }
+  return out.join('');
+}
+function highlightEvidenceCode(quote, lang){
+  const source = String(quote || '');
+  const keywords = (EV_KEYWORDS[lang] || '').split(/\s+/).filter(Boolean);
+  const keywordPattern = keywords.length
+    ? keywords.map(word=>word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+    : '';
+  const tokenPattern = new RegExp(
+    '(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*|<!--[\\s\\S]*?-->|"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|`(?:\\\\.|[^`\\\\])*`|@[A-Za-z_][\\w.]*|\\b\\d+(?:\\.\\d+)?[fFdDlL]?\\b' +
+    (keywordPattern ? '|\\b(?:' + keywordPattern + ')\\b' : '') + ')',
+    lang === 'sql' ? 'gi' : 'g'
+  );
+  let html = '';
+  let last = 0;
+  let match;
+  while ((match = tokenPattern.exec(source)) !== null){
+    if (match.index > last) html += esc(source.slice(last, match.index));
+    const token = match[0];
+    let cls = 'tk-k';
+    if (token.startsWith('//') || token.startsWith('/*') || token.startsWith('<!--')) cls = 'tk-c';
+    else if (/^["'`]/.test(token)) cls = 'tk-s';
+    else if (token.startsWith('@')) cls = 'tk-a';
+    else if (/^\d/.test(token)) cls = 'tk-n';
+    html += `<span class="${cls}">${esc(token)}</span>`;
+    last = match.index + token.length;
+  }
+  html += esc(source.slice(last));
+  return html;
+}
+function renderEvidenceQuote(item){
+  const info = evidenceRefInfo(item.ref);
+  const quote = String(item.quote ?? '');
+  if (EV_MD_EXT.has(info.ext)){
+    return `<blockquote class="evidence-quote ev-md">${renderMarkdownEvidence(quote)}</blockquote>`;
+  }
+  const lang = EV_CODE_LANG[info.ext];
+  if (lang){
+    return `<blockquote class="evidence-quote ev-code"><pre class="ev-code-pre"><code>${highlightEvidenceCode(quote, lang)}</code></pre></blockquote>`;
+  }
+  return `<blockquote class="evidence-quote ev-plain">${esc(quote)}</blockquote>`;
+}
+
 function openIssue(id){
   const issue = DATA.issues.find(item=>item.id === id);
   if (!issue) return;
@@ -3355,7 +3677,7 @@ function openIssue(id){
   const evidence = (issue.evidence || []).map(item=>`
     <div class="evidence-item">
       <div class="evidence-ref">${esc(item.ref)}</div>
-      <blockquote>${esc(item.quote)}</blockquote>
+      ${renderEvidenceQuote(item)}
     </div>
   `).join('');
   const metaCells = [
