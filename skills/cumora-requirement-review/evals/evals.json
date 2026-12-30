@@ -53,11 +53,11 @@
     {
       "id": 6,
       "prompt": "scan 发现一个标题未带需求号、但之后修改了需求相关文件的提交，能直接算进范围吗？",
-      "expected_output": "不能。它只进入 suspected_fix_candidates，必须经人工确认后用 --confirmed-suspected 重新 scan 才可纳入；merge 冲突解决候选同样需 --confirmed-merge 确认。",
+      "expected_output": "不能。只纳入标题命中目标需求号的非合并提交。该提交保留在 suspected_fix_candidates 作为上下文，Nova 无需人工确认，扫描成功后直接继续。",
       "expectations": [
-        "疑似修复与 merge 候选不自动纳入",
-        "未确认不能计入提交和文件统计",
-        "确认后可注明来源并纳入"
+        "只按非合并提交标题匹配需求号",
+        "正文命中、文件重叠及合并提交仅作上下文",
+        "无需人工确认或补录提交"
       ]
     },
     {

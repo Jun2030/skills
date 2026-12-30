@@ -50,14 +50,7 @@
         "properties": {
           "sha": { "type": "string" },
           "repo": { "type": "string" },
-          "source": {
-            "enum": [
-              "grep",
-              "confirmed_grep",
-              "confirmed_suspected_fix",
-              "merge_conflict_resolution"
-            ]
-          },
+          "source": { "const": "grep", "description": "非合并提交的标题命中目标需求号" },
           "files": { "type": "array", "items": { "type": "string" } },
           "parent": { "type": "string" },
           "author": { "type": "string" },
@@ -67,9 +60,7 @@
             "type": "array",
             "minItems": 1,
             "items": { "type": "string", "pattern": "^[0-9]+$" }
-          },
-          "confirmed_by": { "type": "string" },
-          "confirmed_at": { "type": "string" }
+          }
         }
       }
     },

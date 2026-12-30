@@ -90,24 +90,11 @@ python scripts\review_runner.py init-run --requirements 4187 4201 --no-ut --no-t
 python scripts\review_runner.py scan --run <run-dir> --json
 ```
 
-`scan` 只在已核验的业务仓快照中扫描：
+`scan` 在已核验的业务仓快照中一次确定代码范围，Nova 收到成功结果后直接执行 `index-docs`。
 
-- 提交标题按数字边界匹配需求号（`4187` / `#4187`）；`14187`、`41870`、`!4187` 不命中；
-- 只有提交正文出现需求号、或标题未带需求号的提交列为 `suspicious_commits`，不自动纳入；
-- 需求之后修改了相关文件但标题未带需求号的提交列为 `suspected_fix_candidates`，不自动纳入；
-- 带需求号的 merge 提交只列出 `merge_candidates`，不自动纳入；
-- 人工确认后重新运行：
-
-```powershell
-python scripts\review_runner.py scan --run <run-dir> `
-  --confirmed-grep recircle-platform:<sha> `
-  --confirmed-suspected recircle-platform:<sha> `
-  --confirmed-merge recircle-platform:<sha> `
-  --confirmed-by "<确认人>" `
-  --json
-```
-
-确认项默认按提交信息与文件重叠推断归属需求；需要明确映射时，可在 `<sha>` 后追加 `:<需求号列表>`，例如 `recircle-platform:<sha>:4187,4189`。
+- 只纳入标题按数字边界命中目标需求号的非合并提交。`4187`、`#4187` 命中，`14187`、`41870`、`!4187` 排除。标题命中多个目标需求时，提交同时归属这些需求。
+- 仅正文命中（`suspicious_commits`）、后续修改同一文件但标题未命中（`suspected_fix_candidates`）、合并提交（`merge_candidates`）仅供理解上下文。无需人工确认，也不得根据文件重叠或 AI 判断追加归属。
+- 提交、文件、负责人和 UT 范围以 `change-set.json` 中的 `commits` 与 `files` 为准。
 
 `--dependency <repo>:<path>` 只作为理解上下文记录在 `context_files`，不计入提交/文件统计。输出 `scan.json` 与 `change-set.json`；没有任何可纳入提交时返回 `ok=false`，停止且不生成报告。个别需求无提交允许，其提交数/文件数为 0，负责人为“未指定”。
 

@@ -542,6 +542,7 @@ def changed_files_for_commit(worktree: Path, commit_hash: str) -> list[str]:
     return git_paths(
         worktree,
         "diff-tree",
+        "--root",
         "--no-commit-id",
         "--name-only",
         "-r",

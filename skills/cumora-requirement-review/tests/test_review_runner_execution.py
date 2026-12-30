@@ -544,11 +544,12 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                 self.assertNotIn(key, manifest["paths"])
 
     def test_cmd_scan_failure_and_not_found_clear_change_set(self) -> None:
-        for label, confirmed_suspected, subject, expected_status in (
-            ("repo_error", ["deadbeef" * 5], "4187 change", "failed"),
-            ("not_found", [], "unrelated change", "not_found"),
+        for expected_status, subject in (
+            ("failed", "4187 change"),
+            ("not_found", "unrelated change"),
+            ("not_found", "documentation\n\nRefs #4187"),
         ):
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+            with self.subTest(subject=subject), tempfile.TemporaryDirectory() as raw:
                 root = Path(raw)
                 run_dir, _, _, _ = self._base_run(root)
                 repo, sha = self._make_scan_repo(root, subject=subject)
@@ -558,7 +559,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                         "name": "svc",
                         "kind": "backend",
                         "snapshot_sha": sha,
-                        "fetched_sha": sha,
+                        "fetched_sha": "0" * 40 if expected_status == "failed" else sha,
                         "ls_remote_sha": sha,
                         "snapshot_path": str(repo),
                         "is_document_repo": False,
@@ -569,13 +570,7 @@ class RunnerExtensionCommandTests(unittest.TestCase):
                 manifest["scan_status"] = "ok"
                 manifest["change_set"] = str(stale_change_set)
                 runner.save_run(run_dir, manifest)
-                result = runner.cmd_scan(
-                    Namespace(
-                        run=str(run_dir),
-                        confirmed_suspected=confirmed_suspected or None,
-                        confirmed_by="test",
-                    )
-                )
+                result = runner.cmd_scan(Namespace(run=str(run_dir)))
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["status"], expected_status)
                 scan = json.loads(
@@ -635,6 +630,63 @@ class RunnerExtensionCommandTests(unittest.TestCase):
             saved = runner.load_run(run_dir)
             self.assertEqual(saved["scan_status"], "failed")
             self.assertNotIn("change_set", saved)
+
+    def test_scan_only_includes_matching_non_merge_subjects(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            run_dir, _, _, manifest = self._base_run(root)
+            manifest["scope"].update(requirements=["4187", "4201"], requirement_key="4187-4201")
+            repo, first = self._make_scan_repo(root, subject="feat: #4187\n\nRefs #4201")
+            runner.git(repo, "checkout", "-q", "-b", "topic")
+            (repo / "context.txt").write_text("context", encoding="utf-8")
+            runner.git(repo, "add", "context.txt")
+            runner.git(repo, "commit", "-qm", "notes\n\nRefs #4187")
+            body_only = runner.git(repo, "rev-parse", "HEAD")
+            runner.git(repo, "checkout", "-q", "--detach", first)
+            (repo / "src.txt").write_text("v3", encoding="utf-8")
+            runner.git(repo, "commit", "-qam", "fix: !4187 14187 41870")
+            overlap = runner.git(repo, "rev-parse", "HEAD")
+            runner.git(repo, "merge", "--no-ff", "-qm", "Merge #4187", "topic")
+            merge = runner.git(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("feature", encoding="utf-8")
+            runner.git(repo, "add", "shared.txt")
+            runner.git(repo, "commit", "-qm", "feat: #4201 / 4187")
+            shared = runner.git(repo, "rev-parse", "HEAD")
+
+            other = root / "other"
+            other.mkdir()
+            second_repo, second = self._make_scan_repo(other, subject="fix: #4201")
+            for name, path, sha in (("svc", repo, shared), ("other", second_repo, second)):
+                manifest["repos"].append({
+                    "name": name,
+                    "snapshot_path": str(path),
+                    "snapshot_sha": sha,
+                    "fetched_sha": sha,
+                    "ls_remote_sha": sha,
+                })
+            runner.save_run(run_dir, manifest)
+
+            args = runner.build_parser().parse_args(
+                ["scan", "--run", str(run_dir), "--dependency", "svc:context.txt"]
+            )
+            result = args.func(args)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["summary"]["commits"], 3)
+            self.assertEqual(result["summary"]["files"], 3)
+            changes = runner.read_json(run_dir / "change-set.json")
+            self.assertEqual(
+                {item["sha"]: item["requirements"] for item in changes["commits"]},
+                {first: ["4187"], shared: ["4187", "4201"], second: ["4201"]},
+            )
+            self.assertEqual({item["source"] for item in changes["commits"]}, {"grep"})
+            self.assertEqual(
+                {(item["repo"], item["path"]) for item in changes["files"]},
+                {("svc", "src.txt"), ("svc", "shared.txt"), ("other", "src.txt")},
+            )
+            self.assertEqual(changes["context_files"], [{"repo": "svc", "path": "context.txt"}])
+            self.assertEqual([item["sha"] for item in changes["suspicious_commits"]], [body_only])
+            self.assertEqual([item["sha"] for item in changes["suspected_fix_candidates"]], [overlap])
+            self.assertEqual([item["sha"] for item in changes["merge_candidates"]], [merge])
 
     def test_cmd_scan_verified_commit_writes_ok_change_set(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

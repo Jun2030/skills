@@ -11,7 +11,7 @@ import time
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from review_api_caps import (
     discover_api_capabilities,
@@ -151,73 +151,19 @@ def _snapshot_for(manifest: dict[str, Any], name: str) -> tuple[Path, str]:
 def _parse_git_log(text: str) -> list[dict[str, Any]]:
     rows = []
     for line in text.splitlines():
-        parts = line.split("\x1f")
-        if len(parts) < 4 or not parts[0].strip():
+        parts = line.split("\x1f", 4)
+        if len(parts) < 5 or not parts[0].strip():
             continue
         rows.append(
             {
                 "sha": parts[0].strip(),
                 "author": parts[1].strip(),
                 "timestamp": int(parts[2]) if parts[2].strip().isdigit() else 0,
-                "subject": parts[3].strip(),
+                "parents": parts[3].split(),
+                "subject": parts[4].strip(),
             }
         )
     return rows
-
-
-def _commit_files(snapshot: Path, commit_sha: str, merge: bool = False) -> list[str]:
-    if merge:
-        return git_paths(
-            snapshot,
-            "show",
-            "--cc",
-            "--name-only",
-            "--format=",
-            "-z",
-            commit_sha,
-        )
-    return git_paths(
-        snapshot,
-        "diff-tree",
-        "--no-commit-id",
-        "--name-only",
-        "-r",
-        "-z",
-        commit_sha,
-    )
-
-
-def _parse_confirmed_tokens(
-    values: Iterable[str] | None, repo: str
-) -> dict[str, list[str] | None]:
-    result: dict[str, list[str] | None] = {}
-    for raw in values or []:
-        token = str(raw).strip()
-        if not token:
-            continue
-        explicit: list[str] | None = None
-        if ":" in token:
-            parts = token.split(":")
-            if parts[0] == repo:
-                parts = parts[1:]
-            if len(parts) >= 2:
-                sha = parts[0]
-                if parts[1].strip():
-                    explicit = sorted(
-                        {
-                            str(int(item.strip().lstrip("#")))
-                            for item in re.split(r"[,，、\s]+", parts[1])
-                            if item.strip().lstrip("#").isdigit()
-                        },
-                        key=int,
-                    )
-            else:
-                sha = parts[0]
-        else:
-            sha = token
-        if sha:
-            result[sha] = explicit
-    return result
 
 
 def _requirement_matches(text: str, requirements: list[str]) -> list[str]:
@@ -226,69 +172,6 @@ def _requirement_matches(text: str, requirements: list[str]) -> list[str]:
         for requirement in requirements
         if re.search(requirement_regex(requirement), text or "")
     ]
-
-
-def _infer_requirements_from_files(
-    files: list[str],
-    commits: list[dict[str, Any]],
-    requirements: list[str],
-) -> list[str]:
-    file_set = set(files)
-    found: set[str] = set()
-    for commit in commits:
-        if not file_set.intersection(commit.get("files") or []):
-            continue
-        for requirement in commit.get("requirements") or []:
-            if requirement in requirements:
-                found.add(str(requirement))
-    return sorted(found, key=int)
-
-
-def _resolve_confirmed_requirements(
-    explicit: list[str] | None,
-    message: str,
-    files: list[str],
-    related_commits: list[dict[str, Any]],
-    requirements: list[str],
-) -> list[str]:
-    if explicit is not None:
-        unknown = sorted(set(explicit) - set(requirements), key=int)
-        if unknown or not explicit:
-            raise ReviewError(
-                "confirmed requirement mapping must contain target requirement numbers: "
-                + ",".join(explicit or ["<empty>"])
-            )
-        return explicit
-    matched = _requirement_matches(message, requirements)
-    if matched:
-        return sorted(matched, key=int)
-    inferred = _infer_requirements_from_files(files, related_commits, requirements)
-    if inferred:
-        return inferred
-    return list(requirements)
-
-
-def _commit_full_message(snapshot: Path, sha: str) -> str:
-    return git(snapshot, "show", "-s", "--format=%B", sha, check=False)
-
-
-def _commit_meta(snapshot: Path, sha: str, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
-    if fallback:
-        return {
-            "author": str(fallback.get("author") or ""),
-            "timestamp": int(fallback.get("timestamp") or 0),
-            "subject": str(fallback.get("subject") or ""),
-        }
-    raw = git(snapshot, "show", "-s", "--format=%an%x1f%ct%x1f%s", sha, check=False)
-    # %an%x1f%ct%x1f%s has no sha column, parse directly.
-    parts = raw.split("\x1f")
-    if len(parts) >= 3:
-        return {
-            "author": parts[0].strip(),
-            "timestamp": int(parts[1].strip()) if parts[1].strip().isdigit() else 0,
-            "subject": parts[2].strip(),
-        }
-    return {"author": "", "timestamp": 0, "subject": ""}
 
 
 def _execution_tool_info() -> dict[str, dict[str, Any]]:
@@ -1295,7 +1178,6 @@ def _write_scan_exception(
         "files": 0,
         "suspicious_commits": 0,
         "merge_candidates": 0,
-        "unconfirmed_merge_candidates": 0,
         "suspected_fix_candidates": 0,
     }
     write_json(
@@ -1348,7 +1230,6 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     run_dir = run_dir_arg(args.run)
     manifest = load_run(run_dir)
     requirements = manifest_requirements(manifest)
-    req_set = set(requirements)
     business_repos = [
         repo
         for repo in (manifest.get("repos") or [])
@@ -1392,210 +1273,62 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             scan_repos.append(repo_row)
             continue
 
-        by_hash: dict[str, dict[str, Any]] = {}
-        merge_by_hash: dict[str, dict[str, Any]] = {}
-        for requirement in requirements:
-            pattern = requirement_regex(requirement)
-            log = git(
-                snapshot,
-                "log",
-                "--no-merges",
-                "--extended-regexp",
-                f"--grep={pattern}",
-                "--format=%H%x1f%an%x1f%ct%x1f%s",
-                check=False,
-            )
-            for row in _parse_git_log(log):
-                by_hash[row["sha"]] = row
-            merges = git(
-                snapshot,
-                "log",
-                "--merges",
-                "--extended-regexp",
-                f"--grep={pattern}",
-                "--format=%H%x1f%an%x1f%ct%x1f%s",
-                check=False,
-            )
-            for row in _parse_git_log(merges):
-                merge_by_hash[row["sha"]] = row
-
-        confirmed_grep = _parse_confirmed_tokens(getattr(args, "confirmed_grep", None), name)
-        confirmed_suspected = _parse_confirmed_tokens(
-            getattr(args, "confirmed_suspected", None), name
-        )
-        confirmed_merge = _parse_confirmed_tokens(getattr(args, "confirmed_merge", None), name)
-
-        direct_commits: list[dict[str, Any]] = []
-        suspicious_commits: list[dict[str, Any]] = []
-        for row in sorted(by_hash.values(), key=lambda item: (item["timestamp"], item["sha"])):
-            subject_matches = _requirement_matches(row["subject"], requirements)
-            if not subject_matches and row["sha"] not in confirmed_grep:
-                suspicious_commits.append(
-                    {
-                        "sha": row["sha"],
-                        "author": row["author"],
-                        "timestamp": row["timestamp"],
-                        "subject": row["subject"],
-                        "reason": "requirement number appears only outside subject",
-                    }
-                )
-                continue
-            source = "grep" if subject_matches else "confirmed_grep"
-            if source == "confirmed_grep":
-                full_message = _commit_full_message(snapshot, row["sha"])
-                matched_reqs = _resolve_confirmed_requirements(
-                    confirmed_grep.get(row["sha"]),
-                    full_message,
-                    [],
-                    [],
-                    requirements,
-                )
-            else:
-                matched_reqs = subject_matches
-            if not matched_reqs:
-                matched_reqs = list(requirements)
-            files = _commit_files(snapshot, row["sha"], merge=False)
-            if not files:
-                continue
-            entry: dict[str, Any] = {
-                "sha": row["sha"],
-                "repo": name,
-                "source": source,
-                "files": files,
-                "parent": git(snapshot, "rev-parse", f"{row['sha']}^", check=False),
-                "author": row["author"],
-                "subject": row["subject"],
-                "timestamp": row["timestamp"],
-                "requirements": sorted(matched_reqs, key=int),
-            }
-            if source == "confirmed_grep":
-                entry["confirmed_by"] = str(
-                    getattr(args, "confirmed_by", "") or "trigger"
-                )
-                entry["confirmed_at"] = now_iso()
-            direct_commits.append(entry)
-
-        pending_suspected: list[dict[str, Any]] = []
-        for sha in sorted(confirmed_suspected):
-            ok, _ = git_ok(snapshot, "cat-file", "-e", f"{sha}^{{commit}}")
-            if not ok:
-                repo_row["errors"].append(f"confirmed suspected commit not found: {sha}")
-                continue
-            if any(item["sha"] == sha for item in direct_commits):
-                continue
-            files = _commit_files(snapshot, sha, merge=False)
-            if not files:
-                continue
-            meta = _commit_meta(snapshot, sha)
-            full_message = _commit_full_message(snapshot, sha)
-            pending_suspected.append(
-                {
-                    "sha": sha,
+        # Git searches the entire message. Only a non-merge subject can set scope.
+        log_format = "--format=%H%x1f%an%x1f%ct%x1f%P%x1f%s"
+        patterns = [f"--grep={requirement_regex(req)}" for req in requirements]
+        log = git(snapshot, "log", "--extended-regexp", *patterns, log_format, snapshot_sha)
+        included_repo: list[dict[str, Any]] = []
+        for row in sorted(_parse_git_log(log), key=lambda item: (item["timestamp"], item["sha"])):
+            parents = row.pop("parents")
+            if len(parents) > 1:
+                candidate = {
+                    **row,
                     "repo": name,
-                    "files": files,
-                    "parent": git(snapshot, "rev-parse", f"{sha}^", check=False),
-                    "author": meta["author"],
-                    "subject": meta["subject"],
-                    "timestamp": meta["timestamp"],
-                    "message": full_message,
-                    "explicit": confirmed_suspected.get(sha),
-                }
-            )
-
-        included_merge: list[dict[str, Any]] = []
-        for row in sorted(
-            merge_by_hash.values(), key=lambda item: (item["timestamp"], item["sha"])
-        ):
-            files = _commit_files(snapshot, row["sha"], merge=True)
-            confirmed = row["sha"] in confirmed_merge
-            candidate = {
-                "repo": name,
-                "sha": row["sha"],
-                "author": row["author"],
-                "timestamp": row["timestamp"],
-                "subject": row["subject"],
-                "conflict_resolution_files": files,
-                "confirmed": confirmed,
-                "included": False,
-            }
-            if confirmed and files:
-                matched_reqs = _resolve_confirmed_requirements(
-                    confirmed_merge.get(row["sha"]),
-                    _commit_full_message(snapshot, row["sha"]),
-                    files,
-                    direct_commits,
-                    requirements,
-                )
-                included_merge.append(
-                    {
-                        "sha": row["sha"],
-                        "repo": name,
-                        "source": "merge_conflict_resolution",
-                        "files": files,
-                        "author": row["author"],
-                        "subject": row["subject"],
-                        "timestamp": row["timestamp"],
-                        "requirements": sorted(matched_reqs, key=int),
-                        "confirmed_by": str(
-                            getattr(args, "confirmed_by", "") or "trigger"
-                        ),
-                        "confirmed_at": now_iso(),
-                    }
-                )
-                candidate["included"] = True
-            repo_row["merge_candidates"].append(candidate)
-            all_merge_candidates.append(candidate)
-
-        for item in pending_suspected:
-            matched_reqs = _resolve_confirmed_requirements(
-                item["explicit"],
-                item["message"],
-                item["files"],
-                [*direct_commits, *included_merge],
-                requirements,
-            )
-            direct_commits.append(
-                {
-                    "sha": item["sha"],
-                    "repo": name,
-                    "source": "confirmed_suspected_fix",
-                    "files": item["files"],
-                    "parent": item["parent"],
-                    "author": item["author"],
-                    "subject": item["subject"],
-                    "timestamp": item["timestamp"],
-                    "requirements": sorted(matched_reqs, key=int),
-                    "confirmed_by": str(
-                        getattr(args, "confirmed_by", "") or "trigger"
+                    "conflict_resolution_files": git_paths(
+                        snapshot, "show", "--cc", "--name-only", "--format=", "-z", row["sha"]
                     ),
-                    "confirmed_at": now_iso(),
+                    "included": False,
+                }
+                repo_row["merge_candidates"].append(candidate)
+                all_merge_candidates.append(candidate)
+                continue
+
+            matched_reqs = _requirement_matches(row["subject"], requirements)
+            if not matched_reqs:
+                row["reason"] = "requirement number appears only outside subject"
+                repo_row["suspicious_commits"].append(row)
+                all_suspicious.append({**row, "repo": name})
+                continue
+
+            files = changed_files_for_commit(snapshot, row["sha"])
+            if not files:
+                continue
+            included_repo.append(
+                {
+                    **row,
+                    "repo": name,
+                    "source": "grep",
+                    "files": files,
+                    "parent": parents[0] if parents else "",
+                    "requirements": sorted(matched_reqs, key=int),
                 }
             )
 
-        included_repo = [*direct_commits, *included_merge]
-        included_files = {
-            path for commit in included_repo for path in (commit.get("files") or [])
-        }
+        included_files = {path for commit in included_repo for path in commit["files"]}
         candidate_entries: list[dict[str, Any]] = []
-        if included_repo:
-            earliest_ts = min(int(item.get("timestamp") or 0) for item in included_repo)
-        else:
-            earliest_ts = 0
         if included_files:
-            all_log = git(
-                snapshot,
-                "log",
-                "--no-merges",
-                "--format=%H%x1f%an%x1f%ct%x1f%s",
-                check=False,
-            )
-            included_shas = {item["sha"] for item in included_repo}
+            # Children precede parents even when two commits have the same timestamp.
+            all_log = git(snapshot, "log", "--no-merges", "--topo-order", log_format, snapshot_sha)
+            remaining = {item["sha"] for item in included_repo}
             for row in _parse_git_log(all_log):
-                if row["timestamp"] <= earliest_ts or row["sha"] in included_shas:
+                if row["sha"] in remaining:
+                    remaining.remove(row["sha"])
+                    if not remaining:
+                        break
                     continue
                 if _requirement_matches(row["subject"], requirements):
                     continue
-                touched = set(_commit_files(snapshot, row["sha"], merge=False))
+                touched = set(changed_files_for_commit(snapshot, row["sha"]))
                 overlap = sorted(touched & included_files)
                 if overlap:
                     candidate_entries.append(
@@ -1613,9 +1346,6 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         )
         repo_row["suspected_fix_candidates"] = candidate_entries
         all_suspected_candidates.extend(candidate_entries)
-        repo_row["suspicious_commits"] = suspicious_commits
-        for row in suspicious_commits:
-            all_suspicious.append({**row, "repo": name})
         repo_row["included_commits"] = included_repo
         repo_row["status"] = "hit" if included_repo else "not_found"
         if repo_row["errors"]:
@@ -1640,9 +1370,6 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "suspicious_commits": len(all_suspicious),
             "merge_candidates": len(all_merge_candidates),
-            "unconfirmed_merge_candidates": sum(
-                1 for item in all_merge_candidates if not item.get("included")
-            ),
             "suspected_fix_candidates": len(all_suspected_candidates),
         }
         failed_scan = {
@@ -1682,6 +1409,7 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         )
     )
     if not change_commits:
+        errors.append("未在已核验的业务仓库快照中找到可纳入的关联提交。请检查非合并提交标题中的目标需求号。")
         data = {
             "schema_version": SCHEMA_VERSION,
             "status": "not_found",
@@ -1715,11 +1443,7 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
             "run_id": manifest.get("run_id"),
             "scan": str(run_dir / "scan.json"),
             "summary": data["summary"],
-            "errors": errors
-            or [
-                "未在已核验的业务仓库快照中找到可纳入的关联提交；"
-                "如存在待确认提交，请使用 --confirmed-* 确认后重试"
-            ],
+            "errors": errors,
         }
 
     file_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1804,9 +1528,6 @@ def _cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         "files": len(unique_files),
         "suspicious_commits": len(all_suspicious),
         "merge_candidates": len(all_merge_candidates),
-        "unconfirmed_merge_candidates": sum(
-            1 for item in all_merge_candidates if not item.get("included")
-        ),
         "suspected_fix_candidates": len(all_suspected_candidates),
     }
     scan_data = {
@@ -5216,13 +4937,9 @@ def build_parser() -> argparse.ArgumentParser:
     init_run.add_argument("--json", action="store_true")
     init_run.set_defaults(func=cmd_init_run)
 
-    scan = sub.add_parser("scan", help="scan requirement commits in verified business snapshots")
+    scan = sub.add_parser("scan", help="select non-merge commits by requirement number in the subject")
     scan.add_argument("--run", required=True)
     scan.add_argument("--config")
-    scan.add_argument("--confirmed-grep", action="append", default=[])
-    scan.add_argument("--confirmed-suspected", action="append", default=[])
-    scan.add_argument("--confirmed-merge", action="append", default=[])
-    scan.add_argument("--confirmed-by", default="")
     scan.add_argument("--dependency", action="append", default=[])
     scan.add_argument("--json", action="store_true")
     scan.set_defaults(func=cmd_scan)
